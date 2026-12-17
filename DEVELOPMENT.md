@@ -43,7 +43,9 @@ directories and bounded execution; no AI clients or credentials are required.
 See [the fixture protocol and scenarios](tests/fixtures/README.md). Tests cover
 both pipe-based fixture behavior and actual PTY mechanics on macOS: terminal
 sizing, input waits, output capture, backpressure, cancellation, and cleanup.
-Linux is not yet verified.
+Domain tests additionally cover acceptance rules, ownership, capability checks,
+input resolution, active-time accounting, and strict event serialization without
+running clients or touching application state. Linux is not yet verified.
 
 To type-check the fixture and tests as well as application code:
 

@@ -18,8 +18,9 @@ scripts provide a PTY harness and an opt-in real Codex compatibility probe. A
 deterministic fake client and automated tests exercise terminal behavior and
 process lifecycle scenarios.
 
-Typed domain models, production execution contracts, configuration, SQLite
-storage, reusable production transport, client adapters, the supervisor, and
+Typed domain records, lifecycle/acceptance rules, normalized event schemas, and
+execution/adapter protocols are implemented. Configuration, SQLite storage,
+reusable production transport, concrete client adapters, the supervisor, and
 scheduling are still to be implemented. The current development harness cancels
 its client when it closes; it does not provide background execution or reconnect.
 
@@ -94,6 +95,47 @@ session whose proposed artifacts must be validated by the application.
 The source packages reflect these boundaries: `domain`, `orchestration`,
 `adapters`, `transport`, and `storage`. `cli.py` is the user entry point;
 `scripts/` contains development probes, not the production engine.
+
+### Implemented domain and execution contracts
+
+Domain records are immutable dataclasses validated at construction. IDs use
+UUIDs; artifact criteria use relative POSIX paths; history timestamps must be UTC.
+These checks validate record values, not filesystem existence or containment
+through symlinks. Storage and workspace implementations must enforce those I/O
+boundaries when they are added.
+
+`Attempt.accept_result` checks confirmed submission/completion, process evidence,
+required artifact verification metadata, and named check results before allowing
+success. `Task.accept_attempt` requires the matching successful attempt. Artifact
+verification and check execution happen outside the domain; their evidence must
+be supplied by the engine. Terminal attempts cannot be revived by late output.
+An input wait remembers whether it interrupted startup or active execution and
+returns to that state only after a matching response is resolved.
+
+In `domain/events.py`, adapters emit typed `Observation` values. Storage will
+assign durable IDs to produce `Event` records; this step does not implement
+persistence. Events have versioned serialization, provenance, and strict payload
+validation. Only engine-sourced observations may declare task/attempt/process
+state changes, and clients cannot resolve their own input requests. Replay uses
+increasing event IDs rather than sorting by timestamps.
+
+`execution.py` defines `ExecutionRequest`, `ExecutionBackend`, and
+`ExecutionHandle`. Requests validate ownership, fresh attempt/session state,
+tested client versions, and required capabilities. `Support.UNKNOWN` and
+`Support.UNSUPPORTED` both reject a required capability. Live input, continuation,
+and forced cleanup must be requested and supported explicitly; no client-specific
+behavior is assumed by these interfaces. `adapters/base.py` defines argument-list
+invocations and incremental client interpretation through `ClientAdapter`.
+The adapter-observation validator enforces the prepared session's provenance,
+client source, and absence of adapter-assigned durable IDs before persistence.
+
+Input request records carry ownership and resolution metadata. `UserInput` is an
+ephemeral value with its content excluded from its representation and from event
+schemas; it must never be serialized or logged. Claim/resolution operations return
+new request records. Atomic ownership enforcement will require storage
+transactions; these value methods are not cross-process locks. `ActiveClock`
+snapshots account for monotonic elapsed time and exclude only confirmed input
+waits. Unknown prompts and suspected stalls do not pause active time.
 
 ## Execution lifecycle and acceptance
 
