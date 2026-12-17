@@ -76,6 +76,7 @@ Run the automated checks from the repository root:
 python -m unittest discover -s tests -v
 ```
 
-These checks use pipes and temporary directories. PTY allocation, terminal line
-discipline, client interpretation, and production process ownership are Step 2
-and later work.
+Fixture checks use pipes and temporary directories; separate harness tests
+exercise actual PTYs. See [the development spike instructions](../../DEVELOPMENT.md)
+for manual PTY use. Real-client interpretation and production transport remain
+later work.

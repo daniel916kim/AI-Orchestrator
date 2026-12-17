@@ -1,4 +1,4 @@
-"""Check fixture behavior through pipes; owned PTY transport follows in Step 2."""
+"""Check fixture behavior through pipes independently of the PTY harness."""
 
 import asyncio
 import codecs
