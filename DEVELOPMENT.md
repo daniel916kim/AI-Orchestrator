@@ -1,5 +1,8 @@
 # Development
 
+See [Architecture](docs/ARCHITECTURE.md) for component responsibilities, execution
+semantics, and the distinction between the target design and current probes.
+
 Use Python 3.12 or newer on macOS or Linux. The `.python-version` file selects
 3.12 for tools that support it; pip does not install Python or read that file.
 
