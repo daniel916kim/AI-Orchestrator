@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ai-orchestrator"
+version = "0.1.0"
+description = "Local orchestration of AI command-line agents through pseudoterminals."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+ai-orchestrator = "ai_orchestrator.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ai_orchestrator"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src/ai_orchestrator"]
+

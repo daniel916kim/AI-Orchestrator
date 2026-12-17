@@ -1,0 +1,6 @@
+# Install the local project in editable mode.
+-e .
+
+# Development tools
+mypy==1.20.2
+ruff==0.17.8
