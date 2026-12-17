@@ -1,0 +1,81 @@
+# Fake terminal client
+
+`fake_terminal_client.py` is a standalone Python fixture for macOS and Linux. It
+uses only the standard library, never launches an AI client, and writes only
+`result.txt` in the explicitly supplied artifact directory. Run it directly:
+
+```sh
+python tests/fixtures/fake_terminal_client.py \
+  --scenario complete --artifact-dir /tmp/orchestrator-fixture
+```
+
+At the `ready` event, enter `TASK example task`. A successful scenario writes the
+artifact and emits `artifact` followed by `completed`. The persistent scenario
+then waits for `QUIT`. Use a fresh disposable artifact directory for each run.
+This fixture protocol makes no claims about Codex invocation or terminal behavior.
+
+## Framing and synchronization
+
+Commands are UTF-8 lines: `TASK <text>`, `RESPOND <text>`, `ACK`, `CONTINUE`, and
+`QUIT`. Only the command expected at the current scenario stage is accepted.
+EOF or an unexpected command produces `protocol_error` and exit code 2. Response
+contents are consumed without being echoed or saved. Task text appears in the
+artifact. Input is single-line; the fixture does not implement shell commands.
+
+Events are flushed JSON objects, one per line, with an `event` field. There is one
+exception: an `output_chunk` header is immediately followed by exactly `size` raw
+bytes, without an extra newline. Read that many bytes, then send `ACK`. The next
+JSON event starts immediately after those bytes. This handshake prevents chunks
+from coalescing across acknowledgements; a consumer must still handle arbitrary
+OS read boundaries within each chunk.
+
+The `split-output` scenario splits a UTF-8 character and an ANSI escape sequence
+across acknowledged chunks and includes a carriage-return redraw. `output-burst`
+emits 256 KiB, exceeding ordinary read buffers. Raw output includes terminal
+controls: capture it rather than replaying it to a terminal.
+
+## Scenarios
+
+| Scenario | Behavior after startup |
+|---|---|
+| `complete` | Accept task, write artifact, emit completion, exit 0 |
+| `persistent` | Complete task, emit `idle`, wait for `QUIT`, emit `bye`, exit 0 |
+| `input-wait` | Emit `input_request`, wait for `RESPOND`, emit `resumed`, complete |
+| `unknown-input` | Emit `unrecognized_prompt`, wait for `RESPOND`, resume and complete |
+| `misleading-prompt` | Emit an `answer` containing input-request-like text, complete |
+| `early-artifact` | Write artifact, emit completion-like answer text, emit `awaiting_continue`, wait for `CONTINUE`, then emit real completion |
+| `split-output` | Emit acknowledged chunks with split UTF-8/ANSI and redraw bytes, complete |
+| `output-burst` | Emit a large acknowledged raw chunk, complete |
+| `hang` | Emit `hanging` after submission, then remain silent |
+| `abrupt-exit` | Emit `exiting` after submission, exit 23 without normal cleanup |
+| `exit-without-artifact` | Accept task, exit 0 without an artifact or completion event |
+| `startup-failure` | Emit `startup_failed`, exit 17 before accepting a task |
+| `spawned-child` | Accept task, start a child, emit `child_started` with PID, wait |
+| `ignore-first-cancel` | Start a child and wait; emit `cancel_ignored` for first cancellation signal |
+
+`completed` identifies a fixture turn boundary, not acceptance by an orchestrator.
+Process exit, answer text, and artifact existence are deliberately separate signals.
+
+## Cancellation and deadlines
+
+SIGINT or SIGTERM normally emits `cancelled` and exits 130. In
+`ignore-first-cancel`, the first such signal is acknowledged and ignored; a second
+cancels. Children are terminated, reaped, and reported with `child_stopped` before
+normal cancellation or deadline exit. A child inherits the parent's process group
+so a future PTY harness can also exercise group signalling. SIGKILL cannot run
+fixture cleanup; a harness must own and clean up the entire process group.
+
+Every invocation has a safety deadline (`--timeout`, positive integer seconds,
+default 30). Expiry emits `deadline_exceeded`, cleans up children, and exits 124.
+The test runner also bounds each scenario to 10 seconds and kills its owned
+process group on failure. No sleeps coordinate normal scenario progress.
+
+Run the automated checks from the repository root:
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+These checks use pipes and temporary directories. PTY allocation, terminal line
+discipline, client interpretation, and production process ownership are Step 2
+and later work.

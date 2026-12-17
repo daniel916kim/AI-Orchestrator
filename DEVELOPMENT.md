@@ -26,6 +26,7 @@ updating a development tool, edit `requirements.txt`. Then rerun the install
 command and appropriate checks.
 
 ```sh
+python -m unittest discover -s tests -v
 ruff check --no-cache .
 ruff format --check --no-cache .
 mypy --cache-dir=/dev/null
@@ -34,7 +35,16 @@ python -m ai_orchestrator --version
 ```
 
 These check commands avoid creating Ruff and mypy cache folders. Automated
-behavior tests will be added with the fake terminal client implementation.
+behavior tests use a deterministic fake terminal client with temporary artifact
+directories and bounded execution; no AI clients or credentials are required.
+See [the fixture protocol and scenarios](tests/fixtures/README.md). These checks
+use pipes; PTY compatibility checks will follow in the spike harness.
+
+To type-check the fixture and tests as well as application code:
+
+```sh
+mypy --cache-dir=/dev/null src/ai_orchestrator tests
+```
 
 To build a wheel:
 
