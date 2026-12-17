@@ -120,10 +120,28 @@ for a reported client launch failure, and 2 for harness configuration/input erro
 Otherwise the harness returns the client process status, which does not establish
 task acceptance.
 
-For the Step 3 Codex probe, substitute its absolute executable path and arguments
-verified from that installed version's help, and use a disposable Git repository
-as `--cwd`. Real-client checks remain manual. Codex protocol and permission
-compatibility have not yet been established.
+The [Codex compatibility report](docs/CODEX_COMPATIBILITY.md) records the Step 3
+real-client findings, supported invocation, evidence, and open capability limits.
+The tested exec mode provides structured completion under the PTY, but rejects
+human approval requests; full interactive input and forced tool-process cleanup
+remain unresolved. No production adapter is implemented yet.
+
+To explicitly repeat the bounded real-client artifact checks:
+
+```sh
+python -m scripts.probe_codex_compatibility \
+  --executable "$(command -v codex)" \
+  --output-dir /private/tmp/my-new-codex-probe --repeat 3 --timeout 90
+```
+
+Choose a new evidence directory. This uses the existing client login and service
+connection and creates disposable repositories under that directory. It preserves
+on-request approvals and workspace-write sandboxing, does not answer prompts, and
+stops on the first failed case without retrying. Real probes are opt-in and never
+run as part of automated tests. The surrounding execution environment must permit
+the client to initialize its own runtime and connect to its service. Keep raw
+evidence outside Git and follow the report's limitations before using another
+client version or policy.
 
 ## Building
 
