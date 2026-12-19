@@ -24,5 +24,6 @@ implementation status, and [Development](DEVELOPMENT.md) for setup and checks.
 The current CLI supports help/version. Library foundations now include Codex
 preflight, an incremental Codex exec adapter, and
 [single-task specifications](examples/task.json) with isolated worktree
-preparation. Task execution and the background supervisor are still being
-implemented.
+preparation. The asynchronous library backend now collects durable execution
+evidence; result validation, the background supervisor, and run commands are
+still being implemented.

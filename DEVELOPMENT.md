@@ -17,7 +17,8 @@ ai-orchestrator --help
 
 The requirements file installs the local package in editable mode, so source
 changes are immediately available without reinstalling it. The current CLI
-supports help and version output; agent execution is not implemented yet.
+supports help and version output. Execution is available through the library
+backend; user-facing run commands are not implemented yet.
 
 `pyproject.toml` contains package metadata, runtime dependency declarations, the
 build configuration, and tool settings. `requirements.txt` installs the project
@@ -123,7 +124,7 @@ client text; permissions do not make them safe to publish.
 The console in `scripts/codex_pty_spike.py` uses the shared implementation in
 `src/ai_orchestrator/transport/pty.py` and process helpers in `transport/process.py`.
 It adds operator commands, not a separate launch or cleanup path. The transport
-is synchronous; the future backend/supervisor must provide event-loop integration.
+is synchronous; the execution backend integrates it through an owner thread.
 
 The harness launches one explicitly configured client with an argument
 list and no shell. It gives the client a controlling terminal, configurable size,
@@ -200,7 +201,7 @@ real-client findings, supported invocation, evidence, and open capability limits
 The tested exec mode provides structured completion under the PTY, but rejects
 human approval requests; full interactive input and forced tool-process cleanup
 remain unresolved. The production stream adapter is now implemented; the
-execution backend is still pending.
+execution backend now connects it to durable lifecycle records.
 
 To explicitly repeat the bounded real-client artifact checks:
 
@@ -242,7 +243,7 @@ directly inside the workspace. Prompts are capped at 32 KiB without stdin fallba
 tool-executing production configurations. Configuration cannot mark that
 capability supported. Explicitly bounded configurations can request
 `forced_cleanup=False`; that removes a requirement and does not prove cleanup or
-authorize arbitrary tools. The future backend must apply this gate immediately
+authorize arbitrary tools. The backend applies this gate immediately
 before launch rather than trust a caller-supplied version string.
 
 Invocations now carry validated environment overrides through the shared PTY
@@ -280,8 +281,8 @@ python -m unittest discover -s tests -p test_codex_profile.py -v
 focused briefs, and the `prepare_submission(spec, config, store)` library entry
 point. [The example task](examples/task.json) documents the input shape. This is
 preparation only: the CLI still supports help/version, and no client or check is
-started. The stream adapter is implemented; the execution backend and supervisor
-follow in later steps.
+started by preparation. The stream adapter and execution backend are implemented;
+the background supervisor follows in a later step.
 
 Load and validate a specification without creating workspaces:
 
@@ -310,7 +311,7 @@ example retains the default forced-cleanup requirement and is currently blocked
 by that capability gate before any worktree allocation. Tests explicitly use a
 bounded fixture configuration with `forced_cleanup=false`; this does not resolve
 the real cleanup limitation. Preparation checks declared policy/capability
-support; the actual client version/host is checked immediately before a future
+support; the actual client version/host is checked immediately before execution
 launch. No preparation call launches a version probe or AI task.
 
 For an accepted configuration, preparation resolves the revision to a full commit
@@ -433,6 +434,102 @@ captures confirms three successful artifact streams, the denied-command stream,
 and ambiguous startup/cancellation streams; this replay creates no new client
 compatibility evidence or cleanup guarantee.
 
+## Asynchronous execution backend
+
+`orchestration/backend.py` implements `ExecutionBackend` and `ExecutionHandle` as
+`PtyExecutionBackend` and `PtyExecutionHandle`. The default adapter factory reads
+the owned prepared specification and creates a fresh Codex adapter with its
+accepted requirements. The Codex version/policy gate remains enforced. Adapter
+factories can be injected as trusted test/implementation dependencies; task JSON
+cannot supply executable Python code or factories.
+
+Construct the backend with a `Store` owned by the calling event-loop thread.
+`await backend.start(request)` verifies that the request matches fresh durable
+records and reserves one execution transactionally. It rejects dependencies,
+stale requests, escaped workspaces, and occupied/unresolved capacity. The future
+supervisor must still hold exclusive state-directory ownership and reserve
+capacity before workspace preparation; the backend is not that service.
+
+Each execution uses a dedicated thread with its own SQLite connection, adapter,
+and PTY. Invocation preparation/version inspection, pumping, writes, signals,
+and closure run there. Adapter invocation paths/dimensions must match the
+requested client/workspace/session. No SQLite connection moves between threads,
+and blocking PTY cleanup does not run on the event loop. Transport callbacks
+queue validated observations; lifecycle/persistence work happens after the
+callback returns. State changes and corresponding observations commit together.
+
+`handle.events(after_event_id=...)` replays committed attempt/session history in
+pages of at most 128 records and then follows changes. Wakeups are coalesced;
+subscribers have no output queue. A slow, disconnected, or cancelled subscriber
+does not stop capture or execution. `collect_result()` is repeatable, and
+cancelling a result waiter does not cancel the client. Explicit `cancel(reason)`
+acknowledges the durable request before cleanup completes. `backend.aclose()`
+cancels and joins its current owner thread; it is an explicit shutdown action.
+
+Run limits supply the active deadline and transcript cap, including the default
+30 minutes and 100 MiB. Confirmed input waits pause `ActiveClock`; unknown prompts
+and silence do not. Backend startup and input-acknowledgement deadlines default
+to 15 and 5 seconds, bounded control writes to 1 second, and each cancellation
+escalation stage to 1.5 seconds. Timing snapshots record startup, confirmed waits,
+resumption, periodic progress, and stop. Declared project-check deadlines remain
+stored in the specification; project-check execution belongs to Step 5.
+
+Submission becomes unknown immediately before PTY launch because argument
+submission may already have effects. Missing startup/turn confirmation cannot
+prove that nothing ran. Preflight and owner-thread creation failures before any
+client launch are recorded separately as known pre-submission failures. There
+are no automatic retries. Protocol ambiguity interrupts work without guessing
+success, and cancellation freezes terminal state before cleanup output is applied.
+
+The pending-observation buffer defaults to 256 records, the client-event budget
+to 4096, and the input-command queue to eight bounded responses. Overflow
+interrupts execution explicitly. Raw/display capture retains the transport cap,
+continues draining/parsing after truncation, and escapes replay controls. Output
+metadata is aggregated by bytes/time rather than written per read; interim
+output events are capped at 4096 with a final summary. Periodic timing events are
+also capped. Lifecycle and cleanup evidence survive output truncation. The
+transport records actual PTY EOF; closing a descriptor without fully draining
+output cannot certify completion. Transcript rotation remains deferred.
+
+The extra `claim_input(request_id, owner_id)` method enforces one durable owner.
+`submit_input(UserInput(...))` validates the current claim/capability/request,
+encodes the response, and sends it once. Resolution and resumption wait for a
+typed `InputAcknowledged` observation from the adapter. An acknowledgement timeout,
+partial/uncertain write, stale response, or unsupported prompt never triggers
+automatic resending. Response contents remain ephemeral and are not stored in
+events/input records; client output can still echo secrets into sensitive raw
+transcripts. Tests exercise acknowledgement using the deterministic fake adapter.
+Codex exec continues to reject live input and resume.
+
+Cleanup evidence distinguishes group absence, closed descriptors/selectors,
+direct-child reaping, and supported tool cleanup. Group existence probes use
+signal zero only and cannot authorize termination of a reused group. The real Codex
+out-of-group cleanup capability is still unknown. Neither fake success nor an
+absent PTY group upgrades it: configurations requiring it fail preflight, and
+an explicitly bounded run without verified tool cleanup retains a durable
+cleanup hold. Starting another backend cannot bypass that hold. Persisted live
+sessions or sessions missing final cleanup evidence also block new execution;
+automatic recovery and hold resolution remain deferred.
+
+`collect_result()` returns execution evidence and stores it on the attempt.
+Healthy executions remain `running` pending independent artifact/check validation;
+no artifacts are marked verified and no task/run becomes successful here. Failed,
+interrupted, and cancelled executions retain their result/history. Command
+failures, process exit, turn completion, and cleanup remain separate evidence.
+Step 5 supplies artifact verification, project checks, and final acceptance.
+
+Run the fake-backed production-path suite:
+
+```sh
+python -m unittest discover -s tests -p test_backend.py -v
+```
+
+It covers real PTYs, replay/backpressure, deadlines, input ownership/acknowledgement,
+partial writes, delayed completion, cancellation/child cleanup, bounded queues,
+preflight/startup/persistence exceptions, and persistent cleanup holds. A fake
+executable also drives the default Codex adapter factory over a real PTY. No real
+AI client, login credentials, or service connection is used by these tests.
+
 ## Integrated foundation checks
 
 Phase 1's final checks use `tests/fixtures/fake_adapter.py`, which implements
@@ -470,9 +567,10 @@ explicit output directory. Real-client evidence locations and reproduction
 commands are in [the compatibility report](docs/CODEX_COMPATIBILITY.md#reproduction-and-evidence).
 Do not commit raw captures. No real AI clients are started by the test suite.
 
-Phase 1's six steps are implemented. Phase 2 still needs the Codex execution
-backend, background supervisor, run commands, and detach/reconnect. The exec
-adapter and isolated workspace preparation are implemented. The tested Codex exec
+Phase 1's six steps are implemented. Phase 2 still needs independent result/check
+validation, the background supervisor, run commands, and detach/reconnect. The
+exec adapter, execution backend, and isolated workspace preparation are implemented.
+The tested Codex exec
 mode cannot accept live human approvals;
 forced cleanup of tool sessions outside the owned PTY group remains unresolved.
 Fake-client success does not enable those capabilities. macOS is verified;

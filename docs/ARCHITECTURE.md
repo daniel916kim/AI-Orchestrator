@@ -22,8 +22,7 @@ Typed domain records, lifecycle/acceptance rules, normalized event schemas,
 execution/adapter protocols, configuration, and SQLite storage are implemented.
 The shared POSIX PTY transport and owned-process helpers are also implemented;
 the spike console and integrated fixture checks use that same implementation.
-Production execution backends, the supervisor, and
-scheduling are still to be implemented. The development harness cancels
+The supervisor and scheduling are still to be implemented. The development harness cancels
 its client when it closes; it does not provide background execution or reconnect.
 
 Phase 2 now has an evidence-bound Codex exec preflight in
@@ -31,7 +30,7 @@ Phase 2 now has an evidence-bound Codex exec preflight in
 actual executable version before preparing the fixed invocation. Configuration
 cannot enable unobserved capabilities. Invocations carry explicit environment
 overrides through the shared transport; the tested exec profile selects
-`TERM=dumb`. The backend and supervisor are not implemented yet. Forced
+`TERM=dumb`. The supervisor is not implemented yet. Forced
 cleanup remains unknown and required by default, blocking general tool execution
 until out-of-group ownership/containment is established. See the
 [preflight development notes](../DEVELOPMENT.md#phase-2-codex-execution-preflight).
@@ -54,8 +53,19 @@ preserves reported usage, and confirms a turn only after a valid marker and EOF.
 Failed commands remain independent failure evidence, and malformed/unknown
 protocol data cannot become success. Raw terminal output remains in transport
 transcripts. The adapter does not modify persistence, run checks, or accept tasks;
-the future backend must require process exit and independent artifact/check
-evidence. See [stream interpretation](../DEVELOPMENT.md#codex-exec-stream-adapter).
+the backend requires process exit while independent artifact/check validation
+remains Step 5 work. See [stream interpretation](../DEVELOPMENT.md#codex-exec-stream-adapter).
+
+`orchestration/backend.py` now connects those contracts through one dedicated
+PTY/adapter/SQLite owner thread per execution, with one active execution admitted
+at a time. It persists lifecycle changes before event replay, accounts for active
+time, handles acknowledged input delivery, and separates cancellation requests
+from verified cleanup. Event consumers replay bounded pages from SQLite without
+per-subscriber output queues. Unknown cleanup or missing finalization evidence
+blocks replacement even through a new backend instance. Healthy execution results
+remain unaccepted until independent validation; the backend does not mark tasks
+successful or implement supervisor detach/reconnect. See the
+[backend reference](../DEVELOPMENT.md#asynchronous-execution-backend).
 
 Phase 1's six foundation steps are complete. Integration checks run a fixture
 adapter through the shared transport, persist lifecycle/input events, verify
@@ -75,7 +85,7 @@ version-specific details.
 
 | Area | Decision and reason |
 |---|---|
-| Runtime | Python 3.12+ with type annotations; the target engine uses asynchronous I/O for concurrency. The shared transport currently exposes a synchronous pump that future backends must integrate with their event loop. |
+| Runtime | Python 3.12+ with type annotations; async handles use a dedicated owner thread for the synchronous PTY transport and a separate SQLite connection per execution. |
 | Platforms | macOS first; verify Linux before the first release. Native Windows support is deferred. |
 | Deployment | Local, single-user operation with one execution owner per state directory. Distributed or shared execution is deferred. |
 | Interface | CLI first, separate from the engine so scheduling does not depend on a terminal UI. |
@@ -338,8 +348,8 @@ both be established before declaring a workflow supported.
 
 ## Validation and evolution
 
-Phase 2 must connect the implemented Codex adapter to an execution backend and background supervisor,
-CLI detach/reconnect, durable execution/input handling, and isolated editing.
+Phase 2 must add independent result validation, the background supervisor, and
+CLI detach/reconnect to the implemented adapter/backend and isolated preparation.
 Live input for the tested Codex exec mode is unavailable, and forced cleanup of
 tool sessions outside the owned group must be resolved or explicitly blocked.
 Linux, resume, and additional permission policies need separate compatibility

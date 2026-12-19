@@ -83,7 +83,16 @@ for manual PTY use. `fake_adapter.py` interprets the fixture framing through the
 shared library transport in the integrated lifecycle tests. `fake_lifecycle.py`
 connects that adapter to configuration, domain rules, and SQLite. Both helpers
 remain test code. The production Codex adapter is implemented separately in
-`src/ai_orchestrator/adapters/codex.py`; the execution backend is still later work.
+`src/ai_orchestrator/adapters/codex.py`. The production execution backend is
+implemented in `orchestration/backend.py`.
+
+`backend_adapter.py` adapts the same deterministic client to the production
+backend contract. Its invocation supplies `--initial-task` as an argument and
+`--automatic-output` to stream split/burst output without fixture-only ACK writes.
+Default fixture behavior and its original handshake tests are unchanged. The
+backend fixture emits typed input acknowledgement after `resumed` and treats
+artifact signals as unverified diagnostics. Only the test fixture declares its
+known same-group cleanup capability; it cannot establish real Codex tool cleanup.
 
 ## Codex structural fixtures
 

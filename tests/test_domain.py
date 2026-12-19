@@ -11,6 +11,7 @@ from ai_orchestrator.adapters.base import Invocation, validate_adapter_observati
 from ai_orchestrator.domain.events import (
     ArtifactRecorded,
     AttemptStateChanged,
+    CleanupObserved,
     ClientFailureObserved,
     ClientSessionObserved,
     CommandOutcomeObserved,
@@ -19,6 +20,8 @@ from ai_orchestrator.domain.events import (
     Event,
     EventScope,
     EventSource,
+    ExecutionTimingObserved,
+    InputAcknowledged,
     InputRequested,
     InputResolved,
     Observation,
@@ -418,6 +421,9 @@ class EventTests(DomainFixture):
             CommandOutcomeObserved("item-1", "completed", 0),
             CommandOutcomeObserved("item-2", "failed", 1),
             ClientFailureObserved(Failure("client_error", "Client task failed")),
+            InputAcknowledged(self.request.id),
+            ExecutionTimingObserved(1.25, self.request.id),
+            CleanupObserved(True, True, False),
         )
         scope = EventScope.for_attempt(self.ref, self.session.id)
         events = []
@@ -433,6 +439,8 @@ class EventTests(DomainFixture):
                             AttemptStateChanged,
                             ProcessStateChanged,
                             InputResolved,
+                            ExecutionTimingObserved,
+                            CleanupObserved,
                         ),
                     )
                     else EventSource.CLIENT

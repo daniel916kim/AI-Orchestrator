@@ -130,6 +130,7 @@ class PtyTransport:
         self.client_pid: int | None = None
         self.launch_failed = False
         self.closed = False
+        self.output_eof = False
         self.last_display = ""
         self.captured = 0
         self.total_output = 0
@@ -258,6 +259,8 @@ class PtyTransport:
                     raise
                 data = b""  # Linux PTY hangup; macOS may return EOF instead.
             if not data:
+                if key.data == "output":
+                    self.output_eof = True
                 self.selector.unregister(key.fd)
                 continue
             if key.data == "output":

@@ -203,6 +203,46 @@ class ClientFailureObserved:
             raise ValueError("client failure must be Failure")
 
 
+@dataclass(frozen=True, slots=True)
+class InputAcknowledged:
+    """Client confirms a sent response; the engine still owns input resolution."""
+
+    request_id: UUID
+
+    def __post_init__(self) -> None:
+        v.identifier(self.request_id, "acknowledged request id")
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionTimingObserved:
+    active_seconds: float
+    waiting_request_id: UUID | None = None
+    stopped: bool = False
+
+    def __post_init__(self) -> None:
+        v.number(self.active_seconds, "active seconds")
+        v.boolean(self.stopped, "stopped")
+        if self.waiting_request_id is not None:
+            v.identifier(self.waiting_request_id, "waiting request id")
+        if self.stopped and self.waiting_request_id is not None:
+            raise ValueError("stopped timing cannot wait for input")
+
+
+@dataclass(frozen=True, slots=True)
+class CleanupObserved:
+    group_absent: bool
+    descriptors_closed: bool
+    tool_cleanup_verified: bool
+
+    def __post_init__(self) -> None:
+        for name in self.__dataclass_fields__:
+            v.boolean(getattr(self, name), name)
+
+    @property
+    def confirmed(self) -> bool:
+        return self.group_absent and self.descriptors_closed and self.tool_cleanup_verified
+
+
 type Payload = (
     RunStateChanged
     | TaskStateChanged
@@ -219,6 +259,9 @@ type Payload = (
     | ClientSessionObserved
     | CommandOutcomeObserved
     | ClientFailureObserved
+    | InputAcknowledged
+    | ExecutionTimingObserved
+    | CleanupObserved
 )
 
 
@@ -238,6 +281,9 @@ class EventKind(StrEnum):
     CLIENT_SESSION_OBSERVED = "client_session_observed"
     COMMAND_OUTCOME_OBSERVED = "command_outcome_observed"
     CLIENT_FAILURE_OBSERVED = "client_failure_observed"
+    INPUT_ACKNOWLEDGED = "input_acknowledged"
+    EXECUTION_TIMING_OBSERVED = "execution_timing_observed"
+    CLEANUP_OBSERVED = "cleanup_observed"
 
 
 class EventSource(StrEnum):
@@ -262,6 +308,9 @@ _KINDS: dict[type[object], EventKind] = {
     ClientSessionObserved: EventKind.CLIENT_SESSION_OBSERVED,
     CommandOutcomeObserved: EventKind.COMMAND_OUTCOME_OBSERVED,
     ClientFailureObserved: EventKind.CLIENT_FAILURE_OBSERVED,
+    InputAcknowledged: EventKind.INPUT_ACKNOWLEDGED,
+    ExecutionTimingObserved: EventKind.EXECUTION_TIMING_OBSERVED,
+    CleanupObserved: EventKind.CLEANUP_OBSERVED,
 }
 
 
@@ -281,7 +330,14 @@ class Observation:
         v.enum(self.source, EventSource, "event source")
         if isinstance(
             self.payload,
-            (RunStateChanged, TaskStateChanged, AttemptStateChanged, ProcessStateChanged),
+            (
+                RunStateChanged,
+                TaskStateChanged,
+                AttemptStateChanged,
+                ProcessStateChanged,
+                ExecutionTimingObserved,
+                CleanupObserved,
+            ),
         ):
             if self.source is not EventSource.ENGINE:
                 raise ValueError("only the engine can author lifecycle state changes")
@@ -296,7 +352,10 @@ class Observation:
         ):
             raise ValueError("execution events require attempt provenance")
         if (
-            isinstance(self.payload, (ProcessStateChanged, OutputRecorded, ClientSessionObserved))
+            isinstance(
+                self.payload,
+                (ProcessStateChanged, OutputRecorded, ClientSessionObserved, CleanupObserved),
+            )
             and self.scope.session_id is None
         ):
             raise ValueError("process/output events require session provenance")
@@ -479,5 +538,24 @@ def _decode_payload(kind: EventKind, value: object) -> Payload:
                 _text(data["message"]),
                 _boolean(data["effects_uncertain"]),
             )
+        )
+    if kind is EventKind.INPUT_ACKNOWLEDGED:
+        return InputAcknowledged(_uuid(_record(value, {"request_id"})["request_id"]))
+    if kind is EventKind.EXECUTION_TIMING_OBSERVED:
+        data = _record(value, {"active_seconds", "waiting_request_id", "stopped"})
+        v.number(data["active_seconds"], "active seconds")
+        seconds = data["active_seconds"]
+        assert isinstance(seconds, (int, float))
+        return ExecutionTimingObserved(
+            float(seconds),
+            None if data["waiting_request_id"] is None else _uuid(data["waiting_request_id"]),
+            _boolean(data["stopped"]),
+        )
+    if kind is EventKind.CLEANUP_OBSERVED:
+        data = _record(value, {"group_absent", "descriptors_closed", "tool_cleanup_verified"})
+        return CleanupObserved(
+            _boolean(data["group_absent"]),
+            _boolean(data["descriptors_closed"]),
+            _boolean(data["tool_cleanup_verified"]),
         )
     raise ValueError("unsupported event payload kind")

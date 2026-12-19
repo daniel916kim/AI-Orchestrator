@@ -1,0 +1,805 @@
+"""Real PTYs and deterministic fake clients through the production async backend."""
+
+import asyncio
+import os
+import sys
+import tempfile
+import threading
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
+from uuid import uuid4
+
+from fixtures.backend_adapter import BackendFakeAdapter
+from fixtures.fake_adapter import VERSION
+
+from ai_orchestrator.adapters.base import ClientAdapter, Invocation
+from ai_orchestrator.adapters.codex import CodexAdapter
+from ai_orchestrator.adapters.codex_profile import (
+    OBSERVED_CAPABILITIES,
+    TESTED_VERSION,
+    CodexRequirements,
+)
+from ai_orchestrator.domain.events import (
+    CleanupObserved,
+    ClientFailureObserved,
+    CompletionObserved,
+    Diagnostic,
+    Event,
+    EventScope,
+    EventSource,
+    ExecutionTimingObserved,
+    InputRequested,
+    Observation,
+    OutputRecorded,
+)
+from ai_orchestrator.domain.models import (
+    Attempt,
+    AttemptRef,
+    AttemptResult,
+    Capabilities,
+    ClientProfile,
+    CompletionCriteria,
+    Failure,
+    InputStatus,
+    Run,
+    RunLimits,
+    SandboxMode,
+    Session,
+    Support,
+    Task,
+    Workspace,
+)
+from ai_orchestrator.domain.states import (
+    AttemptState,
+    CompletionState,
+    ProcessState,
+    SubmissionState,
+    TaskState,
+)
+from ai_orchestrator.execution import ExecutionBackend, ExecutionHandle, ExecutionRequest, UserInput
+from ai_orchestrator.orchestration.backend import (
+    BackendBusy,
+    BackendError,
+    BackendOptions,
+    PtyExecutionBackend,
+    PtyExecutionHandle,
+)
+from ai_orchestrator.orchestration.submission import TaskSpec
+from ai_orchestrator.orchestration.workspaces import write_private_json
+from ai_orchestrator.storage.database import Database
+from ai_orchestrator.storage.repositories import EventRepository, Store
+from ai_orchestrator.transport.pty import PtyConfig, PtyTransport
+
+
+class BackendTests(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.db = Database(self.root / "state")
+        self.addCleanup(self.db.close)
+        self.store = Store(self.db)
+        self.profile = ClientProfile(
+            uuid4(),
+            "fixture",
+            Path(sys.executable).resolve(),
+            (VERSION,),
+            Capabilities(
+                completion=Support.SUPPORTED,
+                live_input=Support.SUPPORTED,
+                forced_cleanup=Support.SUPPORTED,
+            ),
+            SandboxMode.WORKSPACE_WRITE,
+        )
+        self.store.profiles.add(self.profile)
+        self.adapters: list[BackendFakeAdapter] = []
+        self.options = BackendOptions(
+            startup_seconds=2, input_ack_seconds=0.3, io_seconds=0.3, grace_seconds=0.3
+        )
+
+    def request(
+        self, *, seconds: float = 5, cap: int = 1024 * 1024, profile: ClientProfile | None = None
+    ) -> ExecutionRequest:
+        selected = profile or self.profile
+        if selected.id != self.profile.id:
+            self.store.profiles.add(selected)
+        now = datetime.now(UTC)
+        run = Run(uuid4(), "fixture coding task", RunLimits(2, seconds, cap), now)
+        task = Task(uuid4(), run.id, "café task", CompletionCriteria(("result.txt",)))
+        owner = AttemptRef(run.id, task.id, uuid4())
+        workspace = Workspace(
+            uuid4(), owner, self.db.paths.directory(f"workspaces/{owner.attempt_id}")
+        )
+        attempt = Attempt(owner, selected.id, workspace.id, task.criteria)
+        session = Session(uuid4(), owner)
+        self.store.runs.add(run)
+        self.store.tasks.add_many((task,), at=now)
+        self.store.attempts.create(attempt, workspace, session, at=now)
+        task = self.store.tasks.transition(task, TaskState.READY, at=now)
+        return ExecutionRequest(
+            task, attempt, workspace, session, selected, selected.tested_versions[0]
+        )
+
+    def backend(
+        self,
+        scenario: str = "complete",
+        *,
+        options: BackendOptions | None = None,
+        factory: Callable[[ExecutionRequest], ClientAdapter] | None = None,
+    ) -> PtyExecutionBackend:
+        def create(request: ExecutionRequest) -> ClientAdapter:
+            adapter = BackendFakeAdapter(scenario)
+            self.adapters.append(adapter)
+            return adapter
+
+        backend = PtyExecutionBackend(
+            self.store, options=options or self.options, adapter_factory=factory or create
+        )
+
+        async def close() -> None:
+            try:
+                await backend.aclose()
+            except BackendError:
+                pass  # Failure-path tests inspect the original collect_result error.
+
+        self.addAsyncCleanup(close)
+        return backend
+
+    async def wait_event(
+        self, handle: PtyExecutionHandle, predicate: Callable[[Event], bool]
+    ) -> Event:
+        async def find() -> Event:
+            async for event in handle.events():
+                if predicate(event):
+                    return event
+            raise AssertionError("execution ended before expected event")
+
+        return await asyncio.wait_for(find(), 4)
+
+    async def wait_code(self, handle: PtyExecutionHandle, code: str) -> Event:
+        return await self.wait_event(
+            handle, lambda e: isinstance(e.payload, Diagnostic) and e.payload.code == code
+        )
+
+    async def result(self, handle: ExecutionHandle) -> AttemptResult:
+        return await asyncio.wait_for(handle.collect_result(), 6)
+
+    async def test_contract_collects_evidence_without_accepting_task_or_artifacts(self) -> None:
+        backend: ExecutionBackend = self.backend()
+        request = self.request()
+        handle = await backend.start(request)
+        result = await self.result(handle)
+        self.assertIsNone(result.failure)
+        self.assertEqual(result.completion, CompletionState.CONFIRMED)
+        self.assertEqual(result.submission, SubmissionState.SUBMITTED)
+        self.assertEqual(result.process_state, ProcessState.EXITED)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.artifacts, ())
+        self.assertEqual(result.checks, ())
+        self.assertEqual(self.store.tasks.get(request.task.id).state, TaskState.RUNNING)
+        attempt = self.store.attempts.get(request.attempt.owner.attempt_id)
+        self.assertEqual(attempt.state, AttemptState.RUNNING)
+        self.assertEqual(attempt.result, result)
+        with self.assertRaises(ValueError):
+            result.validate_success(request.task.criteria)
+        self.assertEqual(len(self.adapters), 1)
+
+    async def test_replay_cursor_slow_subscriber_and_truncated_burst_do_not_block_capture(
+        self,
+    ) -> None:
+        request = self.request(cap=128)
+        handle = await self.backend("output-burst").start(request)
+        slow = handle.events()
+        first = await anext(slow)
+        result = await self.result(handle)
+        self.assertIsNone(result.failure)
+        await slow.aclose()
+        replay = [event async for event in handle.events(after_event_id=first.id)]
+        self.assertTrue(replay)
+        self.assertEqual(sorted(set(event.id for event in replay)), [event.id for event in replay])
+        expected = self.store.events.list(
+            request.task.run_id, attempt_id=handle.owner.attempt_id, after_id=first.id
+        )
+        self.assertEqual(tuple(replay), expected)
+        output = [event.payload for event in replay if isinstance(event.payload, OutputRecorded)]
+        self.assertTrue(any(item.truncated for item in output))
+        self.assertLess(len(output), 10)
+        self.assertEqual((self.db.paths.root / output[-1].path).stat().st_size, 128)
+        self.assertGreater(self.adapters[0].received_bytes, 256 * 1024)
+        with Database(self.db.state_dir) as reopened:
+            self.assertEqual(Store(reopened).attempts.get(handle.owner.attempt_id).result, result)
+
+    async def test_one_thread_owns_adapter_transport_and_closure(self) -> None:
+        transports: list[PtyTransport] = []
+        identities: set[int] = set()
+
+        class TrackingTransport(PtyTransport):
+            def __enter__(self) -> "TrackingTransport":
+                identities.add(threading.get_ident())
+                super().__enter__()
+                return self
+
+            def pump(self, timeout: float = 0.1, *, cleanup: bool = False) -> bytes:
+                identities.add(threading.get_ident())
+                return super().pump(timeout, cleanup=cleanup)
+
+            def close(self) -> None:
+                identities.add(threading.get_ident())
+                super().close()
+
+        def create(
+            config: PtyConfig, *, on_output: Callable[[bytes], None] | None = None
+        ) -> PtyTransport:
+            transport = TrackingTransport(config, on_output=on_output)
+            transports.append(transport)
+            return transport
+
+        with patch("ai_orchestrator.orchestration.backend.PtyTransport", side_effect=create):
+            handle = await self.backend().start(self.request())
+            await self.result(handle)
+        self.assertEqual(identities, {handle._thread.ident})
+        self.assertNotIn(threading.get_ident(), identities)
+        transport = transports[0]
+        self.assertTrue(transport.closed)
+        self.assertEqual(
+            (transport.master, transport.status_fd, transport.control_fd), (-1, -1, -1)
+        )
+        self.assertTrue(
+            all(
+                s is not None and s.closed
+                for s in (transport.raw, transport.display, transport.history)
+            )
+        )
+        assert transport.process is not None
+        self.assertIsNotNone(transport.process.poll())
+        self.assertTrue(handle.cleanup_confirmed)
+
+    async def test_cancel_acknowledges_before_slow_cleanup_and_does_not_block_event_loop(
+        self,
+    ) -> None:
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        original = PtyTransport.close
+
+        def close(transport: PtyTransport) -> None:
+            if not transport.closed:
+                entered.set()
+                release.wait(2)
+            original(transport)
+
+        with patch.object(PtyTransport, "close", close):
+            handle = await self.backend("hang").start(self.request())
+            await self.wait_code(handle, "fixture_hanging")
+            await asyncio.wait_for(handle.cancel("explicit test cancellation"), 1)
+            self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+            self.assertFalse(handle._done.is_set())
+            self.assertTrue(
+                any(
+                    isinstance(e.payload, Diagnostic) and e.payload.code == "cancellation_requested"
+                    for e in self.store.events.list(handle.owner.run_id)
+                )
+            )
+            release.set()
+            result = await self.result(handle)
+        self.assertIsNotNone(result.failure)
+        self.assertEqual(
+            self.store.attempts.get(handle.owner.attempt_id).state, AttemptState.CANCELLED
+        )
+
+    async def test_running_and_waiting_cancellation_resolves_input_and_reaps_children(self) -> None:
+        for scenario in ("spawned-child", "ignore-first-cancel", "input-wait", "unknown-input"):
+            with self.subTest(scenario=scenario):
+                backend = self.backend(scenario)
+                handle = await backend.start(self.request())
+                if scenario in {"input-wait", "unknown-input"}:
+                    await self.wait_event(handle, lambda e: isinstance(e.payload, InputRequested))
+                else:
+                    await self.wait_code(handle, "fixture_child_started")
+                await handle.cancel("cancel owned fixture")
+                result = await self.result(handle)
+                self.assertEqual(
+                    self.store.attempts.get(handle.owner.attempt_id).state, AttemptState.CANCELLED
+                )
+                self.assertEqual(result.completion, CompletionState.AMBIGUOUS)
+                self.assertEqual(self.store.inputs.pending(handle.owner.run_id), ())
+                self.assertTrue(handle.cleanup_confirmed)
+                for pid in self.adapters[-1].child_pids:
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+
+    async def test_confirmed_input_wait_pauses_active_clock_and_response_is_not_persisted(
+        self,
+    ) -> None:
+        request = self.request(seconds=2)
+        handle = await self.backend("input-wait").start(request)
+        event = await self.wait_event(handle, lambda e: isinstance(e.payload, InputRequested))
+        assert isinstance(event.payload, InputRequested)
+        input_id, owner_id = event.payload.request_id, uuid4()
+        await handle.claim_input(input_id, owner_id)
+        await asyncio.sleep(2.2)  # Deliberately exceed the active budget during a confirmed wait.
+        response = UserInput(input_id, handle.owner, owner_id, "private-response-never-record-this")
+        await handle.submit_input(response)
+        result = await self.result(handle)
+        self.assertIsNone(result.failure)
+        self.assertEqual(self.store.inputs.get(input_id).status, InputStatus.RESPONDED)
+        timing = [
+            e.payload
+            for e in self.store.events.list(handle.owner.run_id)
+            if isinstance(e.payload, ExecutionTimingObserved)
+        ]
+        self.assertTrue(any(snapshot.waiting_request_id == input_id for snapshot in timing))
+        self.assertLess(timing[-1].active_seconds, 2)
+        self.assertTrue(timing[-1].stopped)
+        for row in self.db.connection.execute(
+            "SELECT payload FROM events UNION ALL SELECT payload FROM input_requests"
+        ):
+            self.assertNotIn(response.content, row[0])
+        for path in (self.db.state_dir / "transcripts").rglob("*"):
+            if path.is_file():
+                self.assertNotIn(response.content.encode(), path.read_bytes())
+
+    async def test_unknown_prompt_does_not_pause_deadline_and_cannot_receive_input(self) -> None:
+        handle = await self.backend("unknown-input").start(self.request(seconds=1))
+        event = await self.wait_event(handle, lambda e: isinstance(e.payload, InputRequested))
+        assert isinstance(event.payload, InputRequested)
+        owner = uuid4()
+        await handle.claim_input(event.payload.request_id, owner)
+        with self.assertRaises(ValueError):
+            await handle.submit_input(
+                UserInput(event.payload.request_id, handle.owner, owner, "no")
+            )
+        result = await self.result(handle)
+        self.assertIsNotNone(result.failure)
+        self.assertEqual(
+            self.store.attempts.get(handle.owner.attempt_id).state, AttemptState.INTERRUPTED
+        )
+        self.assertEqual(self.store.inputs.pending(handle.owner.run_id), ())
+
+    async def test_stale_duplicate_and_competing_input_responses_are_rejected(self) -> None:
+        handle = await self.backend("input-wait").start(self.request())
+        event = await self.wait_event(handle, lambda e: isinstance(e.payload, InputRequested))
+        assert isinstance(event.payload, InputRequested)
+        input_id, owner = event.payload.request_id, uuid4()
+        await handle.claim_input(input_id, owner)
+        with self.assertRaises(ValueError):
+            await handle.claim_input(input_id, uuid4())
+        with self.assertRaises(ValueError):
+            await handle.submit_input(UserInput(input_id, handle.owner, uuid4(), "wrong owner"))
+        response = UserInput(input_id, handle.owner, owner, "accepted")
+        await handle.submit_input(response)
+        with self.assertRaises((ValueError, BackendError)):
+            await handle.submit_input(response)
+        self.assertIsNone((await self.result(handle)).failure)
+
+    async def test_unacknowledged_input_times_out_without_resending_or_resolving_as_responded(
+        self,
+    ) -> None:
+        class NoAck(BackendFakeAdapter):
+            def prepare(self, request: ExecutionRequest) -> Invocation:
+                invocation = super().prepare(request)
+                code = (
+                    "import json, time; "
+                    "print(json.dumps({'event':'ready'}), flush=True); "
+                    "print(json.dumps({'event':'submitted'}), flush=True); "
+                    "print(json.dumps({'event':'input_request','id':'1'}), flush=True); "
+                    "input(); time.sleep(30)"
+                )
+                return replace(invocation, arguments=("-u", "-c", code))
+
+        backend = self.backend(factory=lambda r: NoAck("input-wait"))
+        handle = await backend.start(self.request())
+        event = await self.wait_event(handle, lambda e: isinstance(e.payload, InputRequested))
+        assert isinstance(event.payload, InputRequested)
+        owner = uuid4()
+        await handle.claim_input(event.payload.request_id, owner)
+        with self.assertRaises(BackendError):
+            await handle.submit_input(
+                UserInput(event.payload.request_id, handle.owner, owner, "unacknowledged")
+            )
+        result = await self.result(handle)
+        self.assertIsNotNone(result.failure)
+        self.assertEqual(
+            self.store.inputs.get(event.payload.request_id).status, InputStatus.CANCELLED
+        )
+        attempts = [
+            e
+            for e in self.store.events.list(handle.owner.run_id)
+            if isinstance(e.payload, Diagnostic) and e.payload.code == "input_delivery_started"
+        ]
+        self.assertEqual(len(attempts), 1)
+
+    async def test_uncertain_partial_input_write_interrupts_without_repeating_delivery(
+        self,
+    ) -> None:
+        handle = await self.backend("input-wait").start(self.request())
+        event = await self.wait_event(handle, lambda e: isinstance(e.payload, InputRequested))
+        assert isinstance(event.payload, InputRequested)
+        owner = uuid4()
+        await handle.claim_input(event.payload.request_id, owner)
+        original = PtyTransport.send
+        writes: list[int] = []
+
+        def partial(transport: PtyTransport, data: bytes, *, submission: bool = False) -> None:
+            writes.append(len(data))
+            original(transport, data[:2], submission=submission)
+            raise OSError("fixture partial write")
+
+        with patch.object(PtyTransport, "send", partial):
+            with self.assertRaises(BackendError):
+                await handle.submit_input(
+                    UserInput(event.payload.request_id, handle.owner, owner, "private")
+                )
+            await self.result(handle)
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(
+            self.store.inputs.get(event.payload.request_id).status, InputStatus.CANCELLED
+        )
+
+    async def test_early_artifacts_zero_exit_and_missing_completion_cannot_succeed(self) -> None:
+        for scenario in (
+            "ambiguous-completion",
+            "abrupt-exit",
+            "exit-without-artifact",
+            "early-artifact",
+        ):
+            with self.subTest(scenario=scenario):
+                handle = await self.backend(scenario).start(self.request(seconds=0.4))
+                result = await self.result(handle)
+                self.assertIsNotNone(result.failure)
+                self.assertNotEqual(
+                    self.store.attempts.get(handle.owner.attempt_id).state, AttemptState.SUCCEEDED
+                )
+                self.assertEqual(result.artifacts, ())
+        self.assertEqual(len(self.adapters), 4)
+
+    async def test_capacity_and_stale_attempts_are_rejected_without_new_launch(self) -> None:
+        backend = self.backend("hang")
+        first = self.request()
+        handle = await backend.start(first)
+        await self.wait_code(handle, "fixture_hanging")
+        second = self.request()
+        with self.assertRaises(BackendBusy):
+            await backend.start(second)
+        self.assertEqual(
+            self.store.attempts.get(second.attempt.owner.attempt_id).state, AttemptState.PENDING
+        )
+        await handle.cancel("finish capacity test")
+        await self.result(handle)
+        with self.assertRaises(BackendError):
+            await backend.start(first)
+        self.assertEqual(len(self.adapters), 1)
+
+    async def test_cleanup_uncertainty_persistently_blocks_replacement_execution(self) -> None:
+        profile = replace(
+            self.profile,
+            id=uuid4(),
+            capabilities=replace(self.profile.capabilities, forced_cleanup=Support.UNKNOWN),
+        )
+        backend = self.backend()
+        handle = await backend.start(self.request(profile=profile))
+        result = await self.result(handle)
+        self.assertIsNotNone(result.failure)
+        self.assertFalse(handle.cleanup_confirmed)
+        replacement = self.request()
+        with self.assertRaises(BackendBusy):
+            await backend.start(replacement)
+        with self.assertRaises(BackendBusy):
+            await self.backend().start(replacement)
+
+    async def test_adapter_provenance_failure_and_event_budget_stop_execution_with_cleanup(
+        self,
+    ) -> None:
+        class Invalid(BackendFakeAdapter):
+            def feed(
+                self, data: bytes, *, observed_at: datetime, eof: bool = False
+            ) -> tuple[Observation, ...]:
+                return (
+                    Observation(
+                        EventScope(uuid4()),
+                        Diagnostic("bad", "wrong scope"),
+                        observed_at,
+                        EventSource.CLIENT,
+                    ),
+                )
+
+        class Overflow(BackendFakeAdapter):
+            def feed(
+                self, data: bytes, *, observed_at: datetime, eof: bool = False
+            ) -> tuple[Observation, ...]:
+                return super().feed(data, observed_at=observed_at, eof=eof) + (
+                    self._observation(Diagnostic("first", "Fixture event"), observed_at),
+                    self._observation(Diagnostic("second", "Fixture event"), observed_at),
+                )
+
+        for factory, options in (
+            (lambda r: Invalid("complete"), self.options),
+            (lambda r: BackendFakeAdapter("complete"), replace(self.options, max_client_events=2)),
+            (
+                lambda r: Overflow("complete"),
+                replace(self.options, max_pending_observations=1),
+            ),
+        ):
+            with self.subTest(options=options):
+                handle = await self.backend(factory=factory, options=options).start(self.request())
+                result = await self.result(handle)
+                self.assertIsNotNone(result.failure)
+                self.assertTrue(handle.cleanup_confirmed)
+                self.assertLess(len(self.store.events.list(handle.owner.run_id)), 50)
+
+    async def test_final_persistence_error_reaps_transport_and_blocks_a_new_backend(self) -> None:
+        original = EventRepository.append
+
+        def fail_cleanup(repository: EventRepository, observation: Observation) -> Event:
+            if isinstance(observation.payload, CleanupObserved):
+                raise OSError("fixture persistence error")
+            return original(repository, observation)
+
+        backend = self.backend()
+        with patch.object(EventRepository, "append", fail_cleanup):
+            handle = await backend.start(self.request())
+            with self.assertRaises(BackendError):
+                await self.result(handle)
+        self.assertFalse(handle.cleanup_confirmed)
+        with self.assertRaises(BackendBusy):
+            await self.backend().start(self.request())
+
+    async def test_cancelling_a_result_waiter_does_not_cancel_execution(self) -> None:
+        handle = await self.backend("input-wait").start(self.request())
+        waiter = asyncio.create_task(handle.collect_result())
+        await self.wait_event(handle, lambda e: isinstance(e.payload, InputRequested))
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        self.assertFalse(handle._done.is_set())
+        await handle.cancel("explicit cancellation after detach")
+        await self.result(handle)
+
+    async def test_startup_deadline_and_preflight_failure_do_not_trigger_retry(self) -> None:
+        class StartupHang(BackendFakeAdapter):
+            def prepare(self, request: ExecutionRequest) -> Invocation:
+                return replace(
+                    super().prepare(request), arguments=("-u", "-c", "import time; time.sleep(30)")
+                )
+
+        backend = self.backend(
+            factory=lambda r: StartupHang("hang"),
+            options=replace(self.options, startup_seconds=0.2),
+        )
+        handle = await backend.start(self.request())
+        result = await self.result(handle)
+        assert result.failure is not None
+        self.assertEqual(result.failure.code, "startup_deadline")
+        self.assertEqual(result.submission, SubmissionState.UNKNOWN)
+        profile = replace(
+            self.profile,
+            id=uuid4(),
+            name="codex",
+            tested_versions=(TESTED_VERSION,),
+            capabilities=OBSERVED_CAPABILITIES,
+        )
+        preflight = self.backend(factory=lambda r: CodexAdapter())
+        with patch("ai_orchestrator.orchestration.backend.PtyTransport") as launch:
+            handle = await preflight.start(self.request(profile=profile))
+            result = await self.result(handle)
+        launch.assert_not_called()
+        assert result.failure is not None
+        self.assertEqual(result.failure.code, "preflight_rejected")
+        self.assertFalse(result.failure.effects_uncertain)
+        self.assertEqual(result.submission, SubmissionState.NOT_SUBMITTED)
+        self.assertEqual(
+            self.store.attempts.get(handle.owner.attempt_id).state, AttemptState.FAILED
+        )
+
+    async def test_late_completion_during_cancel_cannot_revive_terminal_attempt(self) -> None:
+        class Late(BackendFakeAdapter):
+            def feed(
+                self, data: bytes, *, observed_at: datetime, eof: bool = False
+            ) -> tuple[Observation, ...]:
+                observations = super().feed(data, observed_at=observed_at, eof=eof)
+                if any(
+                    isinstance(o.payload, Diagnostic) and o.payload.code == "fixture_cancelled"
+                    for o in observations
+                ):
+                    observations += (
+                        self._observation(
+                            CompletionObserved(CompletionState.CONFIRMED), observed_at
+                        ),
+                    )
+                return observations
+
+        handle = await self.backend(factory=lambda r: Late("hang")).start(self.request())
+        await self.wait_code(handle, "fixture_hanging")
+        await handle.cancel("cancel before completion")
+        result = await self.result(handle)
+        self.assertEqual(result.completion, CompletionState.AMBIGUOUS)
+        self.assertEqual(
+            self.store.attempts.get(handle.owner.attempt_id).state, AttemptState.CANCELLED
+        )
+        self.assertTrue(
+            any(
+                isinstance(e.payload, CompletionObserved)
+                and e.payload.state is CompletionState.CONFIRMED
+                and e.source is EventSource.CLIENT
+                for e in self.store.events.list(handle.owner.run_id)
+            )
+        )
+
+    async def test_client_failure_and_abnormal_exit_remain_separate_from_turn_completion(
+        self,
+    ) -> None:
+        class FailureAdapter(BackendFakeAdapter):
+            def feed(
+                self, data: bytes, *, observed_at: datetime, eof: bool = False
+            ) -> tuple[Observation, ...]:
+                observations = super().feed(data, observed_at=observed_at, eof=eof)
+                if any(
+                    isinstance(o.payload, CompletionObserved)
+                    and o.payload.state is CompletionState.CONFIRMED
+                    for o in observations
+                ):
+                    observations += (
+                        self._observation(
+                            ClientFailureObserved(
+                                Failure("command_failed", "Tool command failed.")
+                            ),
+                            observed_at,
+                        ),
+                    )
+                return observations
+
+        handle = await self.backend(factory=lambda r: FailureAdapter("complete")).start(
+            self.request()
+        )
+        result = await self.result(handle)
+        self.assertEqual(result.completion, CompletionState.CONFIRMED)
+        self.assertEqual(result.exit_code, 0)
+        self.assertIsNotNone(result.failure)
+
+        class BadExit(BackendFakeAdapter):
+            def prepare(self, request: ExecutionRequest) -> Invocation:
+                code = (
+                    "import json; "
+                    + "; ".join(
+                        f"print(json.dumps({{'event': {event!r}}}), flush=True)"
+                        for event in ("ready", "submitted", "completed")
+                    )
+                    + "; raise SystemExit(23)"
+                )
+                return replace(super().prepare(request), arguments=("-u", "-c", code))
+
+        handle = await self.backend(factory=lambda r: BadExit("complete")).start(self.request())
+        result = await self.result(handle)
+        self.assertEqual(result.completion, CompletionState.CONFIRMED)
+        self.assertEqual(result.exit_code, 23)
+        self.assertIsNotNone(result.failure)
+
+    async def test_thread_creation_failure_is_durable_and_known_pre_submission(self) -> None:
+        backend = self.backend()
+        request = self.request()
+        with patch.object(
+            threading.Thread, "start", side_effect=RuntimeError("fixture thread failure")
+        ):
+            with self.assertRaises(BackendError):
+                await backend.start(request)
+        attempt = self.store.attempts.get(request.attempt.owner.attempt_id)
+        self.assertEqual(attempt.state, AttemptState.FAILED)
+        self.assertEqual(attempt.submission, SubmissionState.NOT_SUBMITTED)
+        assert attempt.result is not None and attempt.result.failure is not None
+        self.assertFalse(attempt.result.failure.effects_uncertain)
+        self.assertEqual(len(self.adapters), 0)
+        handle = await backend.start(self.request())
+        self.assertIsNone((await self.result(handle)).failure)
+
+    async def test_default_codex_factory_uses_prepared_spec_and_real_pty_without_real_ai(
+        self,
+    ) -> None:
+        binary = self.root / "fake-codex"
+        fixture = Path(__file__).parent / "fixtures" / "codex_exec_success.jsonl"
+        binary.write_text(
+            f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+            f"if '--version' in sys.argv: print({TESTED_VERSION!r})\n"
+            f"else: sys.stdout.buffer.write(Path({str(fixture)!r}).read_bytes())\n"
+        )
+        binary.chmod(0o700)
+        profile = replace(
+            self.profile,
+            id=uuid4(),
+            name="codex",
+            executable=binary,
+            tested_versions=(TESTED_VERSION,),
+            capabilities=OBSERVED_CAPABILITIES,
+        )
+        request = self.request(profile=profile)
+        metadata = self.db.paths.directory("workspaces/metadata")
+        specification = TaskSpec(
+            self.root,
+            "HEAD",
+            request.task.brief,
+            ("result.txt",),
+            "codex",
+            requirements=CodexRequirements(needs_write=True, forced_cleanup=False),
+        )
+        write_private_json(metadata / "spec.json", specification.to_mapping())
+        backend = PtyExecutionBackend(self.store, options=self.options)
+        self.addAsyncCleanup(backend.aclose)
+        with (
+            patch("platform.system", return_value="Darwin"),
+            patch("platform.machine", return_value="arm64"),
+            patch("platform.mac_ver", return_value=("26.3", (), "")),
+        ):
+            handle = await backend.start(request)
+            result = await self.result(handle)
+        self.assertEqual(result.completion, CompletionState.CONFIRMED)
+        self.assertEqual(result.usage.input_tokens, 100)
+        self.assertEqual(
+            self.store.sessions.get(handle.session_id).client_session_id, "sanitized-client-session"
+        )
+        assert result.failure is not None
+        self.assertEqual(result.failure.code, "cleanup_uncertain")
+        self.assertFalse(handle.cleanup_confirmed)
+
+    async def test_input_queue_and_message_sizes_are_bounded_before_delivery(self) -> None:
+        entered, release = threading.Event(), threading.Event()
+
+        class Held(BackendFakeAdapter):
+            def prepare(self, request: ExecutionRequest) -> Invocation:
+                entered.set()
+                release.wait(3)
+                return super().prepare(request)
+
+        backend = self.backend(factory=lambda r: Held("complete"))
+        self.addCleanup(release.set)
+        handle = await backend.start(self.request())
+        self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+        response = UserInput(uuid4(), handle.owner, uuid4(), "invalid pending request")
+        with self.assertRaises(ValueError):
+            await handle.submit_input(replace(response, content="x" * 4097))
+        with self.assertRaises(ValueError):
+            await handle.cancel("\ud800")
+        queued = [
+            asyncio.create_task(handle.submit_input(response))
+            for _ in range(self.options.command_capacity)
+        ]
+        await asyncio.sleep(0)
+        with self.assertRaises(BackendBusy):
+            await handle.submit_input(response)
+        release.set()
+        outcomes = await asyncio.gather(*queued, return_exceptions=True)
+        self.assertTrue(all(isinstance(outcome, ValueError) for outcome in outcomes))
+        self.assertIsNone((await self.result(handle)).failure)
+
+    async def test_incomplete_cleanup_drain_never_certifies_terminal_output(self) -> None:
+        original = PtyTransport.close
+
+        def truncated(transport: PtyTransport) -> None:
+            original(transport)
+            transport.output_eof = False
+
+        with patch.object(PtyTransport, "close", truncated):
+            handle = await self.backend().start(self.request())
+            result = await self.result(handle)
+        self.assertEqual(result.completion, CompletionState.AMBIGUOUS)
+        assert result.failure is not None
+        self.assertEqual(result.failure.code, "output_drain_incomplete")
+        self.assertTrue(handle.cleanup_confirmed)
+
+    async def test_adapter_cannot_launch_outside_the_requested_workspace(self) -> None:
+        outside = self.root
+
+        class WrongWorkspace(BackendFakeAdapter):
+            def prepare(self, request: ExecutionRequest) -> Invocation:
+                return replace(super().prepare(request), cwd=outside)
+
+        with patch("ai_orchestrator.orchestration.backend.PtyTransport") as launch:
+            handle = await self.backend(factory=lambda r: WrongWorkspace("complete")).start(
+                self.request()
+            )
+            result = await self.result(handle)
+        launch.assert_not_called()
+        assert result.failure is not None
+        self.assertFalse(result.failure.effects_uncertain)
+        self.assertEqual(result.failure.code, "preflight_rejected")
