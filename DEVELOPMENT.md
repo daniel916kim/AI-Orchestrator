@@ -218,6 +218,60 @@ the client to initialize its own runtime and connect to its service. Keep raw
 evidence outside Git and follow the report's limitations before using another
 client version or policy.
 
+## Phase 2 Codex execution preflight
+
+`adapters/codex_profile.py` adds the evidence-bound launch gate for the future
+production adapter. It does not start tasks or implement streaming interpretation.
+`prepare_invocation()` validates the profile and requirements, checks the host
+and actual executable version, and returns the tested argument-list invocation.
+The initial host gate is macOS 26.3/arm64 and the recorded Codex build; changing
+either requires new compatibility evidence. No editor-extension path is embedded.
+
+Configuration cannot expand this support boundary. Extra arguments are rejected
+until specifically validated, including model/config overrides and alternate
+subcommands. The profile requires `on-request` approvals, the selected read-only
+or workspace-write sandbox, and observed completion support. Editing requires
+workspace-write. Live input, resume, repository-only reads, and network-denial
+requirements are blocked. The fixed invocation uses ephemeral exec with subagents
+disabled, JSON output, a multiline prompt argument, and a new final-message file
+directly inside the workspace. Prompts are capped at 32 KiB without stdin fallback.
+
+`CodexRequirements()` requires forced cleanup by default, so it currently blocks
+tool-executing production configurations. Configuration cannot mark that
+capability supported. Explicitly bounded configurations can request
+`forced_cleanup=False`; that removes a requirement and does not prove cleanup or
+authorize arbitrary tools. The future backend must apply this gate immediately
+before launch rather than trust a caller-supplied version string.
+
+Invocations now carry validated environment overrides through the shared PTY
+transport. Codex fixes `TERM=dumb` while inheriting the client's runtime/login
+environment. Environment values and input content are not added to event logs.
+
+To explicitly collect another bounded graceful-cancellation observation:
+
+```sh
+python -m scripts.probe_codex_compatibility \
+  --executable "$(command -v codex)" \
+  --output-dir /private/tmp/my-new-codex-cancellation-probe \
+  --case cancellation --timeout 60
+```
+
+This launches a real client in a private disposable repository. The requested
+tool records its identity and sleeps for at most 15 seconds; the harness requests
+cancellation once that identity is observed. Evidence includes whether the tool
+used a separate group/session and whether its reported PID was absent immediately
+after cleanup. Recorded PIDs are never used to send signals. A passing observation
+does not enable forced cleanup. `--case cancellation-forced` is rejected before
+launch or state creation because safe out-of-group ownership/containment is still
+unresolved. The artifact probe remains the default; cancellation runs once and
+does not retry uncertain work.
+
+Run the focused preflight tests without launching real AI clients:
+
+```sh
+python -m unittest discover -s tests -p test_codex_profile.py -v
+```
+
 ## Integrated foundation checks
 
 Phase 1's final checks use `tests/fixtures/fake_adapter.py`, which implements

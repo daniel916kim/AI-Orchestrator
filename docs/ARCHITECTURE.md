@@ -26,6 +26,16 @@ Production execution backends, real client adapters, the supervisor, and
 scheduling are still to be implemented. The development harness cancels
 its client when it closes; it does not provide background execution or reconnect.
 
+Phase 2 now has an evidence-bound Codex exec preflight in
+`adapters/codex_profile.py`. It validates policy/capability requirements and the
+actual executable version before preparing the fixed invocation. Configuration
+cannot enable unobserved capabilities. Invocations carry explicit environment
+overrides through the shared transport; the tested exec profile selects
+`TERM=dumb`. The parser/backend and supervisor are not implemented yet. Forced
+cleanup remains unknown and required by default, blocking general tool execution
+until out-of-group ownership/containment is established. See the
+[preflight development notes](../DEVELOPMENT.md#phase-2-codex-execution-preflight).
+
 Phase 1's six foundation steps are complete. Integration checks run a fixture
 adapter through the shared transport, persist lifecycle/input events, verify
 artifacts, and collect results. They cover cancellation, ambiguous completion,

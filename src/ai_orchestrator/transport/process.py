@@ -25,6 +25,7 @@ class OwnedProcessGroup:
         terminal_fd: int,
         status_fd: int,
         control_fd: int,
+        environment: tuple[tuple[str, str], ...] = (),
     ) -> "OwnedProcessGroup":
         anchor = subprocess.Popen(
             [
@@ -42,6 +43,7 @@ class OwnedProcessGroup:
             cwd=cwd,
             start_new_session=True,
             pass_fds=(status_fd, control_fd),
+            env={**os.environ, **dict(environment)},
         )
         return cls(anchor)
 

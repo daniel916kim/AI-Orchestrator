@@ -24,6 +24,6 @@ arguments = []
 [clients.capabilities]
 completion = "supported"
 live_input = "unsupported"
-resume = "unknown"
+resume = "unsupported"
 usage = "supported"
 forced_cleanup = "unknown"
