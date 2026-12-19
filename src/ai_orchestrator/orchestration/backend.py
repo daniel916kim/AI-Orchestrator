@@ -236,6 +236,11 @@ def _codex_adapter(request: ExecutionRequest) -> ClientAdapter:
         raise BackendError("prepared task metadata cannot use symlinks")
     specification = TaskSpec.load(metadata / "spec.json")
     if (
+        request.task.specification_digest is not None
+        and specification.fingerprint() != request.task.specification_digest
+    ):
+        raise BackendError("prepared task specification changed after authorization")
+    if (
         specification.client_profile != request.profile.name
         or specification.artifact_paths != request.task.criteria.artifact_paths
         or tuple(check.name for check in specification.checks) != request.task.criteria.check_names
@@ -269,6 +274,12 @@ class PtyExecutionBackend:
             if not self._active._done.is_set() or not self._active.cleanup_confirmed:
                 raise BackendBusy("execution or cleanup is unresolved")
             self._active = None
+        if self.store.db.connection.execute(
+            "SELECT 1 FROM events s WHERE s.kind='validation_started' AND NOT EXISTS "
+            "(SELECT 1 FROM events f WHERE f.attempt_id=s.attempt_id "
+            "AND f.kind='validation_finished') LIMIT 1"
+        ).fetchone():
+            raise BackendBusy("validation is active or needs explicit reconciliation")
         if self.store.db.connection.execute(
             "SELECT 1 FROM sessions s WHERE state IN ('starting','running') OR "
             "(state!='created' AND NOT EXISTS (SELECT 1 FROM events e "

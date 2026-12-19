@@ -53,8 +53,8 @@ preserves reported usage, and confirms a turn only after a valid marker and EOF.
 Failed commands remain independent failure evidence, and malformed/unknown
 protocol data cannot become success. Raw terminal output remains in transport
 transcripts. The adapter does not modify persistence, run checks, or accept tasks;
-the backend requires process exit while independent artifact/check validation
-remains Step 5 work. See [stream interpretation](../DEVELOPMENT.md#codex-exec-stream-adapter).
+the backend requires process exit while the separate result validator verifies
+artifacts/checks. See [stream interpretation](../DEVELOPMENT.md#codex-exec-stream-adapter).
 
 `orchestration/backend.py` now connects those contracts through one dedicated
 PTY/adapter/SQLite owner thread per execution, with one active execution admitted
@@ -66,6 +66,17 @@ blocks replacement even through a new backend instance. Healthy execution result
 remain unaccepted until independent validation; the backend does not mark tasks
 successful or implement supervisor detach/reconnect. See the
 [backend reference](../DEVELOPMENT.md#asynchronous-execution-backend).
+
+`orchestration/validation.py` performs independent artifact/content verification,
+authorized bounded project checks, and final transactional acceptance. Prepared
+specifications are bound to immutable task metadata; final-message text cannot
+add commands or claim verification. The production check runner is a verified
+read-only, single-process macOS sandbox with no unrestricted fallback. Review
+metadata includes a binary patch, untracked inventory, source base/branch,
+artifact/check evidence, and limitations. Once-only validation reservations
+prevent duplicate checks after interruption. See
+[result validation](../DEVELOPMENT.md#result-validation-and-review) and
+[check policy evidence](CHECK_EXECUTION.md).
 
 Phase 1's six foundation steps are complete. Integration checks run a fixture
 adapter through the shared transport, persist lifecycle/input events, verify
@@ -348,8 +359,8 @@ both be established before declaring a workflow supported.
 
 ## Validation and evolution
 
-Phase 2 must add independent result validation, the background supervisor, and
-CLI detach/reconnect to the implemented adapter/backend and isolated preparation.
+Phase 2 must add the background supervisor and CLI detach/reconnect to the
+implemented adapter/backend, result validation, and isolated preparation.
 Live input for the tested Codex exec mode is unavailable, and forced cleanup of
 tool sessions outside the owned group must be resolved or explicitly blocked.
 Linux, resume, and additional permission policies need separate compatibility

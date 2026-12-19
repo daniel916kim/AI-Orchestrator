@@ -5,10 +5,13 @@
   "brief": "Create result.txt explaining the package's CLI entry point. Use the committed source and leave application code unchanged.",
   "artifact_paths": ["result.txt"],
   "client_profile": "codex",
+  "artifact_rules": [
+    {"path": "result.txt", "max_bytes": 65536}
+  ],
   "checks": [
     {
-      "name": "cli-help",
-      "argv": ["python", "-m", "ai_orchestrator", "--help"],
+      "name": "entrypoint-result",
+      "argv": ["python", "-B", "-c", "from pathlib import Path; text = Path('result.txt').read_text(); assert text.strip(); assert 'ai_orchestrator' in text"],
       "cwd": ".",
       "timeout_seconds": 10,
       "expected_exit_code": 0

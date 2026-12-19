@@ -2,7 +2,9 @@
 
 import json
 import os
+import selectors
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -15,32 +17,87 @@ from ai_orchestrator.storage.paths import DataPaths, require_private
 class WorkspaceError(ValueError):
     """Git setup failed; raw client/configuration output is not exposed."""
 
+    def __init__(self, message: str, *, cleanup_uncertain: bool = False) -> None:
+        super().__init__(message)
+        self.cleanup_uncertain = cleanup_uncertain
+
 
 def git(repository: Path, *arguments: str) -> bytes:
+    return bounded_git(repository, arguments)
+
+
+def bounded_git(
+    repository: Path,
+    arguments: tuple[str, ...],
+    *,
+    limit: int = 8 * 1024 * 1024,
+    timeout: float = 30,
+    config: tuple[str, ...] = (),
+    allowed_codes: tuple[int, ...] = (0,),
+) -> bytes:
     """Run explicit local Git operations without hooks or inherited Git overrides."""
     environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     environment.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
     try:
-        result = subprocess.run(
+        process = subprocess.Popen(
             [
                 "git",
                 "-c",
                 "core.hooksPath=/dev/null",
                 "-c",
                 "core.fsmonitor=false",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
+                "--no-pager",
+                "--no-replace-objects",
+                *config,
                 "-C",
                 str(repository),
                 *arguments,
             ],
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=True,
-            timeout=30,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             env=environment,
         )
-    except (OSError, subprocess.SubprocessError):
+    except OSError:
         raise WorkspaceError("Git operation failed or exceeded its setup deadline") from None
-    return result.stdout
+    assert process.stdout is not None
+    data = bytearray()
+    deadline = time.monotonic() + timeout
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise WorkspaceError("Git operation exceeded its deadline")
+                for key, _ in selector.select(min(remaining, 0.1)):
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        selector.unregister(key.fd)
+                    elif len(data) + len(chunk) > limit:
+                        raise WorkspaceError("Git output exceeded its configured limit")
+                    else:
+                        data.extend(chunk)
+        code = process.wait(timeout=max(0.001, deadline - time.monotonic()))
+        if code not in allowed_codes:
+            raise WorkspaceError("Git operation failed")
+        return bytes(data)
+    except subprocess.TimeoutExpired:
+        raise WorkspaceError("Git operation exceeded its deadline") from None
+    finally:
+        if process.poll() is None:
+            process.kill()  # This unreaped direct Popen child owns its PID.
+        process.stdout.close()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            raise WorkspaceError(
+                "Git cleanup could not be confirmed", cleanup_uncertain=True
+            ) from None
 
 
 @dataclass(frozen=True, slots=True)

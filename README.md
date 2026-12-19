@@ -25,5 +25,6 @@ The current CLI supports help/version. Library foundations now include Codex
 preflight, an incremental Codex exec adapter, and
 [single-task specifications](examples/task.json) with isolated worktree
 preparation. The asynchronous library backend now collects durable execution
-evidence; result validation, the background supervisor, and run commands are
-still being implemented.
+evidence. Independent artifact/check validation now produces review reports and
+transactional acceptance. The background supervisor and run commands are still
+being implemented.

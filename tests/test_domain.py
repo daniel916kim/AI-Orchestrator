@@ -11,6 +11,7 @@ from ai_orchestrator.adapters.base import Invocation, validate_adapter_observati
 from ai_orchestrator.domain.events import (
     ArtifactRecorded,
     AttemptStateChanged,
+    CheckObserved,
     CleanupObserved,
     ClientFailureObserved,
     ClientSessionObserved,
@@ -32,6 +33,8 @@ from ai_orchestrator.domain.events import (
     SubmissionObserved,
     TaskStateChanged,
     UsageReported,
+    ValidationFinished,
+    ValidationStarted,
     validate_event_order,
 )
 from ai_orchestrator.domain.models import (
@@ -424,6 +427,11 @@ class EventTests(DomainFixture):
             InputAcknowledged(self.request.id),
             ExecutionTimingObserved(1.25, self.request.id),
             CleanupObserved(True, True, False),
+            ValidationStarted(self.request.id, "validations/report.json"),
+            ValidationFinished(self.request.id, "validations/report.json", True),
+            CheckObserved(
+                CheckResult("unit", CheckStatus.PASSED, 7, 7), "checks/display.txt", True
+            ),
         )
         scope = EventScope.for_attempt(self.ref, self.session.id)
         events = []
@@ -441,6 +449,8 @@ class EventTests(DomainFixture):
                             InputResolved,
                             ExecutionTimingObserved,
                             CleanupObserved,
+                            ValidationStarted,
+                            CheckObserved,
                         ),
                     )
                     else EventSource.CLIENT

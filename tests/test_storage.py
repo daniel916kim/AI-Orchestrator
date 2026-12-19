@@ -112,6 +112,37 @@ class StorageFixture(unittest.TestCase):
 
 
 class PersistenceTests(StorageFixture):
+    def test_old_task_and_check_payloads_keep_defaults_and_remain_updateable(self) -> None:
+        payload = json.loads(codec.encode(self.task))
+        del payload["record"]["specification_digest"]
+        self.db.connection.execute(
+            "UPDATE tasks SET payload=? WHERE id=?", (json.dumps(payload), str(self.task.id))
+        )
+        old_task = self.store.tasks.get(self.task.id)
+        self.assertIsNone(old_task.specification_digest)
+        self.store.tasks.transition(old_task, TaskState.READY, at=NOW)
+        result = AttemptResult(
+            self.ref,
+            SubmissionState.SUBMITTED,
+            CompletionState.CONFIRMED,
+            ProcessState.EXITED,
+            0,
+            checks=(CheckResult("unit", CheckStatus.PASSED, 0),),
+        )
+        attempt = replace(self.attempt, result=result)
+        payload = json.loads(codec.encode(attempt))
+        del payload["record"]["result"]["checks"][0]["expected_exit_code"]
+        self.db.connection.execute(
+            "UPDATE attempts SET payload=? WHERE id=?",
+            (json.dumps(payload), str(self.ref.attempt_id)),
+        )
+        old_attempt = self.store.attempts.get(self.ref.attempt_id)
+        assert old_attempt.result is not None
+        self.assertEqual(old_attempt.result.checks[0].expected_exit_code, 0)
+        self.store.attempts.update(
+            old_attempt, old_attempt.transition(AttemptState.STARTING), at=NOW
+        )
+
     def test_reopen_round_trips_all_records_and_preserves_event_order(self) -> None:
         running = self.running()
         waiting = self.store.inputs.open(self.input_request())

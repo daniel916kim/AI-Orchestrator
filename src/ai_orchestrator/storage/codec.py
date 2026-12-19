@@ -120,6 +120,19 @@ def _decode(kind: object, value: object) -> object:
             raise ValueError("persisted enum must be a string")
         return kind(value)
     if kind in _VALUE_TYPES and isinstance(kind, type) and is_dataclass(kind):
+        if (
+            kind is models.Task
+            and isinstance(value, dict)
+            and set(value) == {field.name for field in fields(kind)} - {"specification_digest"}
+        ):
+            value = {**value, "specification_digest": None}
+        if (
+            kind is models.CheckResult
+            and isinstance(value, dict)
+            and set(value) == {"name", "status", "exit_code"}
+        ):
+            # Existing version-1 records used zero as the implicit expectation.
+            value = {**value, "expected_exit_code": 0}
         if not isinstance(value, dict) or set(value) != {field.name for field in fields(kind)}:
             raise ValueError("persisted fields do not match the declared record")
         hints = get_type_hints(kind)

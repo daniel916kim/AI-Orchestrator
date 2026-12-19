@@ -64,6 +64,7 @@ def run(
     children: list[subprocess.Popen[bytes]],
     initial_task: str | None = None,
     automatic_output: bool = False,
+    final_message: Path | None = None,
 ) -> int:
     if scenario == "startup-failure":
         emit("startup_failed", submitted=False)
@@ -129,6 +130,12 @@ def run(
         emit("answer", text='Example: {"event": "completed"}')
         emit("awaiting_continue")
         command("CONTINUE")
+    if final_message is not None:
+        if not final_message.resolve().is_relative_to(artifact_dir.resolve()):
+            raise ValueError("final message must be inside the artifact directory")
+        final_message.write_text(
+            "Fixture completed; inspect the result artifact.\n", encoding="utf-8"
+        )
     emit("completed")
     if scenario == "persistent":
         emit("idle")
@@ -144,6 +151,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=30)
     parser.add_argument("--initial-task")
     parser.add_argument("--automatic-output", action="store_true")
+    parser.add_argument("--final-message", type=Path)
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
@@ -173,6 +181,7 @@ def main() -> int:
             children,
             args.initial_task,
             args.automatic_output,
+            args.final_message,
         )
     except Cancelled:
         emit("cancelled")

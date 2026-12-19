@@ -1,6 +1,9 @@
 """Strict single-task specifications and durable preparation, without launching clients."""
 
+import hashlib
 import json
+import os
+import stat
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -113,6 +116,46 @@ class CheckSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class ArtifactRule:
+    path: str
+    expected_text: str | None = None
+    expected_sha256: str | None = None
+    max_bytes: int = 16 * 1024 * 1024
+
+    def __post_init__(self) -> None:
+        _file_reference(self.path)
+        v.integer(self.max_bytes, "artifact byte limit", minimum=0)
+        if self.expected_text is not None:
+            v.text(self.expected_text, "expected artifact text", empty=True)
+            self.expected_text.encode("utf-8")
+        if self.expected_sha256 is not None:
+            if (
+                not isinstance(self.expected_sha256, str)
+                or len(self.expected_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in self.expected_sha256)
+            ):
+                raise SpecificationError("expected artifact hash must be lowercase SHA-256 hex")
+
+    @classmethod
+    def from_mapping(cls, value: object) -> "ArtifactRule":
+        data = _object(value, {"path", "expected_text", "expected_sha256", "max_bytes"})
+        expected, digest, limit = (
+            data.get("expected_text"),
+            data.get("expected_sha256"),
+            data.get("max_bytes", 16 * 1024 * 1024),
+        )
+        if expected is not None:
+            v.text(expected, "expected artifact text", empty=True)
+        if digest is not None:
+            v.text(digest, "expected artifact hash")
+        v.integer(limit, "artifact byte limit", minimum=0)
+        assert expected is None or isinstance(expected, str)
+        assert digest is None or isinstance(digest, str)
+        assert isinstance(limit, int)
+        return cls(_text(data["path"]), expected, digest, limit)
+
+
+@dataclass(frozen=True, slots=True)
 class LimitOverrides:
     active_seconds_per_task: float | None = None
     transcript_bytes_per_session: int | None = None
@@ -150,6 +193,7 @@ class TaskSpec:
         default_factory=lambda: CodexRequirements(needs_write=True)
     )
     schema_version: int = 1
+    artifact_rules: tuple[ArtifactRule, ...] = ()
 
     def __post_init__(self) -> None:
         v.integer(self.schema_version, "schema version")
@@ -169,6 +213,11 @@ class TaskSpec:
         CompletionCriteria(self.artifact_paths, tuple(check.name for check in self.checks))
         for reference in self.artifact_paths:
             _file_reference(reference)
+        v.unique_tuple(self.artifact_rules, ArtifactRule, "artifact rules")
+        if len({rule.path for rule in self.artifact_rules}) != len(self.artifact_rules) or any(
+            rule.path not in self.artifact_paths for rule in self.artifact_rules
+        ):
+            raise SpecificationError("artifact rules must uniquely reference declared artifacts")
         if not isinstance(self.limits, LimitOverrides) or not isinstance(
             self.requirements, CodexRequirements
         ):
@@ -191,11 +240,15 @@ class TaskSpec:
                     "checks",
                     "limits",
                     "requirements",
+                    "artifact_rules",
                 },
             )
             artifacts, checks = data["artifact_paths"], data.get("checks", [])
             if not isinstance(artifacts, list) or not isinstance(checks, list):
                 raise SpecificationError("artifacts and checks must be arrays")
+            rules = data.get("artifact_rules", [])
+            if not isinstance(rules, list):
+                raise SpecificationError("artifact rules must be an array")
             requirements = _object(
                 data.get("requirements", {}),
                 {
@@ -240,6 +293,7 @@ class TaskSpec:
                 LimitOverrides(active, cap),
                 CodexRequirements(needs_write=True, **options),
                 version,
+                tuple(ArtifactRule.from_mapping(rule) for rule in rules),
             )
         except (KeyError, TypeError, ValueError):
             raise SpecificationError(
@@ -257,7 +311,10 @@ class TaskSpec:
             return result
 
         try:
-            with path.open("rb") as stream:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise SpecificationError("task specification must be a regular file")
                 raw = stream.read(MAX_SPEC_BYTES + 1)
             if len(raw) > MAX_SPEC_BYTES:
                 raise SpecificationError("task specification is too large")
@@ -278,12 +335,28 @@ class TaskSpec:
             "brief": self.brief,
             "artifact_paths": list(self.artifact_paths),
             "client_profile": self.client_profile,
-            "checks": [{**asdict(check), "argv": list(check.argv)} for check in self.checks],
+            "checks": [
+                {
+                    **asdict(check),
+                    "argv": list(check.argv),
+                    "timeout_seconds": float(check.timeout_seconds),
+                }
+                for check in self.checks
+            ],
             "limits": {
-                key: value for key, value in asdict(self.limits).items() if value is not None
+                key: float(value) if key == "active_seconds_per_task" else value
+                for key, value in asdict(self.limits).items()
+                if value is not None
             },
             "requirements": requirements,
+            "artifact_rules": [asdict(rule) for rule in self.artifact_rules],
         }
+
+    def fingerprint(self) -> str:
+        encoded = json.dumps(
+            self.to_mapping(), sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,6 +377,8 @@ def focused_brief(spec: TaskSpec, workspace: Workspace, instructions: tuple[str,
         f"Workspace: {workspace.path}\nRecorded committed base: {workspace.base_commit}\n"
         "Source uncommitted changes are excluded; work only in this isolated workspace.",
         "Required output files (relative to workspace):\n" + json.dumps(spec.artifact_paths),
+        "Artifact content criteria:\n"
+        + json.dumps([asdict(rule) for rule in spec.artifact_rules], ensure_ascii=False),
         "Declared validation checks (do not replace these with generated commands):\n"
         + json.dumps([asdict(check) for check in spec.checks], ensure_ascii=False),
         "Follow applicable AGENTS.md instructions for every file you edit. "
@@ -373,6 +448,7 @@ def prepare_submission(spec: TaskSpec, config: AppConfig, store: Store) -> Prepa
             run.id,
             prompt,
             CompletionCriteria(spec.artifact_paths, tuple(check.name for check in spec.checks)),
+            specification_digest=spec.fingerprint(),
         )
         attempt = Attempt(owner, profile.id, setup.workspace.id, task.criteria)
         session = Session(uuid4(), owner, TerminalSize(24, 80))

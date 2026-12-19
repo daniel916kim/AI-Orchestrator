@@ -305,6 +305,15 @@ versions, unsafe/reserved paths, and malformed values are rejected. Specificatio
 files are bounded to 128 KiB and the fully composed brief to the shared 32 KiB
 argument-framing limit.
 
+Optional `artifact_rules` bind a declared path to `expected_text` (exact UTF-8
+bytes), `expected_sha256` (lowercase SHA-256 hex), and/or `max_bytes` (default
+16 MiB). Rules must uniquely reference declared artifacts. Without content
+criteria, verification establishes only regular-file presence/type/size; use a
+rule or an appropriate named check for meaningful content acceptance. Prepared
+tasks record a canonical specification digest in SQLite, so changing a stored
+command, rule, or permission request cannot authorize different work. Spec files
+must be regular files; symlinks and FIFOs are rejected without blocking reads.
+
 Editing specifications require workspace-write. `requirements` can request live
 input, resume, forced cleanup, repository-only reads, or network denial. The
 example retains the default forced-cleanup requirement and is currently blocked
@@ -516,7 +525,7 @@ Healthy executions remain `running` pending independent artifact/check validatio
 no artifacts are marked verified and no task/run becomes successful here. Failed,
 interrupted, and cancelled executions retain their result/history. Command
 failures, process exit, turn completion, and cleanup remain separate evidence.
-Step 5 supplies artifact verification, project checks, and final acceptance.
+The result validator supplies artifact verification, project checks, and final acceptance.
 
 Run the fake-backed production-path suite:
 
@@ -529,6 +538,94 @@ partial writes, delayed completion, cancellation/child cleanup, bounded queues,
 preflight/startup/persistence exceptions, and persistent cleanup holds. A fake
 executable also drives the default Codex adapter factory over a real PTY. No real
 AI client, login credentials, or service connection is used by these tests.
+
+## Result validation and review
+
+`orchestration/validation.py` adds `ResultValidator(store)`. After collecting the
+backend result, call `await validator.validate(handle.owner)`. It opens its own
+SQLite connection in a worker thread, reserves validation durably, and runs
+without holding a database write transaction during file reads or checks.
+Validation requires matching successful submission/turn/process evidence,
+confirmed cleanup, stopped timing, and the unchanged controller-bound spec.
+Failed or ambiguous execution retains partial, unverified artifacts and cannot
+be promoted by later checks or final-answer text.
+
+`artifacts.py` opens files relative to the owned workspace with no symlink
+traversal, checks regular-file type and hard-link aliases, and streams bounded
+content verification. It records size/hash/identity evidence and rechecks files
+after project checks. Missing files, directory/FIFO/device outputs, symlink
+escapes, changed artifacts, and failed content criteria block acceptance. The
+reserved final-message file is required and treated only as data; manifests and
+model-generated commands never supply verification or runnable checks.
+
+`checks.py` executes only the spec's named argument lists. Its production
+`MacReadOnlyChecks` runner supports the tested macOS 26.3/arm64 host and verifies
+the OS sandbox before running a check. Writes, networking, IPC, forks, and child
+spawning are denied; reads are not restricted to the repository. Checks needing
+writes/subprocesses are unsupported in this mode. There is no unrestricted
+fallback on Linux, another unvalidated host, or a host that cannot apply the
+sandbox. See [check execution compatibility](docs/CHECK_EXECUTION.md).
+
+Each check has bounded PTY output and a deadline clamped to the task's remaining
+active-time budget. Actual and expected exit codes are recorded separately,
+including explicitly expected nonzero exits. Results distinguish passed, failed,
+timed out, blocked/unknown, and skipped checks. Later checks are skipped after a
+failure. Cancellation cleans up the active check before returning. Check-process
+cleanup uncertainty creates a durable capacity hold and prevents acceptance.
+This check-only guarantee does not change the Codex worker cleanup capability.
+
+`review.py` captures a bounded binary Git patch against the recorded base and an
+inventory of new/untracked files, including ignored files. Git hooks, pagers,
+external diffs, text conversion, replacement objects, and configured filters
+cannot execute or alter review interpretation. Filter disabling and submodule
+contents not being exported are reported as limitations. Oversized/incomplete
+review capture blocks acceptance. Files and the owned branch remain available
+for inspection; nothing is committed, merged, pushed, published, or deployed.
+
+Private output is stored under:
+
+```text
+validations/<attempt-id>/<validation-id>/
+  report.json
+  changes.patch
+  untracked.json
+  isolation-probe/            # OS restriction evidence
+  check-<index>/              # bounded raw/display/check lifecycle capture
+```
+
+The report includes artifact evidence, exact checks and resolved executables,
+check outcomes/output references, source base/branch, changes, usage, failures,
+and limits. A report's `proposed_state` is provisional: only a committed
+`ValidationFinished` event and task/attempt/run state establish acceptance.
+Artifact records, check results, domain acceptance, and aggregate run outcome
+commit together after the report is written. A finalization error cannot leave
+the database claiming success without a completed validation record.
+
+Validation runs once per attempt. Calling it again after completion returns the
+recorded result without repeating checks. A crash, unfinished reservation, or
+finalization failure blocks execution/revalidation pending explicit recovery;
+there is no automatic rerun. Historical records without a specification digest
+remain readable/updatable but cannot authorize checks or acceptance through this
+new path. Existing version-1 check records retain their implicit expected code
+of zero; the additive metadata fields do not rewrite the initial SQL migration.
+
+Run deterministic validation tests without native sandbox access:
+
+```sh
+python -m unittest discover -s tests -p test_validation.py -v
+```
+
+Opt into the real macOS isolation tests in a host context that permits sandbox
+creation (no real AI clients or service connections are used):
+
+```sh
+AI_ORCHESTRATOR_NATIVE_CHECKS=1 python -m unittest discover -s tests -p test_validation.py -v
+```
+
+The native cases exercise real checks over owned PTYs, timeout/forced cleanup,
+write/network/fork/spawn denials, expected nonzero exits, and successful
+temporary-repository acceptance. Normal tests use trusted stub runners for
+failure/concurrency paths and skip the opt-in native cases explicitly.
 
 ## Integrated foundation checks
 
@@ -567,9 +664,9 @@ explicit output directory. Real-client evidence locations and reproduction
 commands are in [the compatibility report](docs/CODEX_COMPATIBILITY.md#reproduction-and-evidence).
 Do not commit raw captures. No real AI clients are started by the test suite.
 
-Phase 1's six steps are implemented. Phase 2 still needs independent result/check
-validation, the background supervisor, run commands, and detach/reconnect. The
-exec adapter, execution backend, and isolated workspace preparation are implemented.
+Phase 1's six steps are implemented. Phase 2 still needs the background supervisor,
+run commands, and detach/reconnect. The exec adapter, execution backend,
+isolated workspace preparation, and independent result/check validation are implemented.
 The tested Codex exec
 mode cannot accept live human approvals;
 forced cleanup of tool sessions outside the owned PTY group remains unresolved.

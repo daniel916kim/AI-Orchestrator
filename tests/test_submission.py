@@ -150,6 +150,18 @@ class SpecificationTests(unittest.TestCase):
         with self.assertRaises(SpecificationError):
             replace(spec, requirements=CodexRequirements(needs_write=False))
 
+    def test_specification_files_reject_symlinks_and_fifos_without_blocking(self) -> None:
+        original = self.root / "regular.json"
+        original.write_text(json.dumps(self.mapping))
+        link = self.root / "symlink.json"
+        link.symlink_to(original)
+        with self.assertRaises(OSError):
+            TaskSpec.load(link)
+        fifo = self.root / "fifo.json"
+        os.mkfifo(fifo)
+        with self.assertRaises(SpecificationError):
+            TaskSpec.load(fifo)
+
 
 class SubmissionTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -144,10 +144,17 @@ class Records[T: Record]:
         if _columns(previous)["id"] != _columns(current)["id"]:
             raise ValueError("record ID cannot change")
         columns = _columns(current) | {"payload": codec.encode(current)}
+        row = self.db.connection.execute(
+            f"SELECT payload FROM {_TABLES[self.kind]} WHERE id=?", (_columns(previous)["id"],)
+        ).fetchone()
+        if row is None or self.get(UUID(str(_columns(previous)["id"]))) != previous:
+            raise StaleRecord("record changed or was removed")
+        # Compare actual bytes when old payloads omit new optional defaults.
+        expected_payload = row["payload"]
         changed = self.db.connection.execute(
             f"UPDATE {_TABLES[self.kind]} SET {','.join(key + '=?' for key in columns)} "
             "WHERE id=? AND payload=?",
-            (*columns.values(), _columns(previous)["id"], codec.encode(previous)),
+            (*columns.values(), _columns(previous)["id"], expected_payload),
         )
         if changed.rowcount != 1:
             raise StaleRecord("record changed or was removed")

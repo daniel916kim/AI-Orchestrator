@@ -172,6 +172,7 @@ class Task:
     dependencies: tuple[UUID, ...] = ()
     parent_id: UUID | None = None
     state: TaskState = TaskState.PENDING
+    specification_digest: str | None = None
 
     def __post_init__(self) -> None:
         v.identifier(self.id, "task id")
@@ -185,6 +186,13 @@ class Task:
         if self.parent_id is not None:
             v.identifier(self.parent_id, "parent id")
         v.enum(self.state, TaskState, "task state")
+        if self.specification_digest is not None:
+            if (
+                not isinstance(self.specification_digest, str)
+                or len(self.specification_digest) != 64
+                or any(c not in "0123456789abcdef" for c in self.specification_digest)
+            ):
+                raise ValueError("specification digest must be lowercase SHA-256 hex")
 
     def transition(self, target: TaskState) -> "Task":
         if target is TaskState.SUCCEEDED:
@@ -320,6 +328,8 @@ class CheckStatus(StrEnum):
     PASSED = "passed"
     FAILED = "failed"
     UNKNOWN = "unknown"
+    TIMED_OUT = "timed_out"
+    SKIPPED = "skipped"
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,14 +337,21 @@ class CheckResult:
     name: str
     status: CheckStatus
     exit_code: int | None = None
+    expected_exit_code: int = 0
 
     def __post_init__(self) -> None:
         v.text(self.name, "check name")
         v.enum(self.status, CheckStatus, "check status")
         if self.exit_code is not None:
             v.integer(self.exit_code, "check exit code")
-        if self.status is CheckStatus.PASSED and self.exit_code not in (None, 0):
-            raise ValueError("a passed check cannot have a nonzero exit code")
+        v.integer(self.expected_exit_code, "expected exit code", minimum=0)
+        if self.expected_exit_code > 255:
+            raise ValueError("expected exit code must be between 0 and 255")
+        if self.status is CheckStatus.PASSED and self.exit_code not in (
+            None,
+            self.expected_exit_code,
+        ):
+            raise ValueError("a passed check must match its expected exit code")
 
 
 @dataclass(frozen=True, slots=True)

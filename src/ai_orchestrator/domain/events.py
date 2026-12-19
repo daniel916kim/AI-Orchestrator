@@ -7,7 +7,16 @@ from enum import StrEnum
 from uuid import UUID
 
 from . import validation as v
-from .models import AttemptRef, Failure, InputKind, InputStatus, Usage, validate_exit
+from .models import (
+    AttemptRef,
+    CheckResult,
+    CheckStatus,
+    Failure,
+    InputKind,
+    InputStatus,
+    Usage,
+    validate_exit,
+)
 from .states import (
     AttemptState,
     CompletionState,
@@ -243,6 +252,39 @@ class CleanupObserved:
         return self.group_absent and self.descriptors_closed and self.tool_cleanup_verified
 
 
+@dataclass(frozen=True, slots=True)
+class ValidationStarted:
+    validation_id: UUID
+    report_path: str
+
+    def __post_init__(self) -> None:
+        v.identifier(self.validation_id, "validation id")
+        v.relative_path(self.report_path, "validation report path")
+
+
+@dataclass(frozen=True, slots=True)
+class ValidationFinished(ValidationStarted):
+    accepted: bool
+
+    def __post_init__(self) -> None:
+        ValidationStarted.__post_init__(self)
+        v.boolean(self.accepted, "accepted")
+
+
+@dataclass(frozen=True, slots=True)
+class CheckObserved:
+    result: CheckResult
+    output_path: str | None
+    cleanup_confirmed: bool
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.result, CheckResult):
+            raise ValueError("check observation requires a CheckResult")
+        if self.output_path is not None:
+            v.relative_path(self.output_path, "check output path")
+        v.boolean(self.cleanup_confirmed, "check cleanup")
+
+
 type Payload = (
     RunStateChanged
     | TaskStateChanged
@@ -262,6 +304,9 @@ type Payload = (
     | InputAcknowledged
     | ExecutionTimingObserved
     | CleanupObserved
+    | ValidationStarted
+    | ValidationFinished
+    | CheckObserved
 )
 
 
@@ -284,6 +329,9 @@ class EventKind(StrEnum):
     INPUT_ACKNOWLEDGED = "input_acknowledged"
     EXECUTION_TIMING_OBSERVED = "execution_timing_observed"
     CLEANUP_OBSERVED = "cleanup_observed"
+    VALIDATION_STARTED = "validation_started"
+    VALIDATION_FINISHED = "validation_finished"
+    CHECK_OBSERVED = "check_observed"
 
 
 class EventSource(StrEnum):
@@ -311,6 +359,9 @@ _KINDS: dict[type[object], EventKind] = {
     InputAcknowledged: EventKind.INPUT_ACKNOWLEDGED,
     ExecutionTimingObserved: EventKind.EXECUTION_TIMING_OBSERVED,
     CleanupObserved: EventKind.CLEANUP_OBSERVED,
+    ValidationStarted: EventKind.VALIDATION_STARTED,
+    ValidationFinished: EventKind.VALIDATION_FINISHED,
+    CheckObserved: EventKind.CHECK_OBSERVED,
 }
 
 
@@ -337,6 +388,8 @@ class Observation:
                 ProcessStateChanged,
                 ExecutionTimingObserved,
                 CleanupObserved,
+                ValidationStarted,
+                CheckObserved,
             ),
         ):
             if self.source is not EventSource.ENGINE:
@@ -557,5 +610,29 @@ def _decode_payload(kind: EventKind, value: object) -> Payload:
             _boolean(data["group_absent"]),
             _boolean(data["descriptors_closed"]),
             _boolean(data["tool_cleanup_verified"]),
+        )
+    if kind in (EventKind.VALIDATION_STARTED, EventKind.VALIDATION_FINISHED):
+        keys = {"validation_id", "report_path"}
+        if kind is EventKind.VALIDATION_FINISHED:
+            keys.add("accepted")
+        data = _record(value, keys)
+        if kind is EventKind.VALIDATION_STARTED:
+            return ValidationStarted(_uuid(data["validation_id"]), _text(data["report_path"]))
+        return ValidationFinished(
+            _uuid(data["validation_id"]), _text(data["report_path"]), _boolean(data["accepted"])
+        )
+    if kind is EventKind.CHECK_OBSERVED:
+        data = _record(value, {"result", "output_path", "cleanup_confirmed"})
+        check = _record(data["result"], {"name", "status", "exit_code", "expected_exit_code"})
+        result = CheckResult(
+            _text(check["name"]),
+            _enum(CheckStatus, check["status"]),
+            None if check["exit_code"] is None else _integer(check["exit_code"]),
+            _integer(check["expected_exit_code"]),
+        )
+        return CheckObserved(
+            result,
+            None if data["output_path"] is None else _text(data["output_path"]),
+            _boolean(data["cleanup_confirmed"]),
         )
     raise ValueError("unsupported event payload kind")
