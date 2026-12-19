@@ -61,6 +61,7 @@ from ai_orchestrator.storage.repositories import Store
 from ai_orchestrator.transport.pty import PtyConfig, PtyTransport
 
 from .submission import SpecificationError, TaskSpec
+from .workspaces import write_private_json
 
 
 def _now() -> datetime:
@@ -551,6 +552,28 @@ class _Worker:
             raise BackendError("initial backend requires one-shot process exit")
         if self.clock.seconds(time.monotonic()) >= self.options.startup_seconds:
             raise _Abort("startup_deadline")
+        evidence = self.store.db.paths.directory("invocations") / f"{self.handle.session_id}.json"
+        if evidence.exists() or evidence.is_symlink():
+            raise BackendError("existing invocation evidence cannot be replaced")
+        write_private_json(
+            evidence,
+            {
+                "version": 1,
+                "phase": "prepared_before_spawn",
+                "run_id": str(self.handle.owner.run_id),
+                "attempt_id": str(self.handle.owner.attempt_id),
+                "session_id": str(self.handle.session_id),
+                "profile_id": str(self.request.profile.id),
+                "profile_version": self.request.client_version,
+                "executable": str(invocation.executable),
+                "arguments": invocation.arguments,
+                "cwd": str(invocation.cwd),
+                "rows": invocation.size.rows,
+                "columns": invocation.size.columns,
+                "environment_overrides": dict(invocation.environment),
+                "requires_process_exit": invocation.requires_process_exit,
+            },
+        )
         output = self.store.db.paths.directory("transcripts") / str(self.handle.session_id)
         config = PtyConfig.from_invocation(
             invocation,

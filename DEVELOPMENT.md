@@ -795,6 +795,35 @@ Tests skip socket integration if an outer sandbox denies local Unix sockets;
 run them in a local environment that permits socket binding. No test uses a real
 AI client or upgrades the unresolved Codex tool-cleanup capability.
 
+## Phase 2 real acceptance status
+
+Steps 1–7 are implemented. Step 8 provides the
+[production-CLI acceptance runbook](docs/CLI_ACCEPTANCE.md) and
+`scripts/prepare_cli_acceptance.py`. The preparation command creates private,
+disposable coding/cancellation fixtures, exact artifact criteria, a deterministic
+single-process check, and a source-preservation baseline. `--check-cli-gate`
+verifies current rejection through the production CLI without submitting a real
+AI task. Exit 2 records blocked prerequisites; preparation is never task success.
+
+The 2026-12-19 gate audit used the recorded Codex build on macOS 26.3/arm64.
+The CLI rejected before allocating any run, attempt, session, or workspace;
+source contents/index/branch were preserved and the dedicated supervisor stopped.
+Local evidence is retained at `/private/tmp/ao-phase2-20261219/` until OS cleanup.
+This is new gate-rejection evidence, not new real coding/cancellation evidence;
+the compatibility capability matrix remains unchanged.
+
+The production backend now retains private `invocations/SESSION_ID.json` after
+adapter validation and before spawn. It records exact argv/cwd, explicit environment
+overrides, dimensions, version/profile and ownership IDs. A prepared record is
+not proof of launch; correlate process/submission/client-session observations.
+Existing evidence cannot be overwritten and operator responses are not recorded.
+
+Phase 2 remains incomplete because out-of-group forced cleanup is unverified.
+Do not disable the default cleanup requirement to obtain a passing demo. The next
+required work is verified ownership/containment under forced client death with
+an unrelated-process control, followed by the real CLI acceptance cases. Linux,
+resume, concurrency, integration, and automatic recovery remain deferred.
+
 ## Building
 
 To build a wheel:

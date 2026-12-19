@@ -106,6 +106,13 @@ cancellation succeeded in the observed case; forced cleanup of arbitrary tool
 processes is unresolved. The compatibility report contains the evidence and
 version-specific details.
 
+Step 8 has a [real acceptance procedure](CLI_ACCEPTANCE.md), private disposable
+fixtures, and a production-CLI rejection audit. Real coding/detach/cancellation
+acceptance remains blocked by unknown out-of-group forced cleanup; Phase 2 is
+incomplete and Phase 3 concurrency remains deferred. Exact prepared invocation
+metadata is retained privately before spawn and must be correlated with durable
+launch evidence; preparation does not imply submission or acceptance.
+
 ## Scope and defaults
 
 | Area | Decision and reason |

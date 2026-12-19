@@ -29,5 +29,7 @@ inspectable offline. See [command usage](DEVELOPMENT.md#run-commands-and-control
 
 Single-task specifications, isolated worktrees, independent artifact/check
 validation, and review reports are implemented. Real-client end-to-end acceptance
-remains Phase 2 Step 8. Codex exec live input is unsupported, and forced cleanup
+is blocked at Phase 2 Step 8. The [acceptance procedure](docs/CLI_ACCEPTANCE.md)
+provides private disposable fixtures and a production-CLI gate audit; it does not
+claim real acceptance has passed. Codex exec live input is unsupported, and forced cleanup
 of out-of-group tool processes remains unresolved and blocked by default.

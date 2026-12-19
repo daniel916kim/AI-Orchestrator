@@ -1,6 +1,7 @@
 """Real PTYs and deterministic fake clients through the production async backend."""
 
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -173,6 +174,14 @@ class BackendTests(IsolatedAsyncioTestCase):
         request = self.request()
         handle = await backend.start(request)
         result = await self.result(handle)
+        evidence = self.db.paths.resolve(f"invocations/{handle.session_id}.json")
+        saved = json.loads(evidence.read_text())
+        self.assertEqual(saved["attempt_id"], str(handle.owner.attempt_id))
+        self.assertEqual(saved["session_id"], str(handle.session_id))
+        self.assertEqual(saved["executable"], str(request.profile.executable))
+        self.assertEqual(saved["cwd"], str(request.workspace.path))
+        self.assertEqual(saved["phase"], "prepared_before_spawn")
+        self.assertEqual(evidence.stat().st_mode & 0o777, 0o600)
         self.assertIsNone(result.failure)
         self.assertEqual(result.completion, CompletionState.CONFIRMED)
         self.assertEqual(result.submission, SubmissionState.SUBMITTED)
@@ -803,3 +812,15 @@ class BackendTests(IsolatedAsyncioTestCase):
         assert result.failure is not None
         self.assertFalse(result.failure.effects_uncertain)
         self.assertEqual(result.failure.code, "preflight_rejected")
+
+    async def test_existing_invocation_evidence_blocks_launch_without_overwriting_it(self) -> None:
+        request = self.request()
+        evidence = self.db.paths.directory("invocations") / f"{request.session.id}.json"
+        evidence.write_text("retained invocation")
+        evidence.chmod(0o600)
+        handle = await self.backend().start(request)
+        result = await self.result(handle)
+        self.assertEqual(result.submission, SubmissionState.NOT_SUBMITTED)
+        self.assertIsNotNone(result.failure)
+        self.assertEqual(evidence.read_text(), "retained invocation")
+        self.assertFalse((self.db.state_dir / "transcripts" / str(request.session.id)).exists())
