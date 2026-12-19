@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "repository": "..",
+  "base_revision": "HEAD",
+  "brief": "Create result.txt explaining the package's CLI entry point. Use the committed source and leave application code unchanged.",
+  "artifact_paths": ["result.txt"],
+  "client_profile": "codex",
+  "checks": [
+    {
+      "name": "cli-help",
+      "argv": ["python", "-m", "ai_orchestrator", "--help"],
+      "cwd": ".",
+      "timeout_seconds": 10,
+      "expected_exit_code": 0
+    }
+  ],
+  "limits": {
+    "active_seconds_per_task": 1800,
+    "transcript_bytes_per_session": 104857600
+  }
+}

@@ -23,6 +23,7 @@ from ai_orchestrator.domain.models import (
 )
 
 TESTED_VERSION = "codex-cli 0.179.0-alpha.5.1"
+MAX_PROMPT_BYTES = 32 * 1024
 OBSERVED_CAPABILITIES = Capabilities(
     completion=Support.SUPPORTED,
     live_input=Support.UNSUPPORTED,
@@ -136,7 +137,7 @@ def prepare_invocation(
         # Preserve the tested argument framing without allowing a prompt to be
         # interpreted as a client flag. A -- separator needs its own probe.
         raise ConfigurationError("task prompt cannot begin with a command-line option prefix")
-    if len(prompt.encode("utf-8")) > 32 * 1024:
+    if len(prompt.encode("utf-8")) > MAX_PROMPT_BYTES:
         raise ConfigurationError("task prompt exceeds the bounded argument framing limit")
     if not cwd.is_absolute() or not cwd.is_dir():
         raise ConfigurationError("Codex working directory must be an existing absolute directory")

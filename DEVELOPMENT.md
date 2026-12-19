@@ -272,6 +272,94 @@ Run the focused preflight tests without launching real AI clients:
 python -m unittest discover -s tests -p test_codex_profile.py -v
 ```
 
+## Single-task specifications and workspace preparation
+
+`orchestration/submission.py` implements schema-version-1 JSON specifications,
+focused briefs, and the `prepare_submission(spec, config, store)` library entry
+point. [The example task](examples/task.json) documents the input shape. This is
+preparation only: the CLI still supports help/version, and no client or check is
+started. The execution adapter/backend and supervisor follow in later steps.
+
+Load and validate a specification without creating workspaces:
+
+```python
+from pathlib import Path
+from ai_orchestrator.orchestration.submission import TaskSpec
+
+spec = TaskSpec.load(Path("examples/task.json"))
+```
+
+Repository paths are relative to the specification file. `repository` must name
+an existing Git worktree root, and `base_revision` selects a commit. Bare/non-Git
+repositories and subdirectory inputs are rejected. `artifact_paths` are relative
+workspace files. Each check declares a unique name, argument array, workspace
+directory (`.` by default), positive deadline, and expected exit code (default
+0). Checks are stored for later independent validation; result text cannot add
+checks. Optional limits override active seconds/transcript bytes while preserving
+the configured session count. Unknown fields, duplicate JSON keys, unsupported
+versions, unsafe/reserved paths, and malformed values are rejected. Specification
+files are bounded to 128 KiB and the fully composed brief to the shared 32 KiB
+argument-framing limit.
+
+Editing specifications require workspace-write. `requirements` can request live
+input, resume, forced cleanup, repository-only reads, or network denial. The
+example retains the default forced-cleanup requirement and is currently blocked
+by that capability gate before any worktree allocation. Tests explicitly use a
+bounded fixture configuration with `forced_cleanup=false`; this does not resolve
+the real cleanup limitation. Preparation checks declared policy/capability
+support; the actual client version/host is checked immediately before a future
+launch. No preparation call launches a version probe or AI task.
+
+For an accepted configuration, preparation resolves the revision to a full commit
+ID and creates a unique branch/worktree from that snapshot. Staged, unstaged, and
+untracked source changes are excluded. Dirty inputs produce a warning in the
+returned result and private brief metadata. The source index, checked-out branch,
+and working files are preserved; worktree creation adds Git's normal shared
+worktree/branch metadata. Setup disables repository hooks and inherited Git
+directory/index overrides. It does not stash, reset, clean, commit, or merge.
+Committed `AGENTS.md` paths are referenced in the brief; dirty source instructions
+are not copied into the new workspace.
+
+Files are arranged under the owned state directory:
+
+```text
+state.sqlite3
+runs/<run-id>/attempts/<attempt-id>/
+  metadata/setup.json
+  metadata/spec.json
+  metadata/brief.json
+  workspace/                 # Git worktree; client-produced artifacts go here
+```
+
+The final-message path `.ai-orchestrator-final.txt` is reserved inside the
+workspace for the future adapter. Declared artifacts/check directories cannot
+target Git internals or application metadata, traverse out of the workspace, or
+escape through existing symlinks. Sibling metadata separates application records
+from declared task outputs; it is not an OS access boundary.
+
+Profile/run/task/attempt/workspace/session persistence uses one transaction after
+filesystem preparation. The task becomes ready; the attempt remains pending and
+unsubmitted, and its process remains unstarted. Existing identical profile IDs
+are reused; changed profile settings require a new ID. Durable named checks and
+limits can be read from `metadata/spec.json`, and the workspace record retains
+the resolved commit. The future supervisor must reserve capacity before calling
+preparation; this function does not schedule or dispatch work.
+
+Failed setup leaves no runnable database records. `setup.json` records failure
+when writable; only a verified, newly created, still-empty workspace directory
+can be removed. Nonempty worktrees, new branches, and partial metadata are kept
+for inspection. If failure recording itself is prevented by a filesystem error,
+the original exception and absence of committed execution records remain
+authoritative. Filesystem journals alone never authorize execution or automatic
+retries. Cleanup/reconciliation remains deferred.
+
+The focused suite uses disposable repositories and verifies source preservation,
+explicit base selection, ownership/persistence, path checks, and partial failures:
+
+```sh
+python -m unittest discover -s tests -p test_submission.py -v
+```
+
 ## Integrated foundation checks
 
 Phase 1's final checks use `tests/fixtures/fake_adapter.py`, which implements

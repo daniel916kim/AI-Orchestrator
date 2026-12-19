@@ -36,6 +36,17 @@ cleanup remains unknown and required by default, blocking general tool execution
 until out-of-group ownership/containment is established. See the
 [preflight development notes](../DEVELOPMENT.md#phase-2-codex-execution-preflight).
 
+Single-task specification parsing and isolated workspace preparation are also
+implemented in `orchestration/submission.py` and `orchestration/workspaces.py`.
+Preparation validates the requested profile, creates a uniquely branched worktree
+from a recorded commit, composes a focused brief, and persists fresh execution
+records in one transaction. Source working changes are excluded and preserved.
+Private specification/setup metadata lives beside the worktree; failed setup
+has no runnable database records and retains nonempty workspaces for inspection.
+No client or project check is launched. The forced-cleanup requirement remains
+enabled by default and blocks unsupported configurations before allocation.
+See [task preparation](../DEVELOPMENT.md#single-task-specifications-and-workspace-preparation).
+
 Phase 1's six foundation steps are complete. Integration checks run a fixture
 adapter through the shared transport, persist lifecycle/input events, verify
 artifacts, and collect results. They cover cancellation, ambiguous completion,
