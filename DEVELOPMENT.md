@@ -120,7 +120,12 @@ client text; permissions do not make them safe to publish.
 
 ## PTY development spike
 
-The separate harness launches one explicitly configured client with an argument
+The console in `scripts/codex_pty_spike.py` uses the shared implementation in
+`src/ai_orchestrator/transport/pty.py` and process helpers in `transport/process.py`.
+It adds operator commands, not a separate launch or cleanup path. The transport
+is synchronous; the future backend/supervisor must provide event-loop integration.
+
+The harness launches one explicitly configured client with an argument
 list and no shell. It gives the client a controlling terminal, configurable size,
 and the inherited environment/login setup. Initially, input echo and output
 newline translation are disabled; canonical input remains enabled. A client can
@@ -212,6 +217,50 @@ run as part of automated tests. The surrounding execution environment must permi
 the client to initialize its own runtime and connect to its service. Keep raw
 evidence outside Git and follow the report's limitations before using another
 client version or policy.
+
+## Integrated foundation checks
+
+Phase 1's final checks use `tests/fixtures/fake_adapter.py`, which implements
+`ClientAdapter`, and the synchronous driver in `fake_lifecycle.py`. These are
+fixture-only test helpers, not a production execution backend. Run them with:
+
+```sh
+python -m unittest discover -s tests -p test_lifecycle.py -v
+```
+
+The checks create configured profiles and durable records, launch the fixture
+through `PtyTransport`, persist normalized events, resolve a controlled input
+wait, observe client completion, verify artifact bytes, and collect a result.
+The input lifecycle repeats three times and reopens SQLite to check history and
+result preservation. Other cases cover cancellation, unknown prompts, early
+artifacts, misleading completion text, ambiguous completion, abrupt exit,
+startup failure, deadlines, output chunks, and capture truncation. Uncertain
+outcomes retain evidence and do not trigger another launch.
+
+Cleanup checks verify closed transport descriptors/selectors, reaped ownership
+anchors, absent client/fixture-child PIDs, and refusal to signal through a spent
+ownership handle. The adapter receives all output bytes, including cleanup reads
+and bytes beyond the capture cap. Its synchronous output observer only queues
+observations; the driver handles persistence and control writes after pumping.
+
+The library transport lives in `transport/pty.py`; process-group ownership lives
+in `transport/process.py`, and the private anchor executable is
+`transport/_pty_child.py`. `PtyTransport.process` is the ownership anchor; use the
+transport's `returncode` and `client_identity()` for client observations. The
+spike console keeps its existing commands and import names as a thin wrapper.
+
+Automated state, transcripts, and artifacts live in temporary directories and
+are removed by the tests. For retained evidence, use the manual harness with an
+explicit output directory. Real-client evidence locations and reproduction
+commands are in [the compatibility report](docs/CODEX_COMPATIBILITY.md#reproduction-and-evidence).
+Do not commit raw captures. No real AI clients are started by the test suite.
+
+Phase 1's six steps are implemented. Phase 2 still needs the Codex execution
+adapter/backend, background supervisor, run commands, detach/reconnect, and
+isolated editing. The tested Codex exec mode cannot accept live human approvals;
+forced cleanup of tool sessions outside the owned PTY group remains unresolved.
+Fake-client success does not enable those capabilities. macOS is verified;
+Linux compatibility remains unverified and is required before release.
 
 ## Building
 

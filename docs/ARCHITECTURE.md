@@ -20,9 +20,17 @@ process lifecycle scenarios.
 
 Typed domain records, lifecycle/acceptance rules, normalized event schemas,
 execution/adapter protocols, configuration, and SQLite storage are implemented.
-Reusable production transport, concrete client adapters, the supervisor, and
-scheduling are still to be implemented. The current development harness cancels
+The shared POSIX PTY transport and owned-process helpers are also implemented;
+the spike console and integrated fixture checks use that same implementation.
+Production execution backends, real client adapters, the supervisor, and
+scheduling are still to be implemented. The development harness cancels
 its client when it closes; it does not provide background execution or reconnect.
+
+Phase 1's six foundation steps are complete. Integration checks run a fixture
+adapter through the shared transport, persist lifecycle/input events, verify
+artifacts, and collect results. They cover cancellation, ambiguous completion,
+and interruption without automatically rerunning uncertain work. The fixture
+adapter and driver are test code, not a production Codex adapter or scheduler.
 
 The Codex spike validated one-shot `exec --json` tasks under a PTY for the tested
 build/configuration. It also established two limits that later components must
@@ -36,7 +44,7 @@ version-specific details.
 
 | Area | Decision and reason |
 |---|---|
-| Runtime | Python 3.12+ with type annotations and asynchronous I/O for concurrent process monitoring. The development spike is synchronous; it is not the production engine. |
+| Runtime | Python 3.12+ with type annotations; the target engine uses asynchronous I/O for concurrency. The shared transport currently exposes a synchronous pump that future backends must integrate with their event loop. |
 | Platforms | macOS first; verify Linux before the first release. Native Windows support is deferred. |
 | Deployment | Local, single-user operation with one execution owner per state directory. Distributed or shared execution is deferred. |
 | Interface | CLI first, separate from the engine so scheduling does not depend on a terminal UI. |
@@ -95,6 +103,27 @@ session whose proposed artifacts must be validated by the application.
 The source packages reflect these boundaries: `domain`, `orchestration`,
 `adapters`, `transport`, and `storage`. `cli.py` is the user entry point;
 `scripts/` contains development probes, not the production engine.
+
+### Shared terminal transport
+
+`transport/pty.py` owns PTY allocation, terminal dimensions, bounded capture,
+input writes, and lifecycle cleanup. `PtyConfig.from_invocation` accepts an
+adapter's argument-list invocation. Raw bytes and escaped display output are
+separate. The optional output observer receives every chunk, even after file
+capture is truncated and while cleanup drains remaining output. This prevents
+capture limits from silently discarding the adapter's completion evidence.
+Observers are synchronous and should queue work rather than block or write input
+reentrantly. No client-specific prompt or completion parsing lives in transport.
+
+`transport/process.py` keeps the live process-group ownership handle; the private
+`transport/_pty_child.py` reserves the group until cleanup and reaps the direct
+client. A recorded process identity is metadata, not authority to signal a PID.
+The spike console subclasses the shared transport only to add operator observation
+commands. There is no second PTY implementation in `scripts/`.
+
+Cleanup remains limited to the direct client and descendants in its owned group.
+The real Codex tool-session limitation in the compatibility report is unresolved;
+passing fixture cleanup checks does not prove cleanup for arbitrary AI tool trees.
 
 ### Implemented domain and execution contracts
 
@@ -277,6 +306,13 @@ policy revision. Client protocol availability and permission enforcement must
 both be established before declaring a workflow supported.
 
 ## Validation and evolution
+
+Phase 2 must implement the actual Codex adapter/backend and background supervisor,
+CLI detach/reconnect, durable execution/input handling, and isolated editing.
+Live input for the tested Codex exec mode is unavailable, and forced cleanup of
+tool sessions outside the owned group must be resolved or explicitly blocked.
+Linux, resume, and additional permission policies need separate compatibility
+evidence. See [the client handoff](CODEX_COMPATIBILITY.md#phase-2-handoff).
 
 Use deterministic fake clients for repeatable lifecycle, output, input, and
 cancellation checks. Keep real-client compatibility probes opt-in, versioned,

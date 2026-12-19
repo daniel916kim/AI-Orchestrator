@@ -242,6 +242,20 @@ class PersistenceTests(StorageFixture):
         self.assertEqual(self.store.artifacts.get(artifact.id), artifact)
         self.assertEqual(self.store.sessions.get(exited.id), exited)
 
+    def test_recording_artifact_verification_rejects_missing_data_and_stale_writers(self) -> None:
+        artifact = Artifact(uuid4(), self.ref, "result.txt")
+        self.store.artifacts.add(artifact, at=NOW)
+        before = self.store.events.list(self.run_record.id)
+        with self.assertRaises(ValueError):
+            self.store.artifacts.mark_verified(artifact, at=NOW)
+        self.assertEqual(self.store.events.list(self.run_record.id), before)
+        (self.workspace.path / "result.txt").write_text("verified by caller")
+        verified = self.store.artifacts.mark_verified(artifact, at=NOW)
+        self.assertTrue(verified.verified)
+        with self.assertRaises(StaleRecord):
+            self.store.artifacts.mark_verified(artifact, at=NOW)
+        self.assertEqual(self.store.artifacts.get(artifact.id), verified)
+
     def test_run_transitions_are_persisted_with_typed_events(self) -> None:
         running = self.store.runs.transition(self.run_record, RunState.RUNNING, at=NOW)
         self.assertEqual(self.store.runs.get(self.run_record.id), running)

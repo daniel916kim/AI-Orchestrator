@@ -480,12 +480,28 @@ class ArtifactRepository(Records[Artifact]):
             self._add(artifact)
             self._event(EventScope.for_attempt(artifact.owner), ArtifactRecorded(artifact.id), at)
 
+    def mark_verified(self, previous: Artifact, *, at: datetime) -> Artifact:
+        """Record caller-supplied content/check verification, not perform those checks."""
+        if previous.verified:
+            raise ValueError("artifact is already verified")
+        with self.db.transaction():
+            if not self.path(previous).is_file():
+                raise ValueError("verified artifact must exist as a file")
+            current = replace(previous, verified=True)
+            self._replace(previous, current)
+            self._event(
+                EventScope.for_attempt(current.owner),
+                Diagnostic("artifact_verified", "Artifact verification recorded"),
+                at,
+            )
+        return current
+
 
 class InputRepository(Records[InputRequest]):
     def __init__(self, db: Database) -> None:
         super().__init__(db, InputRequest)
 
-    def open(self, request: InputRequest) -> Attempt:
+    def open(self, request: InputRequest, *, source: EventSource = EventSource.ENGINE) -> Attempt:
         if request.status is not InputStatus.PENDING or request.input_owner_id is not None:
             raise ValueError("new input requests must be pending and unowned")
         with self.db.transaction():
@@ -497,6 +513,7 @@ class InputRepository(Records[InputRequest]):
                 EventScope.for_attempt(request.owner),
                 InputRequested(request.id, request.kind, request.confirmed),
                 request.created_at,
+                source,
             )
         return waiting
 

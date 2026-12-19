@@ -214,6 +214,14 @@ transcripts or authentication material. Client output can contain sensitive data
 
 ## Phase 2 handoff
 
+The Phase 1 transport now lives in `src/ai_orchestrator/transport/` and is shared
+by the spike console and integrated fake-client lifecycle tests. Those tests cover
+durable input metadata, artifact acceptance, ambiguity, and cancellation within
+the owned process group. They do not extend the tested Codex capabilities or
+resolve the tool-session cleanup limitation recorded above. The real-client
+observations in this report remain the 2026-12-17 probes, not new claims about
+other builds or operating systems.
+
 - Implement an exec adapter with capabilities for one-shot tasks, structured
   completion, observed usage, and no live conversational/approval input.
 - Validate event shapes/order, command/check outcomes, expected artifacts, and

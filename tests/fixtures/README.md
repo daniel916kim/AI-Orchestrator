@@ -44,6 +44,7 @@ controls: capture it rather than replaying it to a terminal.
 | `unknown-input` | Emit `unrecognized_prompt`, wait for `RESPOND`, resume and complete |
 | `misleading-prompt` | Emit an `answer` containing input-request-like text, complete |
 | `early-artifact` | Write artifact, emit completion-like answer text, emit `awaiting_continue`, wait for `CONTINUE`, then emit real completion |
+| `ambiguous-completion` | Write artifact, emit completion-like answer text, exit 0 without a completion event |
 | `split-output` | Emit acknowledged chunks with split UTF-8/ANSI and redraw bytes, complete |
 | `output-burst` | Emit a large acknowledged raw chunk, complete |
 | `hang` | Emit `hanging` after submission, then remain silent |
@@ -62,7 +63,7 @@ SIGINT or SIGTERM normally emits `cancelled` and exits 130. In
 `ignore-first-cancel`, the first such signal is acknowledged and ignored; a second
 cancels. Children are terminated, reaped, and reported with `child_stopped` before
 normal cancellation or deadline exit. A child inherits the parent's process group
-so a future PTY harness can also exercise group signalling. SIGKILL cannot run
+so the shared PTY transport can exercise group signalling. SIGKILL cannot run
 fixture cleanup; a harness must own and clean up the entire process group.
 
 Every invocation has a safety deadline (`--timeout`, positive integer seconds,
@@ -78,5 +79,7 @@ python -m unittest discover -s tests -v
 
 Fixture checks use pipes and temporary directories; separate harness tests
 exercise actual PTYs. See [the development spike instructions](../../DEVELOPMENT.md)
-for manual PTY use. Real-client interpretation and production transport remain
-later work.
+for manual PTY use. `fake_adapter.py` interprets the fixture framing through the
+shared library transport in the integrated lifecycle tests. `fake_lifecycle.py`
+connects that adapter to configuration, domain rules, and SQLite. Both helpers
+remain test code; real client adapters and the production backend are later work.

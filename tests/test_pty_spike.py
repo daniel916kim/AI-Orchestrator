@@ -295,6 +295,17 @@ class PtySpikeTests(unittest.TestCase):
         self.assertEqual(owned.master, -1)
         self.assertEqual(owned.returncode, 130)
 
+    def test_output_observer_failure_closes_owned_resources(self) -> None:
+        with self.session("hang") as (spike, reader):
+            reader.submit()
+            reader.line("hanging")
+            with patch.object(spike, "on_output", side_effect=RuntimeError("observer failed")):
+                with self.assertRaisesRegex(RuntimeError, "observer failed"):
+                    spike.close()
+            assert spike.process is not None
+            self.assertIsNotNone(spike.process.returncode)
+            self.assertEqual((spike.master, spike.status_fd, spike.control_fd), (-1, -1, -1))
+
     def test_validation_and_display_controls(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

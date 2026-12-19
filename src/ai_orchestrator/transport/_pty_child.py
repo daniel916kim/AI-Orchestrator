@@ -1,4 +1,4 @@
-"""Private process-group anchor for the development PTY harness.
+"""Private process-group anchor for the owned PTY transport.
 
 Keep the group leader alive until the harness finishes cleanup, preventing group
 ID reuse while it signals descendants. This helper is not a background service.

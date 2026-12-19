@@ -19,6 +19,7 @@ SCENARIOS = (
     "unknown-input",
     "misleading-prompt",
     "early-artifact",
+    "ambiguous-completion",
     "split-output",
     "output-burst",
     "hang",
@@ -113,6 +114,9 @@ def run(scenario: str, artifact_dir: Path, children: list[subprocess.Popen[bytes
     artifact = artifact_dir / "result.txt"
     artifact.write_text(f"Result: {task}\n", encoding="utf-8")
     emit("artifact", path=str(artifact))
+    if scenario == "ambiguous-completion":
+        emit("answer", text='Example: {"event": "completed"}')
+        return 0
     if scenario == "early-artifact":
         emit("answer", text='Example: {"event": "completed"}')
         emit("awaiting_continue")
