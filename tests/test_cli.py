@@ -1,0 +1,318 @@
+"""CLI subprocesses against the actual supervisor and deterministic PTY adapter."""
+
+import asyncio
+import json
+import os
+import pty
+import signal
+import sys
+import termios
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
+
+from test_supervisor import SupervisorFixture
+
+from ai_orchestrator.domain.events import Diagnostic, EventScope, EventSource, Observation
+from ai_orchestrator.orchestration.ipc import Ownership, receive, send
+from ai_orchestrator.storage.database import Database
+from ai_orchestrator.storage.repositories import Store
+
+
+class CliTests(SupervisorFixture):
+    async def process(
+        self, *arguments: str, stdin_fd: int | None = None
+    ) -> asyncio.subprocess.Process:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "ai_orchestrator",
+            "--state-dir",
+            str(self.state),
+            *arguments,
+            stdin=stdin_fd if stdin_fd is not None else asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=self.environment,
+        )
+
+        async def clean() -> None:
+            if process.returncode is None:
+                process.kill()  # Test-owned live subprocess only; never persisted worker metadata.
+                await process.wait()
+
+        self.addAsyncCleanup(clean)
+        return process
+
+    async def cli(self, *arguments: str, content: bytes | None = None) -> tuple[int, str, str]:
+        process = await self.process(*arguments)
+        stdout, stderr = await asyncio.wait_for(process.communicate(content), 12)
+        assert process.returncode is not None
+        return process.returncode, stdout.decode(), stderr.decode()
+
+    async def submit(self) -> str:
+        path = self.root / "task.json"
+        path.write_text(json.dumps(self.spec()))
+        code, stdout, stderr = await self.cli("run", "start", "--spec", str(path))
+        self.assertEqual(code, 0, stderr)
+        return str(UUID(stdout.strip()))
+
+    async def test_help_version_and_invalid_spec_leave_no_state(self) -> None:
+        for arguments in (("--help",), ("--version",), ("run", "attach", "--help")):
+            code, _, _ = await self.cli(*arguments)
+            self.assertEqual(code, 0)
+            self.assertFalse(self.state.exists())
+        invalid = self.root / "bad.json"
+        invalid.write_text('{"brief":"invalid-secret-spec"}')
+        code, stdout, stderr = await self.cli("run", "start", "--spec", str(invalid))
+        self.assertEqual(code, 2)
+        self.assertNotIn("invalid-secret-spec", stdout + stderr)
+        self.assertFalse(self.state.exists())
+        code, _, _ = await self.cli("--config", str(self.root / "missing.toml"), "run", "list")
+        self.assertEqual(code, 2)
+        self.assertFalse(self.state.exists())
+        code, _, _ = await self.cli("run", "inspect", "bad-id")
+        self.assertEqual(code, 2)
+
+    async def test_missing_service_status_and_history_do_not_create_state(self) -> None:
+        code, stdout, _ = await self.cli("run", "list")
+        self.assertEqual((code, json.loads(stdout)), (0, []))
+        self.assertEqual((await self.cli("supervisor", "status"))[0], 3)
+        self.assertEqual((await self.cli("run", "cancel", str(uuid4())))[0], 3)
+        self.assertFalse(self.state.exists())
+
+    async def test_start_list_inspect_dedup_busy_and_selection_at_leaf(self) -> None:
+        await self.launch()
+        path = self.root / "task.json"
+        path.write_text(json.dumps(self.spec()))
+        identity = str(uuid4())
+        code, stdout, stderr = await self.cli(
+            "run", "start", "--spec", str(path), "--request-id", identity
+        )
+        self.assertEqual(code, 0, stderr)
+        run_id = str(UUID(stdout.strip()))
+        code, retried, stderr = await self.cli(
+            "run", "start", "--spec", str(path), "--request-id", identity
+        )
+        self.assertEqual((code, retried.strip()), (0, run_id), stderr)
+        code, stdout, _ = await self.cli("run", "list", "--state-dir", str(self.state))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout)[0]["record"]["id"], run_id)
+        code, stdout, _ = await self.cli("run", "inspect", run_id)
+        self.assertEqual(code, 0)
+        inspected = json.loads(stdout)
+        self.assertIn("cleanup", inspected)
+        self.assertIn("profiles", inspected)
+        self.assertIn("validation", inspected)
+        self.assertEqual(len(inspected["attempts"]), 1)
+        self.assertEqual((await self.cli("run", "inspect", str(uuid4())))[0], 4)
+        path = self.root / "task.json"
+        self.assertEqual((await self.cli("run", "start", "--spec", str(path)))[0], 4)
+        code, stdout, stderr = await self.cli("run", "cancel", run_id)
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(stdout)["acknowledged"])
+        self.assertIn("cleanup", stderr)
+
+    async def test_readonly_attach_ctrl_c_detaches_and_input_survives_cli_exit(self) -> None:
+        client = await self.launch()
+        run_id = await self.submit()
+        pending = await self.pending(client, {"run_id": run_id})
+        process = await self.process("run", "attach", run_id)
+        assert process.stdout is not None
+        async with asyncio.timeout(4):
+            while b'"kind": "input_requested"' not in await process.stdout.readline():
+                pass
+        process.send_signal(signal.SIGINT)
+        _, raw_stderr = await process.communicate()
+        self.assertEqual(process.returncode, 130, raw_stderr.decode())
+        inspected = await self.inspect(client, {"run_id": run_id})
+        self.assertEqual(inspected["input_requests"][0]["record"]["id"], pending["id"])  # type: ignore[index]
+        self.assertEqual(inspected["input_requests"][0]["record"]["status"], "pending")  # type: ignore[index]
+        # A new CLI owns input only when explicitly enabled, then validates the same attempt.
+        secret = b"cli-ephemeral-secret"
+        code, stdout, stderr = await self.cli(
+            "run", "attach", run_id, "--input", content=secret + b"\n"
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertNotIn(secret.decode(), stdout + stderr)
+        self.assertIn("Input delivery acknowledged", stderr)
+        inspected = await self.inspect(client, {"run_id": run_id})
+        self.assertEqual(inspected["run"]["record"]["state"], "succeeded")  # type: ignore[index]
+        for path in self.state.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(secret, path.read_bytes(), str(path))
+
+    async def test_competing_input_owners_and_disconnect_release(self) -> None:
+        client = await self.launch()
+        run_id = await self.submit()
+        await self.pending(client, {"run_id": run_id})
+        first = await self.process("run", "attach", run_id, "--input")
+        assert first.stderr is not None
+        async with asyncio.timeout(4):
+            while b"enter one response" not in await first.stderr.readline():
+                pass
+        code, _, _ = await self.cli("run", "attach", run_id, "--input", content=b"not-sent\n")
+        self.assertEqual(code, 4)
+        first.send_signal(signal.SIGINT)
+        await first.communicate()
+        self.assertEqual(first.returncode, 130)
+        for _ in range(50):
+            pending = await self.pending(client, {"run_id": run_id})
+            if pending["input_owner_id"] is None:
+                break
+            await asyncio.sleep(0.02)
+        self.assertIsNone(pending["input_owner_id"])
+        self.assertEqual((await self.cli("run", "attach", run_id, "--input", content=b""))[0], 0)
+        code, _, stderr = await self.cli("run", "attach", run_id, "--input", content=b"accepted\n")
+        self.assertEqual(code, 0, stderr)
+
+    async def test_completed_offline_replay_escapes_output_and_changes_no_database(self) -> None:
+        await self.launch("complete")
+        run_id = await self.submit()
+        code, _, stderr = await self.cli("run", "attach", run_id)
+        self.assertEqual(code, 0, stderr)
+        with Database(self.state) as database:
+            Store(database).events.append(
+                Observation(
+                    EventScope(UUID(run_id)),
+                    Diagnostic("hostile", "\x1b[31m\r\u202e"),
+                    datetime.now(UTC),
+                    EventSource.ENGINE,
+                )
+            )
+        await self.shutdown()
+        database_path = self.state / "state.sqlite3"
+        before = database_path.read_bytes()
+        for command in (
+            ("run", "list"),
+            ("run", "inspect", run_id),
+            ("run", "attach", run_id, "--no-follow"),
+            ("run", "attach", run_id),
+        ):
+            code, stdout, stderr = await self.cli(*command)
+            self.assertEqual(code, 0, stderr)
+            self.assertNotIn("\x1b", stdout)
+            self.assertNotIn("\u202e", stdout)
+        self.assertEqual(before, database_path.read_bytes())
+        self.assertFalse((self.state / "service" / "ipc.sock").exists())
+        self.assertEqual((await self.cli("run", "attach", run_id, "--after", str(2**100)))[0], 2)
+        self.assertEqual((await self.cli("run", "attach", run_id, "--no-follow", "--input"))[0], 2)
+
+    async def test_unsupported_input_never_claims_or_sends_and_failed_run_exit_status(self) -> None:
+        client = await self.launch("input-unsupported")
+        run_id = await self.submit()
+        await self.pending(client, {"run_id": run_id})
+        code, stdout, stderr = await self.cli(
+            "run", "attach", run_id, "--input", content=b"unsupported-secret\n"
+        )
+        self.assertEqual(code, 4)
+        self.assertNotIn("unsupported-secret", stdout + stderr)
+        request = await self.pending(client, {"run_id": run_id})
+        self.assertIsNone(request["input_owner_id"])
+        self.assertEqual(request["status"], "pending")
+        await client.request("cancel", {"run_id": run_id})
+        code, _, _ = await self.cli("run", "attach", run_id)
+        self.assertEqual(code, 5)
+
+    async def test_supervisor_cli_start_status_stop_and_offline_live_history(self) -> None:
+        # This service has no configured client; lifecycle operations launch no AI client.
+        code, stdout, stderr = await self.cli("supervisor", "start")
+        self.assertEqual(code, 0, stderr)
+        identity = json.loads(stdout)["instance_id"]
+        code, stdout, _ = await self.cli("supervisor", "status")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout)["instance_id"], identity)
+        self.assertEqual(json.loads(stdout)["capacity"], 1)
+        self.assertEqual((await self.cli("supervisor", "stop"))[0], 0)
+
+    async def test_terminal_input_hides_response_and_restores_echo_after_detach(self) -> None:
+        client = await self.launch()
+        run_id = await self.submit()
+        await self.pending(client, {"run_id": run_id})
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        original = termios.tcgetattr(slave)
+        first = await self.process("run", "attach", run_id, "--input", stdin_fd=slave)
+        assert first.stderr is not None
+        async with asyncio.timeout(4):
+            while b"enter one response" not in await first.stderr.readline():
+                pass
+        self.assertFalse(termios.tcgetattr(slave)[3] & termios.ECHO)
+        first.send_signal(signal.SIGTERM)
+        await asyncio.wait_for(first.communicate(), 4)
+        self.assertEqual(first.returncode, 143)
+        self.assertEqual(termios.tcgetattr(slave), original)
+        second = await self.process("run", "attach", run_id, "--input", stdin_fd=slave)
+        assert second.stderr is not None
+        async with asyncio.timeout(4):
+            while b"enter one response" not in await second.stderr.readline():
+                pass
+        secret = b"hidden-terminal-secret"
+        os.write(master, secret + b"\n")
+        stdout, stderr = await asyncio.wait_for(second.communicate(), 6)
+        self.assertEqual(second.returncode, 0, stderr.decode())
+        self.assertEqual(termios.tcgetattr(slave), original)
+        os.set_blocking(master, False)
+        try:
+            echoed = os.read(master, 4096)
+        except BlockingIOError:
+            echoed = b""
+        self.assertNotIn(secret, stdout + stderr + echoed)
+
+    async def test_offline_nonterminal_history_does_not_replace_work(self) -> None:
+        from ai_orchestrator.domain.models import Run, RunLimits
+
+        with Database(self.state) as database:
+            run = Run(uuid4(), "lost owner", RunLimits(1, 30, 4096), datetime.now(UTC))
+            Store(database).runs.add(run)
+        before = (self.state / "state.sqlite3").read_bytes()
+        code, stdout, _ = await self.cli("run", "inspect", str(run.id))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout)["run"]["record"]["state"], "pending")
+        self.assertEqual((await self.cli("run", "attach", str(run.id), "--no-follow"))[0], 0)
+        self.assertEqual((await self.cli("run", "attach", str(run.id)))[0], 3)
+        self.assertFalse((self.state / "service").exists())
+        self.assertEqual(before, (self.state / "state.sqlite3").read_bytes())
+
+    async def test_explicit_configuration_matches_and_changes_require_restart(self) -> None:
+        path = self.root / "config.toml"
+        path.write_text("")
+        code, stdout, stderr = await self.cli("supervisor", "start", "--config", str(path))
+        self.assertEqual(code, 0, stderr)
+        instance = json.loads(stdout)["instance_id"]
+        code, stdout, stderr = await self.cli("--config", str(path), "supervisor", "status")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(stdout)["instance_id"], instance)
+        path.write_text("[terminal]\nrows = 25\n")
+        self.assertEqual((await self.cli("supervisor", "status", "--config", str(path)))[0], 2)
+        self.assertEqual((await self.cli("supervisor", "start", "--config", str(path)))[0], 2)
+        code, stdout, _ = await self.cli("supervisor", "status")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout)["instance_id"], instance)
+
+    async def test_lost_ipc_reply_is_unavailable_not_successful_input_detach(self) -> None:
+        seen = []
+
+        async def disconnected(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                status = await receive(reader)
+                await send(writer, {"version": 1, "id": status["id"], "result": {}})
+                submission = await receive(reader)
+                seen.append(submission["id"])
+            finally:
+                writer.close()  # Simulate an ambiguous start reply; never launch anything.
+                await writer.wait_closed()
+
+        path = self.root / "task.json"
+        path.write_text(json.dumps(self.spec()))
+        identity = str(uuid4())
+        with Ownership(self.state) as ownership:
+            server = await asyncio.start_unix_server(disconnected, sock=ownership.listener())
+            async with server:
+                code, stdout, stderr = await self.cli(
+                    "run", "start", "--spec", str(path), "--request-id", identity
+                )
+        self.assertEqual(code, 3)
+        self.assertEqual(stdout, "")
+        self.assertEqual(seen, [identity])
+        self.assertIn(identity, stderr)

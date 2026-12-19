@@ -85,11 +85,17 @@ async def close_writer(writer: asyncio.StreamWriter) -> None:
         writer.transport.abort()
 
 
-def endpoint(state_dir: Path) -> Path:
+def endpoint(state_dir: Path, *, create: bool = True) -> Path:
     state = state_dir.absolute()
-    private_directory(state)
+    if create:
+        private_directory(state)
+    else:
+        require_private(state, directory=True)
     directory = state / "service"
-    private_directory(directory)
+    if create:
+        private_directory(directory)
+    else:
+        require_private(directory, directory=True)
     path = directory / "ipc.sock"
     if len(os.fsencode(path)) > MAX_SOCKET_PATH:
         raise ValueError(
@@ -192,7 +198,7 @@ class Client:
 
     @classmethod
     async def connect(cls, state_dir: Path) -> "Client":
-        path = endpoint(state_dir)
+        path = endpoint(state_dir, create=False)
         check_socket(path)
         async with asyncio.timeout(IO_SECONDS):
             reader, writer = await asyncio.open_unix_connection(path, limit=MAX_MESSAGE + 4)

@@ -21,11 +21,13 @@ outcomes, artifacts, and interruptions to support recovery.
 See [Architecture](docs/ARCHITECTURE.md) for design decisions and current
 implementation status, and [Development](DEVELOPMENT.md) for setup and checks.
 
-The current CLI supports help/version. Library foundations now include Codex
-preflight, an incremental Codex exec adapter, and
-[single-task specifications](examples/task.json) with isolated worktree
-preparation. The asynchronous library backend now collects durable execution
-evidence. Independent artifact/check validation now produces review reports and
-transactional acceptance. A detached supervisor now provides private IPC, durable
-start deduplication, and event replay across reconnects. User-facing run commands
-are the next step.
+The CLI now provides `run start/list/inspect/attach/cancel` and
+`supervisor start/status/stop`. A detached supervisor owns execution, private IPC,
+durable start deduplication, and event replay across reconnects. Attachment is
+read-only by default; closing it does not cancel work. Saved history remains
+inspectable offline. See [command usage](DEVELOPMENT.md#run-commands-and-controlled-attachment).
+
+Single-task specifications, isolated worktrees, independent artifact/check
+validation, and review reports are implemented. Real-client end-to-end acceptance
+remains Phase 2 Step 8. Codex exec live input is unsupported, and forced cleanup
+of out-of-group tool processes remains unresolved and blocked by default.

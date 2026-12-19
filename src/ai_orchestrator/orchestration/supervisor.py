@@ -16,10 +16,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from ai_orchestrator.config import AppConfig, load_config
+from ai_orchestrator.config import AppConfig, ConfigurationError, load_config
 from ai_orchestrator.domain.models import Capability
 from ai_orchestrator.execution import ExecutionRequest, UserInput
 from ai_orchestrator.storage.database import Database
+from ai_orchestrator.storage.history import inspect_run
 from ai_orchestrator.storage.paths import require_private
 from ai_orchestrator.storage.repositories import Store
 
@@ -44,7 +45,7 @@ TERMINAL_RUNS = "'succeeded','failed','cancelled','interrupted'"
 MAX_CONNECTIONS = 32
 
 
-def _config_digest(config: AppConfig) -> str:
+def configuration_digest(config: AppConfig) -> str:
     return hashlib.sha256(repr(config).encode()).hexdigest()
 
 
@@ -226,7 +227,7 @@ class Supervisor:
             _fields(params, set())
             result: object = {
                 "instance_id": self.instance_id,
-                "config_digest": _config_digest(self.config),
+                "config_digest": configuration_digest(self.config),
                 "capacity": 1,
                 "active": self.job is not None and not self.job.done(),
                 "reconciliation_required": self.reconciliation_required,
@@ -251,24 +252,7 @@ class Supervisor:
             result = page
         elif method == "inspect":
             run_id = self._run(params)
-            # Phase 2 accepts one task/attempt per run. Bound every history page nonetheless.
-            result = {
-                "run": json.loads(
-                    self.store.db.connection.execute(
-                        "SELECT payload FROM runs WHERE id=?",
-                        (str(run_id),),
-                    ).fetchone()[0]
-                )
-            }
-            assert isinstance(result, dict)
-            for table in ("tasks", "attempts", "sessions", "artifacts", "input_requests"):
-                result[table] = [
-                    json.loads(row[0])
-                    for row in self.store.db.connection.execute(
-                        f"SELECT payload FROM {table} WHERE run_id=? ORDER BY id LIMIT 64",
-                        (str(run_id),),
-                    )
-                ]
+            result = inspect_run(self.store, run_id)
         elif method == "cancel":
             run_id = self._run(params)
             handle = self._owned_handle(run_id)
@@ -482,8 +466,10 @@ async def ensure_running(
                         result = response.get("result")
                         if not isinstance(result, dict) or result.get(
                             "config_digest"
-                        ) != _config_digest(expected):
-                            raise ProtocolError("running supervisor uses different configuration")
+                        ) != configuration_digest(expected):
+                            raise ConfigurationError(
+                                "running supervisor uses different configuration"
+                            )
                     return client
                 except BaseException:
                     await client.close()

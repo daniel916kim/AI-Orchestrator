@@ -34,7 +34,7 @@ from ai_orchestrator.storage.database import Database, _initial_migration
 from ai_orchestrator.storage.repositories import Store
 
 
-class SupervisorTests(IsolatedAsyncioTestCase):
+class SupervisorFixture(IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(temporary.cleanup)
@@ -141,6 +141,8 @@ class SupervisorTests(IsolatedAsyncioTestCase):
             await asyncio.sleep(0.02)
         self.fail("input request did not arrive")
 
+
+class SupervisorTests(SupervisorFixture):
     async def test_simultaneous_ensure_single_owner_and_private_endpoint(self) -> None:
         first, second = await asyncio.gather(self.launch(), self.launch())
         a, b = await first.request("status"), await second.request("status")

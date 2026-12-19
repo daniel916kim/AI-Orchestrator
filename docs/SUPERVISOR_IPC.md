@@ -42,6 +42,8 @@ a timed-out start may still execute and must be retried with the original ID.
 Task specs use the existing versioned task schema, with a 128 KiB encoded limit.
 Resolve repository paths before sending; relative paths use the service's config
 base directory. List/inspect use the existing versioned persisted record format.
+Inspect also includes profiles, latest cleanup events, validation event/report
+references, and `last_event_id` from the same committed snapshot.
 For list pagination, supply the last returned `record.id` as `after`; an empty
 page ends pagination. Inspect collections currently cap at 64 records; Phase 2
 accepts one task/attempt per run. Raw transcripts and reports remain private file
@@ -72,5 +74,6 @@ Observe persisted lifecycle, cleanup, and validation events. A graceful stop
 cancels live work and waits for cleanup. If cleanup remains uncertain, shutdown
 is refused (`cleanup_unresolved` for a later stop), the service keeps inspection
 available, and new execution is blocked. Restart never adopts persisted PIDs or
-replaces nonterminal work. Full reconciliation and user-facing commands belong
-to later implementation steps.
+replaces nonterminal work. Full reconciliation remains future work.
+The [CLI](../DEVELOPMENT.md#run-commands-and-controlled-attachment) exposes these
+operations and uses the same read-only history snapshot for offline inspection.

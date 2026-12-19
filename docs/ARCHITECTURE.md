@@ -13,7 +13,7 @@ and working drafts can remain in the local `plans/` directory.
 
 ## Current implementation
 
-The application CLI currently supports help and version output. Development
+The application CLI supports run and supervisor commands through private IPC. Development
 scripts provide a PTY harness and an opt-in real Codex compatibility probe. A
 deterministic fake client and automated tests exercise terminal behavior and
 process lifecycle scenarios.
@@ -85,7 +85,12 @@ execution, and independent validation. Event subscribers replay committed rows
 by cursor without an in-memory handoff. Disconnect releases input claims while
 execution continues; shutdown waits for owned cleanup or refuses to exit.
 Lost-owner nonterminal records block fresh work pending manual reconciliation.
-The user-facing run CLI remains Step 7. See [the protocol](SUPERVISOR_IPC.md).
+Step 7 exposes run submission/history/attachment/cancellation and supervisor
+lifecycle through `cli.py`. Read-only SQLite snapshots support offline history
+without initializing/migrating state. Attachment escapes terminal output and uses
+connection-owned, capability-gated input only when explicitly enabled; Ctrl-C
+detaches. See [command behavior](../DEVELOPMENT.md#run-commands-and-controlled-attachment)
+and [the protocol](SUPERVISOR_IPC.md).
 
 Phase 1's six foundation steps are complete. Integration checks run a fixture
 adapter through the shared transport, persist lifecycle/input events, verify
@@ -368,9 +373,9 @@ both be established before declaring a workflow supported.
 
 ## Validation and evolution
 
-Phase 2 must expose the run CLI over the implemented background supervisor,
-adapter/backend, result validation, and isolated preparation, then prove the
-real-client end-to-end acceptance criteria.
+Phase 2 Step 8 must prove real-client end-to-end acceptance through the
+implemented run CLI, background supervisor, adapter/backend, result validation,
+and isolated preparation.
 Live input for the tested Codex exec mode is unavailable, and forced cleanup of
 tool sessions outside the owned group must be resolved or explicitly blocked.
 Linux, resume, and additional permission policies need separate compatibility

@@ -50,7 +50,11 @@ def main() -> None:
                 (VERSION,),
                 Capabilities(
                     completion=Support.SUPPORTED,
-                    live_input=Support.SUPPORTED,
+                    live_input=(
+                        Support.UNSUPPORTED
+                        if scenario == "input-unsupported"
+                        else Support.SUPPORTED
+                    ),
                     forced_cleanup=(
                         Support.UNKNOWN if scenario == "complete-unknown" else Support.SUPPORTED
                     ),
@@ -66,7 +70,11 @@ def main() -> None:
                 store,
                 options=BackendOptions(grace_seconds=0.1),
                 adapter_factory=lambda request: ServiceAdapter(
-                    "complete" if scenario == "complete-unknown" else scenario
+                    "complete"
+                    if scenario == "complete-unknown"
+                    else "input-wait"
+                    if scenario == "input-unsupported"
+                    else scenario
                 ),
             )
             service = Supervisor(config, store, backend=backend)

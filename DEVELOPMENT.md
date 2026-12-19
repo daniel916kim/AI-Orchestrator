@@ -16,9 +16,8 @@ ai-orchestrator --help
 ```
 
 The requirements file installs the local package in editable mode, so source
-changes are immediately available without reinstalling it. The current CLI
-supports help and version output. Execution is available through the library
-backend and detached supervisor service; user-facing run commands are not implemented yet.
+changes are immediately available without reinstalling it. The CLI now supports run submission, history, attachment, cancellation, and
+supervisor lifecycle commands. Execution belongs to the detached supervisor.
 
 `pyproject.toml` contains package metadata, runtime dependency declarations, the
 build configuration, and tool settings. `requirements.txt` installs the project
@@ -56,8 +55,7 @@ mypy --cache-dir=/dev/null src/ai_orchestrator tests scripts
 
 ## Configuration and local storage
 
-Configuration and persistence are library foundations; the application CLI does
-not start runs yet. See [the example TOML](examples/orchestrator.toml) for accepted
+The application CLI selects configuration and state explicitly. See [the example TOML](examples/orchestrator.toml) for accepted
 settings. All settings are optional except the required fields of an explicitly
 configured client. Defaults are two sessions, 1800 active seconds per task, and
 100 MiB of transcripts per session, defined in `config.py`.
@@ -130,8 +128,7 @@ The harness launches one explicitly configured client with an argument
 list and no shell. It gives the client a controlling terminal, configurable size,
 and the inherited environment/login setup. Initially, input echo and output
 newline translation are disabled; canonical input remains enabled. A client can
-subsequently change its terminal settings. The application CLI still supports
-only help/version.
+subsequently change its terminal settings. The application CLI uses the detached supervisor; spike commands are development tools.
 
 For a fake-client smoke check, activate the development environment and run from
 the repository root:
@@ -280,8 +277,7 @@ python -m unittest discover -s tests -p test_codex_profile.py -v
 `orchestration/submission.py` implements schema-version-1 JSON specifications,
 focused briefs, and the `prepare_submission(spec, config, store)` library entry
 point. [The example task](examples/task.json) documents the input shape. This is
-preparation only: the CLI still supports help/version, and no client or check is
-started by preparation. The stream adapter and execution backend are implemented;
+preparation only: no client or check is started by preparation. The stream adapter and execution backend are implemented;
 the background supervisor now coordinates preparation, execution, and validation.
 
 Load and validate a specification without creating workspaces:
@@ -663,8 +659,8 @@ explicit output directory. Real-client evidence locations and reproduction
 commands are in [the compatibility report](docs/CODEX_COMPATIBILITY.md#reproduction-and-evidence).
 Do not commit raw captures. No real AI clients are started by the test suite.
 
-Phase 1's six steps are implemented. Phase 2 still needs user-facing run commands
-and real-client end-to-end acceptance. The detached supervisor, exec adapter, execution backend,
+Phase 1's six steps are implemented. Phase 2 still needs real-client end-to-end
+acceptance (Step 8). The detached supervisor, exec adapter, execution backend,
 isolated workspace preparation, and independent result/check validation are implemented.
 The tested Codex exec
 mode cannot accept live human approvals;
@@ -672,10 +668,82 @@ forced cleanup of tool sessions outside the owned PTY group remains unresolved.
 Fake-client success does not enable those capabilities. macOS is verified;
 Linux compatibility remains unverified and is required before release.
 
+## Run commands and controlled attachment
+
+The CLI is an IPC client and presentation layer. `run start` and `supervisor start`
+can ensure a detached service is running; other commands never launch one.
+Use the same explicit configuration/state selection for each invocation. Options
+may appear before the command group or on its subcommand:
+
+```sh
+ai-orchestrator --config examples/orchestrator.toml --state-dir /short/private/state supervisor start
+ai-orchestrator --config examples/orchestrator.toml --state-dir /short/private/state run start --spec examples/task.json
+ai-orchestrator --state-dir /short/private/state run list
+ai-orchestrator --state-dir /short/private/state run inspect RUN_ID
+ai-orchestrator --state-dir /short/private/state run attach RUN_ID
+ai-orchestrator --state-dir /short/private/state run attach RUN_ID --after EVENT_ID --no-follow
+ai-orchestrator --state-dir /short/private/state run cancel RUN_ID
+ai-orchestrator --state-dir /short/private/state supervisor status
+ai-orchestrator --state-dir /short/private/state supervisor stop
+```
+
+`run start` validates the spec before starting a service, prints the durable run ID
+on stdout, and prints its start-request UUID on stderr. If the reply is lost,
+retry the same spec with `--request-id UUID`; never generate another ID to resolve
+an uncertain submission. Admission is not task success. The effective capacity is
+one preparation/execution/validation job, with no queue. The default Codex forced
+cleanup requirement still blocks unsupported real-client execution.
+
+List/inspect/status/cancel/stop return JSON. `run list --after RUN_ID` pages by UUID
+order (at most 64 records per page, additionally bounded by IPC size). Inspect
+includes task/attempt/session state, artifacts, pending/resolved input, profile
+capabilities, latest cleanup evidence, validation report references, and a durable
+event high-water mark. List/inspect fall back to SQLite read-only mode when no
+service is running. Offline history never creates state, migrates the database,
+adopts a process, or starts replacement work. A stopped service's saved nonterminal
+state remains historical evidence and does not prove that its old processes live.
+
+Attach replays saved events, then follows the supervisor from the last committed
+cursor. It displays captured transcript spans with terminal controls escaped and
+prints JSON event records containing replay IDs. Completed history can be replayed
+without a supervisor. `--no-follow` also permits inspecting saved live/interrupted
+history without waiting for new events. After subscriber disconnection, reconnect
+with the last fully displayed event's `--after` value.
+
+Attachment is read-only by default. Ctrl-C detaches (exit 130), SIGTERM detaches
+(exit 143), and neither cancels execution. Use `run cancel` explicitly. Cancellation
+and supervisor-stop acknowledgements precede cleanup; inspect cleanup events and
+supervisor status before assuming work or shutdown has finished. Unresolved
+cleanup can refuse service exit and block fresh execution.
+
+For an adapter with validated live input, `run attach RUN_ID --input` claims one
+confirmed current request and reads one bounded UTF-8 response from stdin. Terminal
+echo is disabled while reading and restored on normal completion or detach;
+unsubmitted terminal input is discarded. Responses are not command-line options,
+CLI output, or persisted input metadata. EOF detaches and releases the claim.
+Another attachment cannot respond or release that claim. Resolution/resumption
+requires the adapter's delivery acknowledgement; uncertain delivery is not retried.
+Unknown prompts and unsupported capabilities are rejected before writing input.
+Codex exec supports observation/cancellation only; `--input` is rejected for it.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Command succeeded, replay is nonterminal/successful, or explicit input EOF detached |
+| 2 | Usage, local configuration/spec parsing, or unsafe local path |
+| 3 | Required service/history unavailable or reply lost; no automatic retry |
+| 4 | Service/busy/policy rejection, unknown run, or incompatible IPC/input |
+| 5 | Attached/replayed run ended failed, cancelled, or interrupted |
+| 130 / 143 | CLI detached through Ctrl-C / SIGTERM |
+
+Metadata inspection returns 0 even when it describes a failed run; attach returns
+5 for that terminal outcome. Help/version are side-effect free. Subprocess tests
+use the production CLI and supervisor with a trusted fake adapter, covering
+competing claims, hidden terminal input, echo restoration, detach/reconnect,
+offline history, escaping, and lifecycle commands without a real AI service.
+
 ## Background supervisor and local IPC
 
-Step 6 provides an explicit service entry point, independent of the current
-help/version CLI:
+Step 6 provides an explicit service entry point, also managed by the CLI:
 
 ```sh
 python -m ai_orchestrator.orchestration.supervisor --state-dir /short/private/state --config examples/orchestrator.toml
@@ -687,7 +755,7 @@ in a new OS session with stdin disconnected and stdout/stderr appended to the
 private `service/supervisor.log`. Closing the submitting process or IPC connection
 does not cancel execution. Configuration is loaded once; selecting a different
 explicit configuration for an already running service is rejected. Stop/restart
-the service to change it. Run commands and interactive presentation follow in Step 7.
+the service to change it. Step 7 exposes run commands and controlled attachment.
 
 The supervisor holds `flock` on `service/owner.lock` for its lifetime. Only the
 lock owner can remove a stale, validated socket. It never signals saved PIDs.
