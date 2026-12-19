@@ -546,6 +546,21 @@ class InputRepository(Records[InputRequest]):
             )
         return current
 
+    def release(self, identifier: UUID, owner_id: UUID, *, at: datetime) -> InputRequest:
+        """Detach an owner without resolving the request or recording response text."""
+        with self.db.transaction():
+            previous = self._active(identifier)
+            if previous.status is not InputStatus.PENDING or previous.input_owner_id != owner_id:
+                raise StaleRecord("input claim is no longer owned")
+            current = replace(previous, input_owner_id=None)
+            self._replace(previous, current)
+            self._event(
+                EventScope.for_attempt(current.owner),
+                Diagnostic("input_released", "Input owner released"),
+                at,
+            )
+        return current
+
     def resolve(
         self, identifier: UUID, owner_id: UUID, status: InputStatus, *, at: datetime
     ) -> InputRequest:

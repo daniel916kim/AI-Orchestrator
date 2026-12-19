@@ -1,0 +1,76 @@
+# Supervisor IPC v1
+
+The local service belongs to one trusted OS user. Its private directory/socket
+permissions are the access boundary; it is not a remote or multiuser API.
+`orchestration.ipc.Client` connects to a selected state directory.
+`orchestration.supervisor.ensure_running` additionally launches a detached service
+and waits for readiness. Neither function signals persisted process IDs.
+
+Each frame is a four-byte unsigned big-endian byte length followed by UTF-8 JSON.
+The limit is 256 KiB per frame. Duplicate keys, non-finite numbers, invalid UTF-8,
+and excessive nesting are rejected. Once a frame begins, its remaining bytes
+must arrive within five seconds. Idle connections are allowed; at most 32 are
+admitted. Writes must drain within five seconds. Malformed framing disconnects;
+validly framed invalid requests receive a fixed error without reflecting content.
+
+Requests have exactly these fields:
+
+```json
+{"version":1,"id":"68319cc3-c6b8-474a-ae1d-4c5df8932181","method":"status","params":{}}
+```
+
+IDs are canonical UUID strings. Responses contain `version`, the same `id`, and
+one of `result` or a fixed `error` code. Invalid IDs/envelopes receive a fresh ID;
+clients must not treat them as a successful response. Requests on one connection
+are sequential. A subscription takes over that connection until disconnect;
+use another connection for commands. `Client.request()` bounds reply waits;
+a timed-out start may still execute and must be retried with the original ID.
+
+| Method | Exact parameters | Result |
+|---|---|---|
+| `status` | `{}` | Service instance/config digest, effective capacity 1, active/reconciliation/stopping flags |
+| `start` | `{"spec": TASK_SPEC}` | Durable `run_id` and `attempt_id`; no queue |
+| `list` | `{"after": ""}` or last run UUID | At most 64 run records, additionally bounded by frame size; ordered by UUID |
+| `inspect` | `{"run_id": UUID}` | Run plus bounded task, attempt, session, artifact, and input records |
+| `subscribe` | `{"run_id": UUID, "after": EVENT_ID}` | Subscription acknowledgement, then one committed event per response frame |
+| `claim` | `{"run_id": UUID, "request_id": UUID}` | Acknowledgement; input owner belongs to this connection |
+| `respond` | Same plus `"content": TEXT` | Delivery acknowledgement after the adapter's confirmed input acknowledgement |
+| `release` | `{"run_id": UUID, "request_id": UUID}` | Claim released; pending request remains |
+| `cancel` | `{"run_id": UUID}` | Cancellation acknowledged separately from cleanup confirmation |
+| `stop` | `{}` | Shutdown requested; cleanup must complete before service exit |
+
+Task specs use the existing versioned task schema, with a 128 KiB encoded limit.
+Resolve repository paths before sending; relative paths use the service's config
+base directory. List/inspect use the existing versioned persisted record format.
+For list pagination, supply the last returned `record.id` as `after`; an empty
+page ends pagination. Inspect collections currently cap at 64 records; Phase 2
+accepts one task/attempt per run. Raw transcripts and reports remain private file
+references. Output events identify committed transcript offsets, not terminal
+commands to execute. Consumers must escape displayed terminal content.
+
+Subscribe cursors are nonnegative integers (zero replays all). Frames carry
+`result.event` in the existing event schema. Every subsequent query selects
+committed IDs greater than the last sent ID. No event is lost between replay and
+follow; gaps in global IDs are allowed. A slow reader disconnects without
+blocking the worker and reconnects with its last fully received ID. Use
+`receive(reader, idle=True)` when waiting indefinitely for subscription events.
+
+Reuse the same start UUID after an ambiguous/lost reply. SQLite records the spec
+fingerprint and outcome. Conflicting spec reuse returns `request_id_conflict`;
+occupied capacity returns `busy`; an unfinished reservation or lost-owner history
+returns `reconciliation_required`. Persisted rejection remains a rejection for
+that ID. No input response text enters this deduplication table.
+
+Input responses are at most 4096 UTF-8 bytes. Claims require a supported live
+input capability and current ownership of the run/attempt. Another connection
+cannot respond or release them. EOF releases a pending claim after any in-flight
+delivery has resolved; uncertain delivery is never resent. Unknown requests and
+unsupported Codex exec input cannot write to the PTY.
+
+Cancellation/stop acknowledgement does not imply verified cleanup or task success.
+Observe persisted lifecycle, cleanup, and validation events. A graceful stop
+cancels live work and waits for cleanup. If cleanup remains uncertain, shutdown
+is refused (`cleanup_unresolved` for a later stop), the service keeps inspection
+available, and new execution is blocked. Restart never adopts persisted PIDs or
+replaces nonterminal work. Full reconciliation and user-facing commands belong
+to later implementation steps.

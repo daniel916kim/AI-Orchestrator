@@ -18,7 +18,7 @@ ai-orchestrator --help
 The requirements file installs the local package in editable mode, so source
 changes are immediately available without reinstalling it. The current CLI
 supports help and version output. Execution is available through the library
-backend; user-facing run commands are not implemented yet.
+backend and detached supervisor service; user-facing run commands are not implemented yet.
 
 `pyproject.toml` contains package metadata, runtime dependency declarations, the
 build configuration, and tool settings. `requirements.txt` installs the project
@@ -282,7 +282,7 @@ focused briefs, and the `prepare_submission(spec, config, store)` library entry
 point. [The example task](examples/task.json) documents the input shape. This is
 preparation only: the CLI still supports help/version, and no client or check is
 started by preparation. The stream adapter and execution backend are implemented;
-the background supervisor follows in a later step.
+the background supervisor now coordinates preparation, execution, and validation.
 
 Load and validate a specification without creating workspaces:
 
@@ -355,7 +355,7 @@ filesystem preparation. The task becomes ready; the attempt remains pending and
 unsubmitted, and its process remains unstarted. Existing identical profile IDs
 are reused; changed profile settings require a new ID. Durable named checks and
 limits can be read from `metadata/spec.json`, and the workspace record retains
-the resolved commit. The future supervisor must reserve capacity before calling
+the resolved commit. The supervisor reserves capacity before calling
 preparation; this function does not schedule or dispatch work.
 
 Failed setup leaves no runnable database records. `setup.json` records failure
@@ -455,9 +455,8 @@ cannot supply executable Python code or factories.
 Construct the backend with a `Store` owned by the calling event-loop thread.
 `await backend.start(request)` verifies that the request matches fresh durable
 records and reserves one execution transactionally. It rejects dependencies,
-stale requests, escaped workspaces, and occupied/unresolved capacity. The future
-supervisor must still hold exclusive state-directory ownership and reserve
-capacity before workspace preparation; the backend is not that service.
+stale requests, escaped workspaces, and occupied/unresolved capacity. The supervisor holds exclusive state-directory ownership and reserves
+capacity before workspace preparation; direct library callers must provide those guarantees.
 
 Each execution uses a dedicated thread with its own SQLite connection, adapter,
 and PTY. Invocation preparation/version inspection, pumping, writes, signals,
@@ -664,14 +663,69 @@ explicit output directory. Real-client evidence locations and reproduction
 commands are in [the compatibility report](docs/CODEX_COMPATIBILITY.md#reproduction-and-evidence).
 Do not commit raw captures. No real AI clients are started by the test suite.
 
-Phase 1's six steps are implemented. Phase 2 still needs the background supervisor,
-run commands, and detach/reconnect. The exec adapter, execution backend,
+Phase 1's six steps are implemented. Phase 2 still needs user-facing run commands
+and real-client end-to-end acceptance. The detached supervisor, exec adapter, execution backend,
 isolated workspace preparation, and independent result/check validation are implemented.
 The tested Codex exec
 mode cannot accept live human approvals;
 forced cleanup of tool sessions outside the owned PTY group remains unresolved.
 Fake-client success does not enable those capabilities. macOS is verified;
 Linux compatibility remains unverified and is required before release.
+
+## Background supervisor and local IPC
+
+Step 6 provides an explicit service entry point, independent of the current
+help/version CLI:
+
+```sh
+python -m ai_orchestrator.orchestration.supervisor --state-dir /short/private/state --config examples/orchestrator.toml
+```
+
+For programmatic submission, `await ensure_running(state_dir, config_path=path)`
+returns an IPC `Client` after a bounded status handshake. It launches the service
+in a new OS session with stdin disconnected and stdout/stderr appended to the
+private `service/supervisor.log`. Closing the submitting process or IPC connection
+does not cancel execution. Configuration is loaded once; selecting a different
+explicit configuration for an already running service is rejected. Stop/restart
+the service to change it. Run commands and interactive presentation follow in Step 7.
+
+The supervisor holds `flock` on `service/owner.lock` for its lifetime. Only the
+lock owner can remove a stale, validated socket. It never signals saved PIDs.
+The state/service directories must be private and owned by the current user;
+symlink endpoints, non-sockets, and permissive permissions are rejected.
+`service/ipc.sock` is mode 0600. Its absolute encoded path must fit 103 bytes;
+choose a shorter state directory when needed. The socket is for trusted processes
+of the same local user, with filesystem permissions providing access control.
+
+The service admits one preparation/execution/validation job and at most 32 IPC
+connections. SQLite migration 002 adds durable start-request identity without
+changing migration 001. Repeating a start ID with the same normalized task spec
+returns the recorded outcome; changing its spec is rejected. A lost reply must be
+retried with the original ID. An unfinished reservation or nonterminal run found
+at startup requires manual reconciliation and cannot create a replacement task.
+No crash recovery or PTY adoption is implemented.
+
+Committed event pages are replayed by durable cursor and polled for follow, so
+there is no replay/live handoff gap. Each writer has bounded buffering and a
+five-second write deadline; slow subscribers disconnect and can replay from the
+last received ID. An idle attachment can keep its input claim; partial frames
+must arrive within five seconds. Claims are connection-owned, released on EOF or
+explicit release, and cannot resolve another attempt's input. Only supported
+adapters can accept responses; response text is never persisted or logged.
+Codex exec remains observation/cancellation only.
+
+Graceful `stop`, SIGINT, or SIGTERM cancels owned work, waits for PTY/check cleanup,
+and then releases the socket/lock. Stop acknowledgement precedes cleanup. If
+owned cleanup remains unresolved, shutdown is refused and the service remains
+available for inspection while new work is blocked. Previously lost ownership
+remains inspectable without adopting or signaling its old processes.
+
+See [the IPC protocol](docs/SUPERVISOR_IPC.md). Separate-process tests cover
+simultaneous startup, detach/reconnect, actual submitting-process exit, durable
+deduplication, ownership, slow subscribers, cancellation/shutdown, and crash holds.
+Tests skip socket integration if an outer sandbox denies local Unix sockets;
+run them in a local environment that permits socket binding. No test uses a real
+AI client or upgrades the unresolved Codex tool-cleanup capability.
 
 ## Building
 

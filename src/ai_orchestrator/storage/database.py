@@ -10,7 +10,7 @@ from types import TracebackType
 
 from .paths import DataPaths, private_directory, require_private
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class UnsupportedSchema(ValueError):
@@ -75,9 +75,17 @@ class Database:
                 raise RuntimeError("SQLite foreign keys could not be enabled")
             # Serializes competing initializers and rechecks under the write lock.
             with self.transaction():
-                if _check_version(self.connection) == 0:
+                current = _check_version(self.connection)
+                for version in range(current + 1, SCHEMA_VERSION + 1):
+                    migration = (
+                        _initial_migration()
+                        if version == 1
+                        else files("ai_orchestrator.storage")
+                        .joinpath("migrations/002_supervisor.sql")
+                        .read_text("utf-8")
+                    )
                     statement = ""
-                    for line in _initial_migration().splitlines(keepends=True):
+                    for line in migration.splitlines(keepends=True):
                         statement += line
                         if sqlite3.complete_statement(statement):
                             self.connection.execute(statement)
@@ -87,9 +95,9 @@ class Database:
                     self.connection.execute(
                         "INSERT INTO schema_migrations(version, applied_at) "
                         "VALUES (?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
-                        (SCHEMA_VERSION,),
+                        (version,),
                     )
-                    self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                    self.connection.execute(f"PRAGMA user_version={version}")
         except BaseException:
             self.connection.close()
             raise

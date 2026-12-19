@@ -269,6 +269,10 @@ class PtyExecutionBackend:
         self.adapter_factory = adapter_factory
         self._active: PtyExecutionHandle | None = None
 
+    def require_capacity(self) -> None:
+        """Check admission before workspace allocation under supervisor ownership."""
+        self._require_capacity()
+
     def _require_capacity(self) -> None:
         if self._active is not None:
             if not self._active._done.is_set() or not self._active.cleanup_confirmed:

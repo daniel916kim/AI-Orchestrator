@@ -22,16 +22,16 @@ Typed domain records, lifecycle/acceptance rules, normalized event schemas,
 execution/adapter protocols, configuration, and SQLite storage are implemented.
 The shared POSIX PTY transport and owned-process helpers are also implemented;
 the spike console and integrated fixture checks use that same implementation.
-The supervisor and scheduling are still to be implemented. The development harness cancels
-its client when it closes; it does not provide background execution or reconnect.
+The detached supervisor is implemented; dependency scheduling remains future work.
+The development harness still cancels its client when it closes; background
+execution and reconnect use the supervisor service.
 
 Phase 2 now has an evidence-bound Codex exec preflight in
 `adapters/codex_profile.py`. It validates policy/capability requirements and the
 actual executable version before preparing the fixed invocation. Configuration
 cannot enable unobserved capabilities. Invocations carry explicit environment
 overrides through the shared transport; the tested exec profile selects
-`TERM=dumb`. The supervisor is not implemented yet. Forced
-cleanup remains unknown and required by default, blocking general tool execution
+`TERM=dumb`. Forced cleanup remains unknown and required by default, blocking general tool execution
 until out-of-group ownership/containment is established. See the
 [preflight development notes](../DEVELOPMENT.md#phase-2-codex-execution-preflight).
 
@@ -64,7 +64,7 @@ from verified cleanup. Event consumers replay bounded pages from SQLite without
 per-subscriber output queues. Unknown cleanup or missing finalization evidence
 blocks replacement even through a new backend instance. Healthy execution results
 remain unaccepted until independent validation; the backend does not mark tasks
-successful or implement supervisor detach/reconnect. See the
+successful; supervisor detach/reconnect lives in the service. See the
 [backend reference](../DEVELOPMENT.md#asynchronous-execution-backend).
 
 `orchestration/validation.py` performs independent artifact/content verification,
@@ -77,6 +77,15 @@ artifact/check evidence, and limitations. Once-only validation reservations
 prevent duplicate checks after interruption. See
 [result validation](../DEVELOPMENT.md#result-validation-and-review) and
 [check policy evidence](CHECK_EXECUTION.md).
+
+`orchestration/supervisor.py` owns one detached service per state directory with
+an OS-held lock, private Unix-domain IPC, bounded readiness, and durable start
+request deduplication (forward SQLite migration 002). It coordinates preparation,
+execution, and independent validation. Event subscribers replay committed rows
+by cursor without an in-memory handoff. Disconnect releases input claims while
+execution continues; shutdown waits for owned cleanup or refuses to exit.
+Lost-owner nonterminal records block fresh work pending manual reconciliation.
+The user-facing run CLI remains Step 7. See [the protocol](SUPERVISOR_IPC.md).
 
 Phase 1's six foundation steps are complete. Integration checks run a fixture
 adapter through the shared transport, persist lifecycle/input events, verify
@@ -359,8 +368,9 @@ both be established before declaring a workflow supported.
 
 ## Validation and evolution
 
-Phase 2 must add the background supervisor and CLI detach/reconnect to the
-implemented adapter/backend, result validation, and isolated preparation.
+Phase 2 must expose the run CLI over the implemented background supervisor,
+adapter/backend, result validation, and isolated preparation, then prove the
+real-client end-to-end acceptance criteria.
 Live input for the tested Codex exec mode is unavailable, and forced cleanup of
 tool sessions outside the owned group must be resolved or explicitly blocked.
 Linux, resume, and additional permission policies need separate compatibility

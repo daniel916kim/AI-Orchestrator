@@ -54,7 +54,7 @@ from ai_orchestrator.domain.states import (
 )
 from ai_orchestrator.execution import UserInput
 from ai_orchestrator.storage import codec
-from ai_orchestrator.storage.database import Database, UnsupportedSchema
+from ai_orchestrator.storage.database import SCHEMA_VERSION, Database, UnsupportedSchema
 from ai_orchestrator.storage.repositories import StaleRecord, Store
 
 NOW = datetime(2026, 12, 18, tzinfo=UTC)
@@ -390,7 +390,7 @@ class PathAndDatabaseTests(StorageFixture):
 
     def test_future_schema_is_rejected_without_modification(self) -> None:
         path = self.db.path
-        self.db.connection.execute("PRAGMA user_version=2")
+        self.db.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION + 1}")
         self.db.close()
         before = path.read_bytes()
         permissions = path.stat().st_mode
@@ -411,7 +411,9 @@ class PathAndDatabaseTests(StorageFixture):
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 0)
             self.assertEqual(connection.execute("SELECT name FROM sqlite_master").fetchall(), [])
         with Database(root) as database:
-            self.assertEqual(database.connection.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(
+                database.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
+            )
 
     def test_application_data_is_private_even_with_permissive_umask(self) -> None:
         previous = os.umask(0)

@@ -26,5 +26,6 @@ preflight, an incremental Codex exec adapter, and
 [single-task specifications](examples/task.json) with isolated worktree
 preparation. The asynchronous library backend now collects durable execution
 evidence. Independent artifact/check validation now produces review reports and
-transactional acceptance. The background supervisor and run commands are still
-being implemented.
+transactional acceptance. A detached supervisor now provides private IPC, durable
+start deduplication, and event replay across reconnects. User-facing run commands
+are the next step.
