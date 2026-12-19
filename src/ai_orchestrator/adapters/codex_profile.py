@@ -24,6 +24,7 @@ from ai_orchestrator.domain.models import (
 
 TESTED_VERSION = "codex-cli 0.179.0-alpha.5.1"
 MAX_PROMPT_BYTES = 32 * 1024
+FINAL_MESSAGE_FILENAME = ".ai-orchestrator-final.txt"
 OBSERVED_CAPABILITIES = Capabilities(
     completion=Support.SUPPORTED,
     live_input=Support.UNSUPPORTED,

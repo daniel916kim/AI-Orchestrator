@@ -22,7 +22,7 @@ Typed domain records, lifecycle/acceptance rules, normalized event schemas,
 execution/adapter protocols, configuration, and SQLite storage are implemented.
 The shared POSIX PTY transport and owned-process helpers are also implemented;
 the spike console and integrated fixture checks use that same implementation.
-Production execution backends, real client adapters, the supervisor, and
+Production execution backends, the supervisor, and
 scheduling are still to be implemented. The development harness cancels
 its client when it closes; it does not provide background execution or reconnect.
 
@@ -31,7 +31,7 @@ Phase 2 now has an evidence-bound Codex exec preflight in
 actual executable version before preparing the fixed invocation. Configuration
 cannot enable unobserved capabilities. Invocations carry explicit environment
 overrides through the shared transport; the tested exec profile selects
-`TERM=dumb`. The parser/backend and supervisor are not implemented yet. Forced
+`TERM=dumb`. The backend and supervisor are not implemented yet. Forced
 cleanup remains unknown and required by default, blocking general tool execution
 until out-of-group ownership/containment is established. See the
 [preflight development notes](../DEVELOPMENT.md#phase-2-codex-execution-preflight).
@@ -46,6 +46,16 @@ has no runnable database records and retains nonempty workspaces for inspection.
 No client or project check is launched. The forced-cleanup requirement remains
 enabled by default and blocks unsupported configurations before allocation.
 See [task preparation](../DEVELOPMENT.md#single-task-specifications-and-workspace-preparation).
+
+`adapters/codex.py` implements the incremental Codex exec adapter. It prepares
+invocations through preflight and interprets bounded JSONL streams into typed
+client observations. It validates session/turn/item ordering and command outcomes,
+preserves reported usage, and confirms a turn only after a valid marker and EOF.
+Failed commands remain independent failure evidence, and malformed/unknown
+protocol data cannot become success. Raw terminal output remains in transport
+transcripts. The adapter does not modify persistence, run checks, or accept tasks;
+the future backend must require process exit and independent artifact/check
+evidence. See [stream interpretation](../DEVELOPMENT.md#codex-exec-stream-adapter).
 
 Phase 1's six foundation steps are complete. Integration checks run a fixture
 adapter through the shared transport, persist lifecycle/input events, verify
@@ -328,7 +338,7 @@ both be established before declaring a workflow supported.
 
 ## Validation and evolution
 
-Phase 2 must implement the actual Codex adapter/backend and background supervisor,
+Phase 2 must connect the implemented Codex adapter to an execution backend and background supervisor,
 CLI detach/reconnect, durable execution/input handling, and isolated editing.
 Live input for the tested Codex exec mode is unavailable, and forced cleanup of
 tool sessions outside the owned group must be resolved or explicitly blocked.

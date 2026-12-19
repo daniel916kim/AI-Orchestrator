@@ -22,6 +22,7 @@ See [Architecture](docs/ARCHITECTURE.md) for design decisions and current
 implementation status, and [Development](DEVELOPMENT.md) for setup and checks.
 
 The current CLI supports help/version. Library foundations now include Codex
-preflight and [single-task specifications](examples/task.json) with isolated
-worktree preparation; task execution and the background supervisor are still
-being implemented.
+preflight, an incremental Codex exec adapter, and
+[single-task specifications](examples/task.json) with isolated worktree
+preparation. Task execution and the background supervisor are still being
+implemented.

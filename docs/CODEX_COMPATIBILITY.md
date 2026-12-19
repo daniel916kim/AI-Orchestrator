@@ -257,6 +257,25 @@ that mechanism under forced client death while an out-of-group tool is running,
 including an unrelated-process control. No new real task/cancellation evidence
 is claimed by implementing these checks.
 
+## Phase 2 stream interpretation
+
+`adapters/codex.py` now implements the one-shot exec interpreter behind the
+existing preflight gate. It recognizes the observed lifecycle and agent-message,
+tool-call, and command-execution shapes. It validates item ordering, retains
+command failure separately from turn completion, and preserves reported session
+IDs/usage. Confirmation waits for EOF; process status, artifacts, and independent
+checks remain separate acceptance requirements. Unknown event/item types,
+malformed fields, and conflicting/truncated evidence produce ambiguous completion.
+No runtime input/approval detector is claimed for this exec profile.
+
+Sanitized structural fixtures and adversarial tests live in
+`tests/test_codex_adapter.py` and `tests/fixtures/codex_exec_*.jsonl`. Fixture values
+are synthetic, not copied raw transcripts. The implementation was also replayed
+against retained Phase 1 captures: the three artifact streams confirm completion,
+the denied-write stream retains a command failure alongside turn completion, and
+startup/cancellation streams remain ambiguous. This is parser validation of the
+existing evidence, not new real-client runs or expanded capability support.
+
 ## Documentation cross-check
 
 The installed binary and recorded runs are the compatibility authority. Current

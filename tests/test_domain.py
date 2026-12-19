@@ -11,6 +11,9 @@ from ai_orchestrator.adapters.base import Invocation, validate_adapter_observati
 from ai_orchestrator.domain.events import (
     ArtifactRecorded,
     AttemptStateChanged,
+    ClientFailureObserved,
+    ClientSessionObserved,
+    CommandOutcomeObserved,
     CompletionObserved,
     Diagnostic,
     Event,
@@ -411,6 +414,10 @@ class EventTests(DomainFixture):
             OutputRecorded("transcripts/raw.bin", 0, 100, truncated=True),
             Diagnostic("unknown", '{"type":"turn.completed"} Approval required?'),
             UsageReported(Usage(input_tokens=0, output_tokens=12)),
+            ClientSessionObserved("opaque-client-session"),
+            CommandOutcomeObserved("item-1", "completed", 0),
+            CommandOutcomeObserved("item-2", "failed", 1),
+            ClientFailureObserved(Failure("client_error", "Client task failed")),
         )
         scope = EventScope.for_attempt(self.ref, self.session.id)
         events = []
@@ -435,6 +442,21 @@ class EventTests(DomainFixture):
                 self.assertEqual(Event.from_dict(json.loads(json.dumps(event.to_dict()))), event)
                 events.append(event)
         validate_event_order(events)
+
+    def test_client_evidence_payloads_validate_and_require_session_scope(self) -> None:
+        with self.assertRaises(ValueError):
+            CommandOutcomeObserved("command", "completed", 1)
+        with self.assertRaises(ValueError):
+            CommandOutcomeObserved("command", "failed", True)
+        with self.assertRaises(ValueError):
+            CommandOutcomeObserved("command", "in_progress")
+        with self.assertRaises(ValueError):
+            Observation(
+                EventScope.for_attempt(self.ref),
+                ClientSessionObserved("client"),
+                NOW,
+                EventSource.CLIENT,
+            )
 
     def test_malformed_event_envelopes_are_rejected(self) -> None:
         event = Observation(

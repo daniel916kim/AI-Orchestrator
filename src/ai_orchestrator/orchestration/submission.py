@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ai_orchestrator.adapters.codex_profile import (
+    FINAL_MESSAGE_FILENAME,
     MAX_PROMPT_BYTES,
     CodexRequirements,
     validate_profile,
@@ -37,7 +38,7 @@ from .workspaces import (
 )
 
 MAX_SPEC_BYTES = 128 * 1024
-FINAL_MESSAGE = ".ai-orchestrator-final.txt"
+FINAL_MESSAGE = FINAL_MESSAGE_FILENAME
 
 
 class SpecificationError(ValueError):

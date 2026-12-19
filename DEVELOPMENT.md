@@ -199,7 +199,8 @@ The [Codex compatibility report](docs/CODEX_COMPATIBILITY.md) records the Step 3
 real-client findings, supported invocation, evidence, and open capability limits.
 The tested exec mode provides structured completion under the PTY, but rejects
 human approval requests; full interactive input and forced tool-process cleanup
-remain unresolved. No production adapter is implemented yet.
+remain unresolved. The production stream adapter is now implemented; the
+execution backend is still pending.
 
 To explicitly repeat the bounded real-client artifact checks:
 
@@ -220,8 +221,9 @@ client version or policy.
 
 ## Phase 2 Codex execution preflight
 
-`adapters/codex_profile.py` adds the evidence-bound launch gate for the future
-production adapter. It does not start tasks or implement streaming interpretation.
+`adapters/codex_profile.py` adds the evidence-bound launch gate for the
+production adapter. This module does not start tasks or interpret streaming output;
+the [Codex adapter](#codex-exec-stream-adapter) implements that interpretation.
 `prepare_invocation()` validates the profile and requirements, checks the host
 and actual executable version, and returns the tested argument-list invocation.
 The initial host gate is macOS 26.3/arm64 and the recorded Codex build; changing
@@ -278,7 +280,8 @@ python -m unittest discover -s tests -p test_codex_profile.py -v
 focused briefs, and the `prepare_submission(spec, config, store)` library entry
 point. [The example task](examples/task.json) documents the input shape. This is
 preparation only: the CLI still supports help/version, and no client or check is
-started. The execution adapter/backend and supervisor follow in later steps.
+started. The stream adapter is implemented; the execution backend and supervisor
+follow in later steps.
 
 Load and validate a specification without creating workspaces:
 
@@ -332,7 +335,7 @@ runs/<run-id>/attempts/<attempt-id>/
 ```
 
 The final-message path `.ai-orchestrator-final.txt` is reserved inside the
-workspace for the future adapter. Declared artifacts/check directories cannot
+workspace for the Codex adapter. Declared artifacts/check directories cannot
 target Git internals or application metadata, traverse out of the workspace, or
 escape through existing symlinks. Sibling metadata separates application records
 from declared task outputs; it is not an OS access boundary.
@@ -359,6 +362,76 @@ explicit base selection, ownership/persistence, path checks, and partial failure
 ```sh
 python -m unittest discover -s tests -p test_submission.py -v
 ```
+
+## Codex exec stream adapter
+
+`adapters/codex.py` implements `ClientAdapter` for the tested one-shot exec
+configuration. Construct one adapter per attempt, passing the accepted task
+specification's `CodexRequirements`. The default still requires forced cleanup
+and is blocked by the unresolved capability gate. `prepare(request)` delegates
+to the existing evidence-bound preflight, checks requested capabilities and
+terminal dimensions, and returns an invocation. It launches only the bounded
+version inspection, not an AI task. Input encoding and continuations are rejected.
+
+`feed(bytes, observed_at=..., eof=...)` handles arbitrary byte boundaries,
+split UTF-8, CRLF, and a complete final JSON record without a trailing newline.
+It interprets only complete top-level JSON records. Raw bytes, message text,
+command text/output, and terminal diagnostics remain in the transport transcript;
+the adapter emits metadata, not another copy of the transcript. Normal non-JSON
+diagnostics produce one fixed diagnostic notification per stream and never
+trigger input requests or completion by substring matching.
+
+The supported sequence is one `thread.started`, one `turn.started`, item events,
+and one `turn.completed`. Supported item types are `agent_message`, `tool_call`,
+and `command_execution`. Updates require an active matching item; completed-only
+agent messages are supported as observed in the Phase 1 evidence. Tool/command
+items require start/completion pairing. Unfinished items block turn completion.
+Known command statuses/exit codes are validated, and failed commands produce
+failure evidence even when the turn subsequently completes normally.
+
+Unknown fields on recognized records are extension metadata; explicitly
+error-bearing fields cannot silently pass. Unknown top-level event or item types
+are not allowlisted and make completion ambiguous. Duplicate keys, malformed
+records/counters, invalid ordering, unfinished/truncated records, and oversized
+lines also make the stream permanently ambiguous. No success can follow that
+protocol failure. Retained lines are capped at 1 MiB, tracked item IDs at 4096,
+and identifiers at 256 characters. After a fatal protocol error the adapter
+discards subsequent input without buffering; the transport must keep draining
+and capturing bytes independently.
+
+A valid turn marker remains provisional until EOF so late duplicates, conflicting
+events, and corrupt final records cannot follow an already-confirmed observation.
+EOF alone never establishes completion. Initial output/EOF without a turn-start
+record reports unknown submission, since the prompt was supplied at process
+launch. The backend must also mark that uncertain launch boundary immediately;
+an absent client confirmation is not proof of safe pre-submission failure.
+
+Observations are client-sourced and bound to the prepared run/task/attempt/session.
+New typed payloads preserve client session IDs, command outcomes, and failures;
+they use the existing event serialization/storage layout without changing tables.
+Usage preserves only reported counters, leaving unavailable fields unknown.
+The adapter never allocates durable event IDs, modifies engine records, verifies
+artifacts, or executes project checks. A confirmed turn can coexist with a
+reported command failure. The backend must carry that failure into acceptance
+and independently require successful process exit, artifacts, and checks.
+
+No task-level approval/clarification signal is validated for this profile. A
+denied command stays failure evidence; answer text asking a question does not
+create a live input channel. An unknown structured input event fails conservatively
+rather than sending a response or pausing the active clock.
+
+Run the deterministic parser suite without real client sessions:
+
+```sh
+python -m unittest discover -s tests -p test_codex_adapter.py -v
+```
+
+The sanitized fixtures preserve the observed event/item shapes with synthetic
+identifiers, commands, text, and usage values. Additional synthetic cases cover
+protocol corruption and unsupported behavior. Local replay of the retained Phase 1
+captures confirms three successful artifact streams, the denied-command stream,
+and ambiguous startup/cancellation streams; this replay creates no new client
+compatibility evidence or cleanup guarantee.
 
 ## Integrated foundation checks
 
@@ -398,8 +471,9 @@ commands are in [the compatibility report](docs/CODEX_COMPATIBILITY.md#reproduct
 Do not commit raw captures. No real AI clients are started by the test suite.
 
 Phase 1's six steps are implemented. Phase 2 still needs the Codex execution
-adapter/backend, background supervisor, run commands, detach/reconnect, and
-isolated editing. The tested Codex exec mode cannot accept live human approvals;
+backend, background supervisor, run commands, and detach/reconnect. The exec
+adapter and isolated workspace preparation are implemented. The tested Codex exec
+mode cannot accept live human approvals;
 forced cleanup of tool sessions outside the owned PTY group remains unresolved.
 Fake-client success does not enable those capabilities. macOS is verified;
 Linux compatibility remains unverified and is required before release.

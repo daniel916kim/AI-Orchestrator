@@ -7,7 +7,7 @@ from enum import StrEnum
 from uuid import UUID
 
 from . import validation as v
-from .models import AttemptRef, InputKind, InputStatus, Usage, validate_exit
+from .models import AttemptRef, Failure, InputKind, InputStatus, Usage, validate_exit
 from .states import (
     AttemptState,
     CompletionState,
@@ -168,6 +168,41 @@ class UsageReported:
             raise ValueError("usage must be Usage")
 
 
+@dataclass(frozen=True, slots=True)
+class ClientSessionObserved:
+    client_session_id: str
+
+    def __post_init__(self) -> None:
+        v.text(self.client_session_id, "client session id")
+
+
+@dataclass(frozen=True, slots=True)
+class CommandOutcomeObserved:
+    """Client tool evidence, independent of orchestrator-owned project checks."""
+
+    item_id: str
+    status: str
+    exit_code: int | None = None
+
+    def __post_init__(self) -> None:
+        v.text(self.item_id, "command item id")
+        if self.status not in ("completed", "failed"):
+            raise ValueError("command outcome must be terminal")
+        if self.exit_code is not None:
+            v.integer(self.exit_code, "command exit code")
+        if self.status == "completed" and self.exit_code != 0:
+            raise ValueError("completed commands require exit code zero")
+
+
+@dataclass(frozen=True, slots=True)
+class ClientFailureObserved:
+    failure: Failure
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.failure, Failure):
+            raise ValueError("client failure must be Failure")
+
+
 type Payload = (
     RunStateChanged
     | TaskStateChanged
@@ -181,6 +216,9 @@ type Payload = (
     | OutputRecorded
     | Diagnostic
     | UsageReported
+    | ClientSessionObserved
+    | CommandOutcomeObserved
+    | ClientFailureObserved
 )
 
 
@@ -197,6 +235,9 @@ class EventKind(StrEnum):
     OUTPUT_RECORDED = "output_recorded"
     DIAGNOSTIC = "diagnostic"
     USAGE_REPORTED = "usage_reported"
+    CLIENT_SESSION_OBSERVED = "client_session_observed"
+    COMMAND_OUTCOME_OBSERVED = "command_outcome_observed"
+    CLIENT_FAILURE_OBSERVED = "client_failure_observed"
 
 
 class EventSource(StrEnum):
@@ -218,6 +259,9 @@ _KINDS: dict[type[object], EventKind] = {
     OutputRecorded: EventKind.OUTPUT_RECORDED,
     Diagnostic: EventKind.DIAGNOSTIC,
     UsageReported: EventKind.USAGE_REPORTED,
+    ClientSessionObserved: EventKind.CLIENT_SESSION_OBSERVED,
+    CommandOutcomeObserved: EventKind.COMMAND_OUTCOME_OBSERVED,
+    ClientFailureObserved: EventKind.CLIENT_FAILURE_OBSERVED,
 }
 
 
@@ -252,7 +296,7 @@ class Observation:
         ):
             raise ValueError("execution events require attempt provenance")
         if (
-            isinstance(self.payload, (ProcessStateChanged, OutputRecorded))
+            isinstance(self.payload, (ProcessStateChanged, OutputRecorded, ClientSessionObserved))
             and self.scope.session_id is None
         ):
             raise ValueError("process/output events require session provenance")
@@ -413,5 +457,27 @@ def _decode_payload(kind: EventKind, value: object) -> Payload:
         data = _record(_record(value, {"usage"})["usage"], set(Usage.__dataclass_fields__))
         return UsageReported(
             Usage(**{key: None if item is None else _integer(item) for key, item in data.items()})
+        )
+    if kind is EventKind.CLIENT_SESSION_OBSERVED:
+        return ClientSessionObserved(
+            _text(_record(value, {"client_session_id"})["client_session_id"])
+        )
+    if kind is EventKind.COMMAND_OUTCOME_OBSERVED:
+        data = _record(value, {"item_id", "status", "exit_code"})
+        return CommandOutcomeObserved(
+            _text(data["item_id"]),
+            _text(data["status"]),
+            None if data["exit_code"] is None else _integer(data["exit_code"]),
+        )
+    if kind is EventKind.CLIENT_FAILURE_OBSERVED:
+        data = _record(
+            _record(value, {"failure"})["failure"], {"code", "message", "effects_uncertain"}
+        )
+        return ClientFailureObserved(
+            Failure(
+                _text(data["code"]),
+                _text(data["message"]),
+                _boolean(data["effects_uncertain"]),
+            )
         )
     raise ValueError("unsupported event payload kind")
