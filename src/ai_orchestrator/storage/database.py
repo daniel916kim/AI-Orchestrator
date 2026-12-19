@@ -1,0 +1,127 @@
+"""SQLite initialization, version checks, and composable transactions."""
+
+import os
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from importlib.resources import files
+from pathlib import Path
+from types import TracebackType
+
+from .paths import DataPaths, private_directory, require_private
+
+SCHEMA_VERSION = 1
+
+
+class UnsupportedSchema(ValueError):
+    """The database cannot be safely opened by this implementation."""
+
+
+def _initial_migration() -> str:
+    return (
+        files("ai_orchestrator.storage").joinpath("migrations/001_initial.sql").read_text("utf-8")
+    )
+
+
+def _check_version(connection: sqlite3.Connection) -> int:
+    version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    if version < 0 or version > SCHEMA_VERSION:
+        raise UnsupportedSchema(
+            "database schema is newer than or incompatible with this application"
+        )
+    if version == 0:
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+        ).fetchone():
+            raise UnsupportedSchema("unversioned database already contains application objects")
+    else:
+        try:
+            recorded = connection.execute("SELECT max(version) FROM schema_migrations").fetchone()[
+                0
+            ]
+        except sqlite3.DatabaseError as error:
+            raise UnsupportedSchema("migration history is missing") from error
+        if recorded != version:
+            raise UnsupportedSchema("migration history and schema version disagree")
+    return version
+
+
+class Database:
+    def __init__(self, state_dir: Path) -> None:
+        self.state_dir = state_dir.absolute()
+        private_directory(self.state_dir)
+        self.paths = DataPaths(self.state_dir)
+        self.path = self.state_dir / "state.sqlite3"
+        try:
+            descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(descriptor)
+        require_private(self.path, directory=False)
+        # Reject a future schema before opening a writable connection or
+        # issuing journal settings/migrations. Do not chmod existing data.
+        read_only = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
+        try:
+            _check_version(read_only)
+        finally:
+            read_only.close()
+        self.connection = sqlite3.connect(self.path, isolation_level=None, timeout=5)
+        self.connection.row_factory = sqlite3.Row
+        self._savepoint = 0
+        try:
+            self.connection.execute("PRAGMA foreign_keys=ON")
+            if self.connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+                raise RuntimeError("SQLite foreign keys could not be enabled")
+            # Serializes competing initializers and rechecks under the write lock.
+            with self.transaction():
+                if _check_version(self.connection) == 0:
+                    statement = ""
+                    for line in _initial_migration().splitlines(keepends=True):
+                        statement += line
+                        if sqlite3.complete_statement(statement):
+                            self.connection.execute(statement)
+                            statement = ""
+                    if statement.strip():
+                        raise ValueError("migration contains an incomplete statement")
+                    self.connection.execute(
+                        "INSERT INTO schema_migrations(version, applied_at) "
+                        "VALUES (?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                        (SCHEMA_VERSION,),
+                    )
+                    self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        except BaseException:
+            self.connection.close()
+            raise
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        nested = self.connection.in_transaction
+        self._savepoint += 1
+        name = f"unit_{self._savepoint}"
+        self.connection.execute(f"SAVEPOINT {name}" if nested else "BEGIN IMMEDIATE")
+        try:
+            yield self.connection
+            self.connection.execute(f"RELEASE SAVEPOINT {name}" if nested else "COMMIT")
+        except BaseException:
+            if self.connection.in_transaction:
+                if nested:
+                    self.connection.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                    self.connection.execute(f"RELEASE SAVEPOINT {name}")
+                else:
+                    self.connection.execute("ROLLBACK")
+            raise
+
+    def close(self) -> None:
+        self.connection.close()
+
+    def __enter__(self) -> "Database":
+        return self
+
+    def __exit__(
+        self,
+        kind: type[BaseException] | None,
+        value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()

@@ -12,10 +12,12 @@ from .states import (
     AttemptState,
     CompletionState,
     ProcessState,
+    RunState,
     SubmissionState,
     TaskState,
     require_attempt_transition,
     require_process_transition,
+    require_run_transition,
     require_task_transition,
 )
 
@@ -41,6 +43,15 @@ class EventScope:
     @classmethod
     def for_attempt(cls, owner: AttemptRef, session_id: UUID | None = None) -> "EventScope":
         return cls(owner.run_id, owner.task_id, owner.attempt_id, session_id)
+
+
+@dataclass(frozen=True, slots=True)
+class RunStateChanged:
+    previous: RunState
+    current: RunState
+
+    def __post_init__(self) -> None:
+        require_run_transition(self.previous, self.current)
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,7 +169,8 @@ class UsageReported:
 
 
 type Payload = (
-    TaskStateChanged
+    RunStateChanged
+    | TaskStateChanged
     | AttemptStateChanged
     | ProcessStateChanged
     | SubmissionObserved
@@ -173,6 +185,7 @@ type Payload = (
 
 
 class EventKind(StrEnum):
+    RUN_STATE_CHANGED = "run_state_changed"
     TASK_STATE_CHANGED = "task_state_changed"
     ATTEMPT_STATE_CHANGED = "attempt_state_changed"
     PROCESS_STATE_CHANGED = "process_state_changed"
@@ -193,6 +206,7 @@ class EventSource(StrEnum):
 
 
 _KINDS: dict[type[object], EventKind] = {
+    RunStateChanged: EventKind.RUN_STATE_CHANGED,
     TaskStateChanged: EventKind.TASK_STATE_CHANGED,
     AttemptStateChanged: EventKind.ATTEMPT_STATE_CHANGED,
     ProcessStateChanged: EventKind.PROCESS_STATE_CHANGED,
@@ -221,7 +235,10 @@ class Observation:
             raise ValueError("unknown event scope or payload")
         v.utc(self.observed_at, "observed_at")
         v.enum(self.source, EventSource, "event source")
-        if isinstance(self.payload, (TaskStateChanged, AttemptStateChanged, ProcessStateChanged)):
+        if isinstance(
+            self.payload,
+            (RunStateChanged, TaskStateChanged, AttemptStateChanged, ProcessStateChanged),
+        ):
             if self.source is not EventSource.ENGINE:
                 raise ValueError("only the engine can author lifecycle state changes")
         if isinstance(self.payload, InputResolved) and self.source is EventSource.CLIENT:
@@ -229,7 +246,10 @@ class Observation:
         if isinstance(self.payload, TaskStateChanged):
             if self.scope.task_id is None:
                 raise ValueError("task state events require task provenance")
-        elif not isinstance(self.payload, Diagnostic) and self.scope.attempt_id is None:
+        elif (
+            not isinstance(self.payload, (Diagnostic, RunStateChanged))
+            and self.scope.attempt_id is None
+        ):
             raise ValueError("execution events require attempt provenance")
         if (
             isinstance(self.payload, (ProcessStateChanged, OutputRecorded))
@@ -340,6 +360,9 @@ def _enum[E: StrEnum](kind: type[E], value: object) -> E:
 
 
 def _decode_payload(kind: EventKind, value: object) -> Payload:
+    if kind is EventKind.RUN_STATE_CHANGED:
+        data = _record(value, {"previous", "current"})
+        return RunStateChanged(_enum(RunState, data["previous"]), _enum(RunState, data["current"]))
     if kind in (EventKind.TASK_STATE_CHANGED, EventKind.ATTEMPT_STATE_CHANGED):
         data = _record(value, {"previous", "current"})
         if kind is EventKind.TASK_STATE_CHANGED:

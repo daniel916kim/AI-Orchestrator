@@ -53,6 +53,71 @@ To type-check the fixture and tests as well as application code:
 mypy --cache-dir=/dev/null src/ai_orchestrator tests scripts
 ```
 
+## Configuration and local storage
+
+Configuration and persistence are library foundations; the application CLI does
+not start runs yet. See [the example TOML](examples/orchestrator.toml) for accepted
+settings. All settings are optional except the required fields of an explicitly
+configured client. Defaults are two sessions, 1800 active seconds per task, and
+100 MiB of transcripts per session, defined in `config.py`.
+
+`load_config()` reads no configuration file, creates no state, and returns no
+configured clients. `load_config(Path("orchestrator.toml"))` reads only that file;
+relative paths use its parent directory. Unknown keys, malformed values, invalid
+limits, and unsupported policy names are rejected. No API credentials are loaded.
+Bare executable names are resolved on the search path only when selecting a client.
+
+```python
+from pathlib import Path
+
+from ai_orchestrator.config import load_config
+from ai_orchestrator.storage.database import Database
+from ai_orchestrator.storage.repositories import Store
+
+config = load_config(Path("orchestrator.toml"))
+profile = config.select_client("codex", needs_write=True)
+with Database(config.state_dir) as database:
+    store = Store(database)
+    # Explicit repository calls create records; no clients are launched here.
+```
+
+Selecting a profile checks required capabilities (completion by default) and
+write/approval needs. Unknown support fails a required capability check. The
+example reflects the specific Codex build in the compatibility report; the
+execution request must still verify the observed version before launching it.
+
+The default state directory is `.ai-orchestrator/`. Database initialization creates
+private directories (0700) and `state.sqlite3` (0600), subject to stricter umask
+settings. Existing state must be private and owned by the current user. Keep it
+out of Git. Reopening preserves records and event IDs; newer schema versions are
+rejected without migrating or rewriting them. Migration SQL ships with the package.
+
+Repository writes use transactions with foreign keys enabled. `database.transaction()`
+can group calls; nested calls use savepoints. Record/event changes roll back together.
+Keep transactions short and use one SQLite connection per thread. Do not await
+or perform client execution while holding a write transaction.
+
+Workspaces must be below the owned state directory. Artifact paths are relative
+to their owning workspace, and transcript references are relative to the state
+directory. Path checks reject traversal and existing symlink escapes; they are
+not an OS sandbox or protection against malicious concurrent filesystem changes.
+Verified artifacts must exist as files; content/check verification remains the
+engine's responsibility. SQLite stores artifact references, not their contents.
+
+`store.inputs.open()` records a request and waiting attempt atomically. Claims
+and resolutions reject competing owners and duplicate/stale responses. A resolution
+contains no response text and does not resume the client. After confirmed delivery,
+the backend can persist `attempt.resume(resolved_request)` through the attempts
+repository, optionally in the same outer transaction as resolution. Resolve a
+pending request before cancelling its waiting attempt. No process recovery or
+automatic retries are implemented by these repositories.
+
+Automated configuration/storage tests use temporary directories and exercise
+reopen, rollback, foreign keys, event order, concurrent claims, permissions, and
+artifact containment. They never read client login configuration or launch AI
+sessions. Both the database and output files can still contain sensitive task or
+client text; permissions do not make them safe to publish.
+
 ## PTY development spike
 
 The separate harness launches one explicitly configured client with an argument

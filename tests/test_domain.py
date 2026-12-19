@@ -22,6 +22,7 @@ from ai_orchestrator.domain.events import (
     OutputRecorded,
     Payload,
     ProcessStateChanged,
+    RunStateChanged,
     SubmissionObserved,
     TaskStateChanged,
     UsageReported,
@@ -60,6 +61,7 @@ from ai_orchestrator.domain.states import (
     CompletionState,
     InvalidTransition,
     ProcessState,
+    RunState,
     SubmissionState,
     TaskState,
 )
@@ -397,6 +399,7 @@ class BoundaryTests(DomainFixture):
 class EventTests(DomainFixture):
     def test_all_payloads_round_trip_through_json(self) -> None:
         payloads: tuple[Payload, ...] = (
+            RunStateChanged(RunState.PENDING, RunState.RUNNING),
             TaskStateChanged(TaskState.PENDING, TaskState.READY),
             AttemptStateChanged(AttemptState.STARTING, AttemptState.RUNNING),
             ProcessStateChanged(ProcessState.RUNNING, ProcessState.EXITED, 0),
@@ -417,7 +420,13 @@ class EventTests(DomainFixture):
                     EventSource.ENGINE
                     if isinstance(
                         payload,
-                        (TaskStateChanged, AttemptStateChanged, ProcessStateChanged, InputResolved),
+                        (
+                            RunStateChanged,
+                            TaskStateChanged,
+                            AttemptStateChanged,
+                            ProcessStateChanged,
+                            InputResolved,
+                        ),
                     )
                     else EventSource.CLIENT
                 )

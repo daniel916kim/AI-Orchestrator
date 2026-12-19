@@ -59,6 +59,24 @@ class InvalidTransition(ValueError):
     """A lifecycle transition would violate the current state."""
 
 
+def require_run_transition(current: RunState, target: RunState) -> None:
+    allowed = {
+        RunState.PENDING: {RunState.RUNNING, RunState.CANCELLED},
+        RunState.RUNNING: {
+            RunState.SUCCEEDED,
+            RunState.FAILED,
+            RunState.CANCELLED,
+            RunState.INTERRUPTED,
+        },
+    }
+    if (
+        not isinstance(current, RunState)
+        or not isinstance(target, RunState)
+        or target not in allowed.get(current, set())
+    ):
+        raise InvalidTransition("invalid run state transition")
+
+
 _TASK_TRANSITIONS = {
     TaskState.PENDING: {TaskState.READY, TaskState.BLOCKED, TaskState.CANCELLED},
     TaskState.READY: {TaskState.RUNNING, TaskState.BLOCKED, TaskState.CANCELLED},

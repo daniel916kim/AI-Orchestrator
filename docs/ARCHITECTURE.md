@@ -18,9 +18,9 @@ scripts provide a PTY harness and an opt-in real Codex compatibility probe. A
 deterministic fake client and automated tests exercise terminal behavior and
 process lifecycle scenarios.
 
-Typed domain records, lifecycle/acceptance rules, normalized event schemas, and
-execution/adapter protocols are implemented. Configuration, SQLite storage,
-reusable production transport, concrete client adapters, the supervisor, and
+Typed domain records, lifecycle/acceptance rules, normalized event schemas,
+execution/adapter protocols, configuration, and SQLite storage are implemented.
+Reusable production transport, concrete client adapters, the supervisor, and
 scheduling are still to be implemented. The current development harness cancels
 its client when it closes; it does not provide background execution or reconnect.
 
@@ -100,9 +100,10 @@ The source packages reflect these boundaries: `domain`, `orchestration`,
 
 Domain records are immutable dataclasses validated at construction. IDs use
 UUIDs; artifact criteria use relative POSIX paths; history timestamps must be UTC.
-These checks validate record values, not filesystem existence or containment
-through symlinks. Storage and workspace implementations must enforce those I/O
-boundaries when they are added.
+These checks validate record values, not filesystem existence. Storage checks
+artifact references against the owned state/workspace paths, including existing
+symlink escapes. Workspace creation and runtime client isolation remain separate
+responsibilities.
 
 `Attempt.accept_result` checks confirmed submission/completion, process evidence,
 required artifact verification metadata, and named check results before allowing
@@ -112,9 +113,9 @@ be supplied by the engine. Terminal attempts cannot be revived by late output.
 An input wait remembers whether it interrupted startup or active execution and
 returns to that state only after a matching response is resolved.
 
-In `domain/events.py`, adapters emit typed `Observation` values. Storage will
-assign durable IDs to produce `Event` records; this step does not implement
-persistence. Events have versioned serialization, provenance, and strict payload
+In `domain/events.py`, adapters emit typed `Observation` values. Storage assigns
+durable IDs to produce `Event` records within transactions. Events have versioned
+serialization, provenance, and strict payload
 validation. Only engine-sourced observations may declare task/attempt/process
 state changes, and clients cannot resolve their own input requests. Replay uses
 increasing event IDs rather than sorting by timestamps.
@@ -132,8 +133,9 @@ client source, and absence of adapter-assigned durable IDs before persistence.
 Input request records carry ownership and resolution metadata. `UserInput` is an
 ephemeral value with its content excluded from its representation and from event
 schemas; it must never be serialized or logged. Claim/resolution operations return
-new request records. Atomic ownership enforcement will require storage
-transactions; these value methods are not cross-process locks. `ActiveClock`
+new request records. Storage transactions enforce single-owner claims and reject
+stale or duplicate resolutions across connections; the domain value methods
+alone are not cross-process locks. `ActiveClock`
 snapshots account for monotonic elapsed time and exclude only confirmed input
 waits. Unknown prompts and suspected stalls do not pause active time.
 
@@ -190,6 +192,32 @@ evidence even when an attempt fails or is interrupted.
 
 ## Persistent records and files
 
+`config.py` reads an explicitly supplied TOML file or provides defaults without
+reading user-home configuration. Relative paths are based on the configuration
+file's directory. Client selection resolves an executable at runtime and rejects
+required capabilities or permission combinations that the profile cannot support.
+Client declarations do not replace version-specific compatibility evidence.
+
+`storage/database.py` opens a private `state.sqlite3` in the chosen state directory.
+The initial SQL migration and its version record commit together. Newer schema
+versions are rejected through a read-only check before opening the file for writes.
+Existing application data must already have private permissions; initialization
+does not silently chmod arbitrary existing directories or files.
+
+`storage/repositories.py` combines relational identity/state columns and foreign
+keys with versioned, validated JSON metadata. Artifact and transcript contents
+remain in files. Repositories atomically record lifecycle changes and their events,
+use compare-and-swap updates to reject stale snapshots, and support an outer
+transaction for related operations through nested savepoints. Returned changes
+and event IDs become durable only when the outermost transaction commits.
+
+Creating an attempt persists its matching workspace and session in one transaction.
+Opening an input request persists the request and waiting attempt together.
+Resolving input stores only resolution metadata; it does not send bytes or resume
+execution. The backend must separately confirm delivery/resumption. Pending input
+must be resolved before the attempt can finish or be cancelled. No restoration,
+retry, process signalling, or supervisor ownership is performed by storage.
+
 | Record | Purpose |
 |---|---|
 | Run | Goal, run limits, overall state, and final output |
@@ -205,6 +233,8 @@ evidence even when an attempt fails or is interrupted.
 Use versioned SQLite migrations. Persist state transitions and their associated
 events in one transaction. Ordered event identifiers establish history order;
 UTC timestamps support inspection, and monotonic clocks measure active time.
+Database connections are used by their creating thread; avoid awaiting while a
+transaction holds a write lock. This is local persistence, not distributed ownership.
 
 Keep large transcripts and artifact contents outside SQLite with owned references
 in the database. Apply restrictive local permissions. Retain artifacts until
