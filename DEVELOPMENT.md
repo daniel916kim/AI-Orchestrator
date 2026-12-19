@@ -1,5 +1,8 @@
 # Development
 
+See [Architecture](docs/ARCHITECTURE.md) for component responsibilities, execution
+semantics, and the distinction between the target design and current probes.
+
 Use Python 3.12 or newer on macOS or Linux. The `.python-version` file selects
 3.12 for tools that support it; pip does not install Python or read that file.
 
@@ -26,6 +29,7 @@ updating a development tool, edit `requirements.txt`. Then rerun the install
 command and appropriate checks.
 
 ```sh
+python -m unittest discover -s tests -v
 ruff check --no-cache .
 ruff format --check --no-cache .
 mypy --cache-dir=/dev/null
@@ -34,7 +38,231 @@ python -m ai_orchestrator --version
 ```
 
 These check commands avoid creating Ruff and mypy cache folders. Automated
-behavior tests will be added with the fake terminal client implementation.
+behavior tests use a deterministic fake terminal client with temporary artifact
+directories and bounded execution; no AI clients or credentials are required.
+See [the fixture protocol and scenarios](tests/fixtures/README.md). Tests cover
+both pipe-based fixture behavior and actual PTY mechanics on macOS: terminal
+sizing, input waits, output capture, backpressure, cancellation, and cleanup.
+Domain tests additionally cover acceptance rules, ownership, capability checks,
+input resolution, active-time accounting, and strict event serialization without
+running clients or touching application state. Linux is not yet verified.
+
+To type-check the fixture and tests as well as application code:
+
+```sh
+mypy --cache-dir=/dev/null src/ai_orchestrator tests scripts
+```
+
+## Configuration and local storage
+
+Configuration and persistence are library foundations; the application CLI does
+not start runs yet. See [the example TOML](examples/orchestrator.toml) for accepted
+settings. All settings are optional except the required fields of an explicitly
+configured client. Defaults are two sessions, 1800 active seconds per task, and
+100 MiB of transcripts per session, defined in `config.py`.
+
+`load_config()` reads no configuration file, creates no state, and returns no
+configured clients. `load_config(Path("orchestrator.toml"))` reads only that file;
+relative paths use its parent directory. Unknown keys, malformed values, invalid
+limits, and unsupported policy names are rejected. No API credentials are loaded.
+Bare executable names are resolved on the search path only when selecting a client.
+
+```python
+from pathlib import Path
+
+from ai_orchestrator.config import load_config
+from ai_orchestrator.storage.database import Database
+from ai_orchestrator.storage.repositories import Store
+
+config = load_config(Path("orchestrator.toml"))
+profile = config.select_client("codex", needs_write=True)
+with Database(config.state_dir) as database:
+    store = Store(database)
+    # Explicit repository calls create records; no clients are launched here.
+```
+
+Selecting a profile checks required capabilities (completion by default) and
+write/approval needs. Unknown support fails a required capability check. The
+example reflects the specific Codex build in the compatibility report; the
+execution request must still verify the observed version before launching it.
+
+The default state directory is `.ai-orchestrator/`. Database initialization creates
+private directories (0700) and `state.sqlite3` (0600), subject to stricter umask
+settings. Existing state must be private and owned by the current user. Keep it
+out of Git. Reopening preserves records and event IDs; newer schema versions are
+rejected without migrating or rewriting them. Migration SQL ships with the package.
+
+Repository writes use transactions with foreign keys enabled. `database.transaction()`
+can group calls; nested calls use savepoints. Record/event changes roll back together.
+Keep transactions short and use one SQLite connection per thread. Do not await
+or perform client execution while holding a write transaction.
+
+Workspaces must be below the owned state directory. Artifact paths are relative
+to their owning workspace, and transcript references are relative to the state
+directory. Path checks reject traversal and existing symlink escapes; they are
+not an OS sandbox or protection against malicious concurrent filesystem changes.
+Verified artifacts must exist as files; content/check verification remains the
+engine's responsibility. SQLite stores artifact references, not their contents.
+
+`store.inputs.open()` records a request and waiting attempt atomically. Claims
+and resolutions reject competing owners and duplicate/stale responses. A resolution
+contains no response text and does not resume the client. After confirmed delivery,
+the backend can persist `attempt.resume(resolved_request)` through the attempts
+repository, optionally in the same outer transaction as resolution. Resolve a
+pending request before cancelling its waiting attempt. No process recovery or
+automatic retries are implemented by these repositories.
+
+Automated configuration/storage tests use temporary directories and exercise
+reopen, rollback, foreign keys, event order, concurrent claims, permissions, and
+artifact containment. They never read client login configuration or launch AI
+sessions. Both the database and output files can still contain sensitive task or
+client text; permissions do not make them safe to publish.
+
+## PTY development spike
+
+The console in `scripts/codex_pty_spike.py` uses the shared implementation in
+`src/ai_orchestrator/transport/pty.py` and process helpers in `transport/process.py`.
+It adds operator commands, not a separate launch or cleanup path. The transport
+is synchronous; the future backend/supervisor must provide event-loop integration.
+
+The harness launches one explicitly configured client with an argument
+list and no shell. It gives the client a controlling terminal, configurable size,
+and the inherited environment/login setup. Initially, input echo and output
+newline translation are disabled; canonical input remains enabled. A client can
+subsequently change its terminal settings. The application CLI still supports
+only help/version.
+
+For a fake-client smoke check, activate the development environment and run from
+the repository root:
+
+```sh
+spike_dir=$(mktemp -d)
+python scripts/codex_pty_spike.py \
+  --executable "$VIRTUAL_ENV/bin/python" \
+  --cwd "$spike_dir" --output-dir "$spike_dir/logs" \
+  --rows 24 --columns 80 --timeout 60 --transcript-cap 1048576 \
+  -- "$PWD/tests/fixtures/fake_terminal_client.py" \
+  --scenario input-wait --artifact-dir "$spike_dir/artifacts"
+```
+
+The output directory must be new and its parent must exist. At `ready`, enter
+`/submit TASK example task`. At `input_request`, enter `/observe input-wait`,
+then `RESPOND example answer`. The fixture writes its artifact, emits completion,
+and exits. Use `--scenario persistent` to inspect a live session after turn
+completion; enter `QUIT` to exit that fixture normally.
+
+| Operator command | Action |
+|---|---|
+| `/submit TEXT` | Send `TEXT` plus newline; record submission sent without content |
+| `/observe NAME` | Record an explicit operator observation |
+| `/resize ROWS COLS` | Change terminal size |
+| `/cancel` or `/quit` | Cancel and clean up the owned group |
+| Any other line | Send to the client without logging input content |
+
+Observation names are `submission`, `input-wait`, `turn-complete`, and
+`artifact-validated`. These are operator attestations. Inspect artifacts and
+applicable checks before recording validation. The harness does not parse client
+prompts or infer task success from silence, process exit, or artifact existence.
+The timeout is total wall-clock time, including input waits; active-time
+accounting comes later. Operator input is line based, limited to 4095 bytes per
+line. Input EOF stops forwarding input while capture continues to the deadline.
+
+The harness creates a private directory (0700) and files (0600), possibly further
+restricted by umask:
+
+- `raw.bin`: Original PTY bytes, capped by `--transcript-cap` (default 100 MiB).
+  After truncation the harness continues draining output to avoid blocking clients.
+- `display.txt`: Incrementally decoded text with terminal controls escaped, also
+  used for console display. Its size is bounded by ten times the raw cap plus a
+  decoder tail. Never replay `raw.bin` directly to a terminal.
+- `events.jsonl`: Ordered lifecycle/process metadata, signal actions, truncation,
+  and operator observations. Lifecycle events survive output truncation.
+
+Input content is not logged. A client can change terminal echo or print secrets
+into its output, so treat all transcripts as sensitive. Full transcript rotation
+is deferred.
+
+Cleanup sends SIGINT then SIGTERM with bounded waits (`--grace`, default 1.5
+seconds per stage), force-kills/reaps the direct client if necessary, and kills
+the remaining owned group. A small group-leader helper reserves the group identity
+until cleanup, and the harness reaps it before closing descriptors. Descendants
+that deliberately move to another process group/session are outside this spike's
+cleanup guarantee. The process group is not a filesystem or network sandbox.
+Closing the harness cancels work; detach/reconnect belongs to Phase 2.
+
+Exit codes: 124 for deadline expiry, 130 for operator cancellation or Ctrl-C, 127
+for a reported client launch failure, and 2 for harness configuration/input errors.
+Otherwise the harness returns the client process status, which does not establish
+task acceptance.
+
+The [Codex compatibility report](docs/CODEX_COMPATIBILITY.md) records the Step 3
+real-client findings, supported invocation, evidence, and open capability limits.
+The tested exec mode provides structured completion under the PTY, but rejects
+human approval requests; full interactive input and forced tool-process cleanup
+remain unresolved. No production adapter is implemented yet.
+
+To explicitly repeat the bounded real-client artifact checks:
+
+```sh
+python -m scripts.probe_codex_compatibility \
+  --executable "$(command -v codex)" \
+  --output-dir /private/tmp/my-new-codex-probe --repeat 3 --timeout 90
+```
+
+Choose a new evidence directory. This uses the existing client login and service
+connection and creates disposable repositories under that directory. It preserves
+on-request approvals and workspace-write sandboxing, does not answer prompts, and
+stops on the first failed case without retrying. Real probes are opt-in and never
+run as part of automated tests. The surrounding execution environment must permit
+the client to initialize its own runtime and connect to its service. Keep raw
+evidence outside Git and follow the report's limitations before using another
+client version or policy.
+
+## Integrated foundation checks
+
+Phase 1's final checks use `tests/fixtures/fake_adapter.py`, which implements
+`ClientAdapter`, and the synchronous driver in `fake_lifecycle.py`. These are
+fixture-only test helpers, not a production execution backend. Run them with:
+
+```sh
+python -m unittest discover -s tests -p test_lifecycle.py -v
+```
+
+The checks create configured profiles and durable records, launch the fixture
+through `PtyTransport`, persist normalized events, resolve a controlled input
+wait, observe client completion, verify artifact bytes, and collect a result.
+The input lifecycle repeats three times and reopens SQLite to check history and
+result preservation. Other cases cover cancellation, unknown prompts, early
+artifacts, misleading completion text, ambiguous completion, abrupt exit,
+startup failure, deadlines, output chunks, and capture truncation. Uncertain
+outcomes retain evidence and do not trigger another launch.
+
+Cleanup checks verify closed transport descriptors/selectors, reaped ownership
+anchors, absent client/fixture-child PIDs, and refusal to signal through a spent
+ownership handle. The adapter receives all output bytes, including cleanup reads
+and bytes beyond the capture cap. Its synchronous output observer only queues
+observations; the driver handles persistence and control writes after pumping.
+
+The library transport lives in `transport/pty.py`; process-group ownership lives
+in `transport/process.py`, and the private anchor executable is
+`transport/_pty_child.py`. `PtyTransport.process` is the ownership anchor; use the
+transport's `returncode` and `client_identity()` for client observations. The
+spike console keeps its existing commands and import names as a thin wrapper.
+
+Automated state, transcripts, and artifacts live in temporary directories and
+are removed by the tests. For retained evidence, use the manual harness with an
+explicit output directory. Real-client evidence locations and reproduction
+commands are in [the compatibility report](docs/CODEX_COMPATIBILITY.md#reproduction-and-evidence).
+Do not commit raw captures. No real AI clients are started by the test suite.
+
+Phase 1's six steps are implemented. Phase 2 still needs the Codex execution
+adapter/backend, background supervisor, run commands, detach/reconnect, and
+isolated editing. The tested Codex exec mode cannot accept live human approvals;
+forced cleanup of tool sessions outside the owned PTY group remains unresolved.
+Fake-client success does not enable those capabilities. macOS is verified;
+Linux compatibility remains unverified and is required before release.
+
+## Building
 
 To build a wheel:
 

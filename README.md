@@ -17,3 +17,6 @@ Users can follow progress, inspect terminal output, respond to clarification or
 approval requests, and cancel tasks. A background supervisor keeps sessions
 running when the interface closes, while persistent history records task
 outcomes, artifacts, and interruptions to support recovery.
+
+See [Architecture](docs/ARCHITECTURE.md) for design decisions and current
+implementation status, and [Development](DEVELOPMENT.md) for setup and checks.

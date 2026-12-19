@@ -1,0 +1,29 @@
+# Paths are relative to this file. Copy it beside your intended local state.
+state_dir = ".ai-orchestrator"
+
+[limits]
+max_sessions = 2
+active_seconds_per_task = 1800
+transcript_bytes_per_session = 104857600
+
+[terminal]
+rows = 24
+columns = 80
+
+# This example reflects the checked build in docs/CODEX_COMPATIBILITY.md.
+# Re-probe other builds. Configuration declarations do not prove compatibility.
+[[clients]]
+id = "10000000-0000-4000-8000-000000000001"
+name = "codex"
+executable = "codex"
+tested_versions = ["codex-cli 0.179.0-alpha.5.1"]
+sandbox = "workspace-write"
+approval_policy = "on-request"
+arguments = []
+
+[clients.capabilities]
+completion = "supported"
+live_input = "unsupported"
+resume = "unknown"
+usage = "supported"
+forced_cleanup = "unknown"
