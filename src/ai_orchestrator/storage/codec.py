@@ -28,6 +28,7 @@ _VALUE_TYPES = (
     models.RunLimits,
     models.CompletionCriteria,
     models.Capabilities,
+    models.ContainerSettings,
     models.ProcessIdentity,
     models.TerminalSize,
     models.CheckResult,
@@ -120,6 +121,12 @@ def _decode(kind: object, value: object) -> object:
             raise ValueError("persisted enum must be a string")
         return kind(value)
     if kind in _VALUE_TYPES and isinstance(kind, type) and is_dataclass(kind):
+        if (
+            kind is models.ClientProfile
+            and isinstance(value, dict)
+            and set(value) == {field.name for field in fields(kind)} - {"container"}
+        ):
+            value = {**value, "container": None}
         if (
             kind is models.Task
             and isinstance(value, dict)

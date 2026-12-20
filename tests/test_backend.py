@@ -19,11 +19,13 @@ from fixtures.fake_adapter import VERSION
 
 from ai_orchestrator.adapters.base import ClientAdapter, Invocation
 from ai_orchestrator.adapters.codex import CodexAdapter
+from ai_orchestrator.adapters.codex_linux import LinuxCodexAdapter
 from ai_orchestrator.adapters.codex_profile import (
     OBSERVED_CAPABILITIES,
     TESTED_VERSION,
     CodexRequirements,
 )
+from ai_orchestrator.config import ConfigurationError
 from ai_orchestrator.domain.events import (
     CleanupObserved,
     ClientFailureObserved,
@@ -44,6 +46,7 @@ from ai_orchestrator.domain.models import (
     Capabilities,
     ClientProfile,
     CompletionCriteria,
+    ContainerSettings,
     Failure,
     InputStatus,
     Run,
@@ -73,6 +76,7 @@ from ai_orchestrator.orchestration.submission import TaskSpec
 from ai_orchestrator.orchestration.workspaces import write_private_json
 from ai_orchestrator.storage.database import Database
 from ai_orchestrator.storage.repositories import EventRepository, Store
+from ai_orchestrator.transport.container import ContainerScope
 from ai_orchestrator.transport.pty import PtyConfig, PtyTransport
 
 
@@ -824,3 +828,122 @@ class BackendTests(IsolatedAsyncioTestCase):
         self.assertIsNotNone(result.failure)
         self.assertEqual(evidence.read_text(), "retained invocation")
         self.assertFalse((self.db.state_dir / "transcripts" / str(request.session.id)).exists())
+
+    async def test_runtime_proof_is_separate_from_client_capabilities_and_preserves_guest_exit(
+        self,
+    ) -> None:
+        class Boundary(ContainerScope):
+            def __init__(self, exit_code: int, confirmed: bool) -> None:
+                self.exit_code = exit_code
+                self.confirmed = confirmed
+                self.closed = False
+
+            def verify_version(self, expected: str, workspace: Path) -> None:
+                self.asserted_version = expected
+
+            def prepare(self, invocation: Invocation) -> Invocation:
+                return invocation  # Trusted controlled-client dependency, no Docker claim.
+
+            def close(self) -> bool:
+                self.closed = True
+                return self.confirmed
+
+        profile = replace(
+            self.profile,
+            id=uuid4(),
+            capabilities=replace(self.profile.capabilities, forced_cleanup=Support.UNKNOWN),
+            container=ContainerSettings(
+                "sha256:" + "a" * 64, Path("/engine.sock"), str(self.profile.executable)
+            ),
+        )
+        request = self.request(profile=profile)
+        scope = Boundary(7, True)
+        backend = PtyExecutionBackend(
+            self.store,
+            options=self.options,
+            adapter_factory=lambda request: BackendFakeAdapter("complete"),
+            boundary_factory=lambda request, store: scope,
+        )
+        self.addAsyncCleanup(backend.aclose)
+        handle = await backend.start(request)
+        result = await self.result(handle)
+        self.assertTrue(scope.closed)
+        self.assertTrue(handle.cleanup_confirmed)
+        self.assertEqual(
+            result.exit_code, 7
+        )  # Host attach exited 0; guest status is authoritative.
+        self.assertIsNotNone(result.failure)
+        self.assertNotEqual(self.store.tasks.get(request.task.id).state, TaskState.SUCCEEDED)
+
+    async def test_uncertain_runtime_cleanup_blocks_replacement_even_with_no_local_process(
+        self,
+    ) -> None:
+        class Boundary(ContainerScope):
+            exit_code = None
+
+            def __init__(self) -> None:
+                pass
+
+            def verify_version(self, expected: str, workspace: Path) -> None:
+                raise BackendError("controlled pre-launch boundary failure")
+
+            def close(self) -> bool:
+                return False
+
+        profile = replace(
+            self.profile,
+            id=uuid4(),
+            container=ContainerSettings(
+                "sha256:" + "a" * 64, Path("/engine.sock"), str(self.profile.executable)
+            ),
+        )
+        request = self.request(profile=profile)
+        backend = PtyExecutionBackend(
+            self.store,
+            options=self.options,
+            adapter_factory=lambda request: BackendFakeAdapter("complete"),
+            boundary_factory=lambda request, store: Boundary(),
+        )
+        self.addAsyncCleanup(backend.aclose)
+        handle = await backend.start(request)
+        result = await self.result(handle)
+        self.assertEqual(result.submission, SubmissionState.NOT_SUBMITTED)
+        self.assertFalse(handle.cleanup_confirmed)
+        with self.assertRaises(BackendBusy):
+            PtyExecutionBackend(self.store).require_capacity()
+
+    async def test_linux_candidate_paths_terminal_and_final_message_are_evidence_bound(
+        self,
+    ) -> None:
+        image = "sha256:" + "a" * 64
+        profile = replace(
+            self.profile,
+            id=uuid4(),
+            tested_versions=(TESTED_VERSION,),
+            capabilities=OBSERVED_CAPABILITIES,
+            container=ContainerSettings(image, Path("/engine.sock"), nested_sandbox=True),
+        )
+        request = self.request(profile=profile)
+        with patch.dict(
+            "ai_orchestrator.adapters.codex_linux.VERIFIED_LINUX_IMAGES", {image: TESTED_VERSION}
+        ):
+            invocation = LinuxCodexAdapter(CodexRequirements(needs_write=True)).prepare(request)
+            self.assertEqual(str(invocation.executable), "/usr/local/bin/codex")
+            self.assertIn("--skip-git-repo-check", invocation.arguments)
+            self.assertIn("/workspace/.ai-orchestrator-final.txt", invocation.arguments)
+            assert profile.container is not None
+            changed = replace(
+                profile,
+                container=replace(profile.container, client_executable="/workspace/impostor"),
+            )
+            with self.assertRaises(ConfigurationError):
+                LinuxCodexAdapter().prepare(replace(request, profile=changed))
+            resized = replace(
+                request,
+                session=replace(request.session, size=replace(request.session.size, rows=25)),
+            )
+            with self.assertRaises(ConfigurationError):
+                LinuxCodexAdapter().prepare(resized)
+            (request.workspace.path / ".ai-orchestrator-final.txt").write_text("stale")
+            with self.assertRaises(ConfigurationError):
+                LinuxCodexAdapter().prepare(request)

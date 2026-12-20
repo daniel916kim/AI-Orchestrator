@@ -371,15 +371,23 @@ class PreparedSubmission:
     warnings: tuple[str, ...]
 
 
-def focused_brief(spec: TaskSpec, workspace: Workspace, instructions: tuple[str, ...]) -> str:
+def focused_brief(
+    spec: TaskSpec, workspace: Workspace, instructions: tuple[str, ...], *, container: bool = False
+) -> str:
     sections = [
         "Task goal:\n" + spec.brief,
-        f"Workspace: {workspace.path}\nRecorded committed base: {workspace.base_commit}\n"
+        f"Workspace: {Path('/workspace') if container else workspace.path}\n"
+        f"Recorded committed base: {workspace.base_commit}\n"
         "Source uncommitted changes are excluded; work only in this isolated workspace.",
         "Required output files (relative to workspace):\n" + json.dumps(spec.artifact_paths),
         "Artifact content criteria:\n"
         + json.dumps([asdict(rule) for rule in spec.artifact_rules], ensure_ascii=False),
-        "Declared validation checks (do not replace these with generated commands):\n"
+        (
+            "Declared validation checks (executed independently by the controller on the host; "
+            "do not run host executable paths inside the container or replace these commands):\n"
+            if container
+            else "Declared validation checks (do not replace these with generated commands):\n"
+        )
         + json.dumps([asdict(check) for check in spec.checks], ensure_ascii=False),
         "Follow applicable AGENTS.md instructions for every file you edit. "
         "Instruction files in the committed workspace:\n" + json.dumps(instructions),
@@ -412,7 +420,12 @@ def prepare_submission(spec: TaskSpec, config: AppConfig, store: Store) -> Prepa
     if store.db.connection.in_transaction:
         raise SpecificationError("workspace preparation cannot hold an outer database transaction")
     profile = config.select_client(spec.client_profile, needs_write=True)
-    validate_profile(profile, spec.requirements)
+    if profile.container is None:
+        validate_profile(profile, spec.requirements)
+    else:
+        from ai_orchestrator.adapters.codex_linux import validate_linux_profile
+
+        validate_linux_profile(profile, spec.requirements)
     try:
         existing = store.profiles.get(profile.id)
     except KeyError:
@@ -442,7 +455,12 @@ def prepare_submission(spec: TaskSpec, config: AppConfig, store: Store) -> Prepa
             raise SpecificationError(
                 "reserved final-message file already exists in the selected snapshot"
             )
-        prompt = focused_brief(spec, setup.workspace, instruction_files(setup.workspace.path))
+        prompt = focused_brief(
+            spec,
+            setup.workspace,
+            instruction_files(setup.workspace.path),
+            container=profile.container is not None,
+        )
         task = Task(
             owner.task_id,
             run.id,

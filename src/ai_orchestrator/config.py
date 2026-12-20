@@ -14,6 +14,7 @@ from .domain.models import (
     Capabilities,
     Capability,
     ClientProfile,
+    ContainerSettings,
     RunLimits,
     SandboxMode,
     Support,
@@ -40,8 +41,11 @@ class ClientSettings:
     sandbox: SandboxMode
     approval_policy: ApprovalPolicy = ApprovalPolicy.ON_REQUEST
     arguments: tuple[str, ...] = ()
+    container: ContainerSettings | None = None
 
     def __post_init__(self) -> None:
+        if self.container is not None and not isinstance(self.container, ContainerSettings):
+            raise ConfigurationError("invalid container settings")
         v.identifier(self.id, "client id")
         v.text(self.name, "client name")
         v.text(self.executable, "executable")
@@ -79,6 +83,7 @@ class ClientSettings:
             self.sandbox,
             self.approval_policy,
             self.arguments,
+            self.container,
         )
 
 
@@ -161,7 +166,7 @@ class AppConfig:
                     _integer(terminal.get("rows", DEFAULT_TERMINAL.rows)),
                     _integer(terminal.get("columns", DEFAULT_TERMINAL.columns)),
                 ),
-                tuple(_client(entry) for entry in entries),
+                tuple(_client(entry, base) for entry in entries),
             )
         except (ValueError, TypeError, KeyError) as error:
             raise ConfigurationError(
@@ -213,7 +218,7 @@ def _strings(value: object, *, empty: bool = False) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _client(value: object) -> ClientSettings:
+def _client(value: object, base: Path) -> ClientSettings:
     fields = {
         "id",
         "name",
@@ -223,12 +228,37 @@ def _client(value: object) -> ClientSettings:
         "sandbox",
         "approval_policy",
         "arguments",
+        "container",
     }
     data = _table(value, fields)
     capabilities = _table(data.get("capabilities", {}), {cap.value for cap in Capability})
     versions = _strings(data["tested_versions"])
     if not versions or len(set(versions)) != len(versions):
         raise ConfigurationError("tested_versions must be nonempty and unique")
+    container = None
+    if "container" in data:
+        settings = _table(
+            data["container"],
+            {
+                "image",
+                "socket",
+                "client_executable",
+                "credential_volume",
+                "python_executable",
+                "nested_sandbox",
+            },
+        )
+        nested = settings.get("nested_sandbox", False)
+        v.boolean(nested, "nested_sandbox")
+        assert isinstance(nested, bool)
+        container = ContainerSettings(
+            _string(settings["image"]),
+            (base / Path(_string(settings["socket"])).expanduser()).absolute(),
+            _string(settings.get("client_executable", "/usr/local/bin/codex")),
+            _string(settings["credential_volume"]) if "credential_volume" in settings else None,
+            _string(settings.get("python_executable", "/usr/local/bin/python3")),
+            nested,
+        )
     return ClientSettings(
         UUID(_string(data["id"])),
         _string(data["name"]),
@@ -243,4 +273,5 @@ def _client(value: object) -> ClientSettings:
         SandboxMode(_string(data["sandbox"])),
         ApprovalPolicy(_string(data.get("approval_policy", "on-request"))),
         _strings(data.get("arguments", []), empty=True),
+        container,
     )

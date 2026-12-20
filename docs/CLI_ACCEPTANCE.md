@@ -8,6 +8,13 @@ an unsupported capability in TOML, or accepting fake-client success does not clo
 this gate. The existing [compatibility evidence](CODEX_COMPATIBILITY.md) remains
 the authority for the tested build and policies.
 
+Container-backed process ownership is now implemented and passes controlled
+escaped-tool/client/attachment-death tests. The selected route is documented in
+[process containment](PROCESS_CONTAINMENT.md). Real Linux Codex image/version,
+login and protocol/policy evidence remain prerequisites; the native macOS gate
+and its historical compatibility findings are unchanged. The preparer below
+still prepares the original native profile and audits its unchanged rejection.
+
 ## Prepare disposable fixtures and audit the block
 
 From the repository root, using the activated development environment:
@@ -60,8 +67,9 @@ covers out-of-group sessions and survives forced client death. Verify that its
 lifetime is independent of the PTY leader, that shutdown removes owned tools, and
 that an unrelated control process remains untouched. Changes to the capability
 matrix require reviewed real evidence and corresponding production enforcement.
-Do not merely change UNKNOWN to SUPPORTED. The current implementation cannot run
-this forced-death acceptance case safely; that is the next required work.
+Do not merely change UNKNOWN to SUPPORTED. The container boundary now supports controlled forced-death cleanup tests.
+Real Linux Codex image/profile verification is the next required work before real
+forced-death acceptance; the native PTY path remains blocked.
 
 Use the exact evidence-backed client/host, workspace-write and on-request policy,
 24×80 PTY, and TERM=dumb. Live input, implicit continuation, repository-only reads,
@@ -145,8 +153,9 @@ and an unrelated-process control. The current CLI has no safe force-kill command
 for escaped tools. Do not substitute `kill` on an inspected PID or the existing
 spike's graceful cancellation. Record how the owned client was forcibly terminated,
 why signalling authority was valid, how escaped tools were removed, and that the
-control process remained alive. This case remains blocked until that mechanism
-exists and has its own acceptance procedure.
+control process remained alive. For the selected container path, use the scope's full container identity and
+ownership checks; never use a saved PID. Controlled fixture proof is implemented,
+but the real Linux Codex case remains pending its separately verified profile.
 
 ## Closing the phase
 

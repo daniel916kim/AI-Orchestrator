@@ -9,10 +9,12 @@ from collections import deque
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import UUID, uuid4
 
 from ai_orchestrator.adapters.base import ClientAdapter, validate_adapter_observations
 from ai_orchestrator.adapters.codex import CodexAdapter
+from ai_orchestrator.adapters.codex_linux import LinuxCodexAdapter
 from ai_orchestrator.config import ConfigurationError
 from ai_orchestrator.domain import validation as v
 from ai_orchestrator.domain.events import (
@@ -58,6 +60,7 @@ from ai_orchestrator.domain.timing import ActiveClock
 from ai_orchestrator.execution import ExecutionRequest, UserInput
 from ai_orchestrator.storage.database import Database
 from ai_orchestrator.storage.repositories import Store
+from ai_orchestrator.transport.container import ContainerScope
 from ai_orchestrator.transport.pty import PtyConfig, PtyTransport
 
 from .submission import SpecificationError, TaskSpec
@@ -247,6 +250,8 @@ def _codex_adapter(request: ExecutionRequest) -> ClientAdapter:
         or tuple(check.name for check in specification.checks) != request.task.criteria.check_names
     ):
         raise BackendError("prepared task specification does not match execution records")
+    if request.profile.container is not None:
+        return LinuxCodexAdapter(specification.requirements)
     return CodexAdapter(specification.requirements)
 
 
@@ -264,10 +269,12 @@ class PtyExecutionBackend:
         *,
         options: BackendOptions | None = None,
         adapter_factory: Callable[[ExecutionRequest], ClientAdapter] = _codex_adapter,
+        boundary_factory: Callable[[ExecutionRequest, Store], ContainerScope] | None = None,
     ) -> None:
         self.store = store
         self.options = options or BackendOptions()
         self.adapter_factory = adapter_factory
+        self.boundary_factory = boundary_factory
         self._active: PtyExecutionHandle | None = None
 
     def require_capacity(self) -> None:
@@ -418,6 +425,8 @@ class _Worker:
         self.options = handle.backend.options
         self.adapter: ClientAdapter | None = None
         self.transport: PtyTransport | None = None
+        self.boundary: ContainerScope | None = None
+        self.boundary_closed = False
         self.pending: deque[Observation] = deque()
         self.adapter_broken = False
         self.callback_error = False
@@ -466,6 +475,11 @@ class _Worker:
             if self.transport is not None:
                 try:
                     self.transport.close()
+                except BaseException:
+                    pass
+            if self.boundary is not None:
+                try:
+                    self.boundary.close()
                 except BaseException:
                     pass
             self.handle.cleanup_confirmed = False
@@ -537,12 +551,29 @@ class _Worker:
 
     def _execute(self) -> None:
         self._timing()
+        container = self.request.profile.container
+        if container is not None:
+            factory = self.handle.backend.boundary_factory
+            self.boundary = (
+                factory(self.request, self.store)
+                if factory is not None
+                else ContainerScope(
+                    self.request.profile.executable,
+                    container,
+                    self.store.db.paths.directory("containers") / str(self.handle.session_id),
+                )
+            )
         self.adapter = self.handle.backend.adapter_factory(self.request)
         invocation = self.adapter.prepare(self.request)
         self.prepared = True
         if (
             invocation.cwd.resolve() != self.request.workspace.path.resolve()
-            or invocation.executable.resolve() != self.request.profile.executable.resolve()
+            or (invocation.executable if container is not None else invocation.executable.resolve())
+            != (
+                Path(container.client_executable)
+                if container is not None
+                else self.request.profile.executable.resolve()
+            )
             or invocation.size != self.request.session.size
         ):
             raise BackendError(
@@ -552,6 +583,11 @@ class _Worker:
             raise BackendError("initial backend requires one-shot process exit")
         if self.clock.seconds(time.monotonic()) >= self.options.startup_seconds:
             raise _Abort("startup_deadline")
+        if self.boundary is not None:
+            self.boundary.verify_version(self.request.client_version, self.request.workspace.path)
+            invocation = self.boundary.prepare(invocation)
+            if self.clock.seconds(time.monotonic()) >= self.options.startup_seconds:
+                raise _Abort("startup_deadline")
         evidence = self.store.db.paths.directory("invocations") / f"{self.handle.session_id}.json"
         if evidence.exists() or evidence.is_symlink():
             raise BackendError("existing invocation evidence cannot be replaced")
@@ -644,12 +680,15 @@ class _Worker:
             self.store.sessions.update(self.session, current, at=_now())
             self.session = current
         if transport.closed and self.session.state in (ProcessState.STARTING, ProcessState.RUNNING):
+            exit_code = (
+                self.boundary.exit_code if self.boundary is not None else transport.returncode
+            )
             current = (
                 self.session.transition(ProcessState.LOST)
-                if transport.returncode is None
+                if exit_code is None
                 else self.session.transition(
                     ProcessState.EXITED,
-                    exit_code=transport.returncode,
+                    exit_code=exit_code,
                 )
             )
             self.store.sessions.update(self.session, current, at=_now())
@@ -856,6 +895,8 @@ class _Worker:
         self._cancel_acknowledged()
         if self.aborting or self.handle._cancel.is_set():
             self._terminate(ambiguous=True)
+        if self.boundary is not None:
+            self.boundary_closed = self.boundary.close()
         if self.transport is not None:
             try:
                 self.transport.close()
@@ -920,8 +961,11 @@ class _Worker:
         no_process = transport is None or transport.process is None or transport.launch_failed
         direct_reaped = no_process or (transport is not None and transport.returncode is not None)
         tools_verified = (
-            no_process or self.request.profile.capabilities.forced_cleanup is Support.SUPPORTED
+            self.boundary_closed
+            if self.boundary is not None
+            else no_process or self.request.profile.capabilities.forced_cleanup is Support.SUPPORTED
         )
+
         cleanup = CleanupObserved(
             group_absent, descriptors_closed, tools_verified and direct_reaped
         )

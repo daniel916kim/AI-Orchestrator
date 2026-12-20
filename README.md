@@ -33,3 +33,9 @@ is blocked at Phase 2 Step 8. The [acceptance procedure](docs/CLI_ACCEPTANCE.md)
 provides private disposable fixtures and a production-CLI gate audit; it does not
 claim real acceptance has passed. Codex exec live input is unsupported, and forced cleanup
 of out-of-group tool processes remains unresolved and blocked by default.
+
+Container-backed execution now provides an independently owned Linux process
+scope for tools that leave the PTY group. Controlled cleanup tests pass; the
+[new Linux Codex profile](docs/PROCESS_CONTAINMENT.md#selected-implementation-and-current-evidence)
+still requires its own reviewed image/version and real-client compatibility
+before production submission is enabled. Native macOS compatibility is unchanged.

@@ -1,5 +1,6 @@
 """Immutable execution records and acceptance rules, independent of I/O."""
 
+import re
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
@@ -80,6 +81,37 @@ class ApprovalPolicy(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class ContainerSettings:
+    """Explicit local runtime; image tags and arbitrary engine flags are forbidden."""
+
+    image: str
+    socket: Path
+    client_executable: str = "/usr/local/bin/codex"
+    credential_volume: str | None = None
+    python_executable: str = "/usr/local/bin/python3"
+    nested_sandbox: bool = False
+
+    def __post_init__(self) -> None:
+        v.boolean(self.nested_sandbox, "nested_sandbox")
+        if not self.python_executable.startswith("/") or ".." in self.python_executable.split("/"):
+            raise ValueError("container Python must be an absolute guest path")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", self.image):
+            raise ValueError("container image must be an immutable local image ID")
+        if not isinstance(self.socket, Path) or not self.socket.is_absolute():
+            raise ValueError("container engine socket must be an absolute path")
+        if (
+            not self.client_executable.startswith("/")
+            or "\x00" in self.client_executable
+            or ".." in self.client_executable.split("/")
+        ):
+            raise ValueError("container executable must be an absolute guest path")
+        if self.credential_volume is not None and not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.credential_volume
+        ):
+            raise ValueError("invalid explicit credential volume")
+
+
+@dataclass(frozen=True, slots=True)
 class ClientProfile:
     id: UUID
     name: str
@@ -89,8 +121,11 @@ class ClientProfile:
     sandbox: SandboxMode
     approval_policy: ApprovalPolicy = ApprovalPolicy.ON_REQUEST
     arguments: tuple[str, ...] = ()
+    container: ContainerSettings | None = None
 
     def __post_init__(self) -> None:
+        if self.container is not None and not isinstance(self.container, ContainerSettings):
+            raise ValueError("invalid container settings")
         v.identifier(self.id, "profile id")
         v.text(self.name, "profile name")
         if not isinstance(self.executable, Path) or not self.executable.is_absolute():

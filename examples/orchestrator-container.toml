@@ -1,0 +1,29 @@
+# Candidate configuration only. No Linux Codex image is verified yet.
+# Keep the image ID and version aligned with reviewed Linux compatibility evidence.
+state_dir = ".ai-orchestrator-container"
+
+[[clients]]
+id = "20000000-0000-4000-8000-000000000001"
+name = "codex-linux"
+executable = "docker" # Host engine CLI; guest executable is specified below.
+tested_versions = ["codex-cli REPLACE_WITH_VERIFIED_LINUX_VERSION"]
+sandbox = "workspace-write"
+approval_policy = "on-request"
+arguments = []
+
+[clients.capabilities]
+completion = "supported"
+live_input = "unsupported"
+resume = "unsupported"
+usage = "supported"
+forced_cleanup = "unknown" # A client declaration cannot enable boundary guarantees.
+
+[clients.container]
+image = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+socket = "~/.docker/run/docker.sock" # Explicit local Unix socket, never a remote engine.
+client_executable = "/usr/local/bin/codex"
+python_executable = "/usr/local/bin/python3"
+nested_sandbox = true # Packaged Docker baseline plus rootless inner-sandbox operations.
+# Optional existing local volume, initialized for the host's UID/GID and logged in
+# manually through the selected Linux client's own login flow:
+# credential_volume = "orchestrator-codex-login"

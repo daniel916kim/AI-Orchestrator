@@ -657,7 +657,8 @@ Automated state, transcripts, and artifacts live in temporary directories and
 are removed by the tests. For retained evidence, use the manual harness with an
 explicit output directory. Real-client evidence locations and reproduction
 commands are in [the compatibility report](docs/CODEX_COMPATIBILITY.md#reproduction-and-evidence).
-Do not commit raw captures. No real AI clients are started by the test suite.
+Do not commit raw captures. Automated tests submit no real AI tasks. Optional container client checks invoke
+only version and local sandbox-helper commands.
 
 Phase 1's six steps are implemented. Phase 2 still needs real-client end-to-end
 acceptance (Step 8). The detached supervisor, exec adapter, execution backend,
@@ -823,6 +824,27 @@ Do not disable the default cleanup requirement to obtain a passing demo. The nex
 required work is verified ownership/containment under forced client death with
 an unrelated-process control, followed by the real CLI acceptance cases. Linux,
 resume, concurrency, integration, and automatic recovery remain deferred.
+
+## Container execution and Linux Codex
+
+The selected container mode uses an explicitly configured local Docker engine and
+an immutable local image ID. See [process containment](docs/PROCESS_CONTAINMENT.md)
+for ownership, cleanup evidence, controlled test reproduction, image/login setup,
+and remaining Linux compatibility gates. Example settings are in
+[orchestrator-container.toml](examples/orchestrator-container.toml).
+
+The host profile executable is Docker; the guest client/Python executables are
+separate container settings. The worker binds only its workspace and the read-only
+PTY entry shim, plus an optional explicit credential volume. It does not pull
+images, mount the host home/engine socket, copy native client credentials, adopt
+persisted scope IDs, or retry uncertain task submission. Scope removal/absence and
+guest exit status are independent evidence from host PTY/Docker-CLI exit.
+
+Old stored profiles remain native (`container=None`); changed settings require a
+new profile ID. Unresolved boundary cleanup blocks new work even if no local PTY
+process was launched. Linux image/version compatibility is separately gated in
+`adapters/codex_linux.py`; its reviewed registry is currently empty. Controlled
+container tests do not establish real Linux Codex support or close real acceptance.
 
 ## Building
 

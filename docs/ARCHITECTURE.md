@@ -113,6 +113,12 @@ incomplete and Phase 3 concurrency remains deferred. Exact prepared invocation
 metadata is retained privately before spawn and must be correlated with durable
 launch evidence; preparation does not imply submission or acceptance.
 
+The selected [container boundary](PROCESS_CONTAINMENT.md) adds per-attempt Linux
+process ownership independent of the PTY attachment. Cleanup verifies full
+container removal on the same local engine; failed verification blocks new work.
+Client protocol support remains separate: the new Linux Codex image/version gate
+has no reviewed entries yet, and native macOS cleanup support remains unknown.
+
 ## Scope and defaults
 
 | Area | Decision and reason |
