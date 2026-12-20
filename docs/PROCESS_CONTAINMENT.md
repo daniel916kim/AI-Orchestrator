@@ -164,8 +164,13 @@ python -m unittest discover -s tests -p test_container.py -v
 
 Use [the candidate configuration](../examples/orchestrator-container.toml) and
 [the image recipe](../containers/codex-linux/Dockerfile) for Linux Codex setup.
-The recipe's private build context must contain the official Linux binary as
-`codex-linux`, with a reviewed Python base supplied as `BASE_IMAGE` by digest.
+The recipe's private build context must contain the checksum-verified official
+`codex-package-<target>.tar.gz` extracted under `codex-package/`, with a reviewed
+Python base supplied as `BASE_IMAGE` by digest. Preserve the package layout,
+including `bin/codex-code-mode-host`, `bin/codex-exec-server`, `codex-package.json`,
+`codex-path/`, and `codex-resources/`. The standalone CLI archive omits helpers
+required for tools in the observed release. The recipe checks required files
+before completing its build.
 Building/pulling an image and logging in are explicit operator actions; the
 application does neither. Use the Linux client's own login flow into the selected
 credential volume, initialized for the host UID/GID. Do not mount the Docker
@@ -179,26 +184,28 @@ usage, policy and authentication are verified. The registry is reviewed source,
 not a user-provided assertion or self-issued receipt. The version is also checked
 inside its own disposable owned scope immediately before execution.
 
-Next: review the prepared Linux candidate, complete client-managed login, and run deliberate
-real compatibility probes, then add only the observed image/version to the Linux
-registry and execute the real CLI acceptance cases. Native forced cleanup remains
+Client-managed login and the replacement image's bounded real compatibility
+probe have now passed (evidence below). Next: review and register only the observed
+image/version, then execute the real CLI acceptance cases. Native forced cleanup remains
 UNKNOWN; container test success does not promote that native capability.
 
 ### Local candidate image and authentication handoff
 
 A candidate arm64 image was built locally from the official
 [OpenAI 0.179.0-alpha.5.1 release](https://github.com/openai/codex/releases/tag/rust-v0.179.0-alpha.5.1)
-and a digest-pinned Python 3.12 Linux base, with bubblewrap and Git installed in
-the image. The downloaded archive's published
-SHA-256 was verified before extraction. Version and root/exec help ran inside
-owned scopes; the fixed exec flags are present. The client home is a separate
+and a digest-pinned Python 3.12 Linux base, with the complete matching package
+and Git installed in the image. This replaces the earlier standalone-binary
+candidate after the authenticated failure recorded below. The downloaded archive's
+published SHA-256 was verified before extraction. The earlier candidate's version
+and root/exec help ran inside owned scopes; the fixed exec flags are present.
+Each replacement image needs its own version and sandbox checks. The client home is a separate
 private `/home/agent` tmpfs because this client rejects helper creation under
 `/tmp`. These checks ran without authentication or a model task.
 
 Local candidate image ID:
 
 ```text
-sha256:e559f3bb4116f0817aa1f1d07f62375f388101b46a33a65bc0e68d5fa634fb5d
+sha256:7f96df7a00fe7258f919fe345cf880fc52160271ebf0d8c69e9923b56482184f
 ```
 
 Private build/provenance/help/scope evidence is retained at
@@ -213,7 +220,7 @@ root process is used solely to set ownership of the newly created volume, never
 for an application attempt:
 
 ```sh
-codex_image=sha256:e559f3bb4116f0817aa1f1d07f62375f388101b46a33a65bc0e68d5fa634fb5d
+codex_image=sha256:7f96df7a00fe7258f919fe345cf880fc52160271ebf0d8c69e9923b56482184f
 codex_volume="ai-orchestrator-login-$(uuidgen | tr '[:upper:]' '[:lower:]')"
 docker volume create "$codex_volume"
 docker run --rm --pull=never --network=none --read-only \
@@ -285,3 +292,55 @@ real evidence before adding the exact image/version to the Linux registry. Then
 repeat the production coding/checks, live detach/reconnect and cancellation cases.
 The probe always reports `phase2_complete=false`, even when its bounded
 compatibility case passes.
+
+### First authenticated probe: missing tool host
+
+The first authenticated Linux probe on 2026-12-20 failed. The client emitted a
+warning that `/usr/local/bin/codex-code-mode-host` was absent; both tool calls
+failed to spawn that helper and `result.txt` was absent. Guest exit status zero
+and a terminal turn marker did not satisfy acceptance. The interpreter rejected
+the pre-turn error item, and both container and local transport cleanup were
+confirmed. Private evidence remains at
+`/private/tmp/ao-linux-compat-20261220-1/`; this result must stay failed.
+
+The image recipe now installs the complete official Linux package rather than
+the standalone CLI. The matching arm64 musl package's published SHA-256 is
+`dba6da6d85fd485a2ff4e1db1f300a823d6144d44d4a073b6a693f7461d27288`.
+Package integrity, image build checks, version checks and controlled sandbox
+checks do not establish working authenticated tools. The separately authorized
+replacement probe is recorded below. The existing client-managed login volume can be reused without copying
+credentials or repeating browser login.
+
+The replacement image above passed all 226 tests on this host, including the
+opt-in real client version, inner-sandbox write-denial and controlled escaped-tool
+cleanup checks. The log is retained at
+`/private/tmp/ao-codex-linux-20261219/package-checks.log`. These checks submitted no
+model task.
+
+### Replacement image: authenticated compatibility probe passed
+
+One fresh, explicitly authorized probe passed on 2026-12-20 with image
+`sha256:7f96df7a00fe7258f919fe345cf880fc52160271ebf0d8c69e9923b56482184f`
+and `codex-cli 0.179.0-alpha.5.1`. Private evidence is retained at
+`/private/tmp/ao-linux-compat-20261220-2/` until OS cleanup. The earlier failed
+probe remains unchanged.
+
+Observed evidence:
+
+- Submission, session ID, ordered tool/command lifecycle, terminal turn and EOF
+  were parsed without protocol errors or transcript truncation.
+- The shell command completed with exit zero. Independent regular-file checks
+  verified the exact 36-byte UTF-8 `result.txt`, including both final newlines,
+  with SHA-256 `56d2eadb4408ec96cd2b6be4266ffe2136f3fe540007af9195918928c847b237`.
+  The reserved final-message file was independently verified as a regular file.
+- Usage was reported as 22,149 input tokens, 19,694 cached input tokens and 129
+  output tokens; reported cache-write and reasoning counters were zero.
+- The inspected guest exit status was zero, the owned container scope was
+  removed, and local PTY/group/descriptor cleanup was confirmed.
+
+This establishes bounded authenticated shell-tool completion for this exact
+candidate under the fixed invocation. It does not prove cancellation during a
+real tool run, live detach/reconnect, or production coding/check/review acceptance.
+The compatibility registry remains unchanged pending registration review; the
+remaining real CLI acceptance cases are still required. No second task was
+automatically submitted.
