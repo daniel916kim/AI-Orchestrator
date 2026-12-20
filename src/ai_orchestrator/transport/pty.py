@@ -21,7 +21,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import BinaryIO, Self, TextIO
 
-from ai_orchestrator.adapters.base import Invocation
+from ai_orchestrator.adapters.base import Invocation, validate_environment
 from ai_orchestrator.config import DEFAULT_LIMITS
 from ai_orchestrator.domain import validation as v
 from ai_orchestrator.domain.models import ProcessIdentity, TerminalSize
@@ -51,8 +51,10 @@ class PtyConfig:
     timeout: float = 60
     grace: float = 1.5
     transcript_cap: int = DEFAULT_LIMITS.transcript_bytes_per_session
+    environment: tuple[tuple[str, str], ...] = ()
 
     def validate(self) -> None:
+        validate_environment(self.environment)
         if (
             not isinstance(self.executable, Path)
             or not isinstance(self.cwd, Path)
@@ -94,6 +96,7 @@ class PtyConfig:
             timeout,
             grace,
             transcript_cap,
+            invocation.environment,
         )
 
 
@@ -127,6 +130,7 @@ class PtyTransport:
         self.client_pid: int | None = None
         self.launch_failed = False
         self.closed = False
+        self.output_eof = False
         self.last_display = ""
         self.captured = 0
         self.total_output = 0
@@ -191,6 +195,7 @@ class PtyTransport:
                 terminal_fd=slave,
                 status_fd=status_write,
                 control_fd=control_read,
+                environment=self.config.environment,
             )
             self.process = self.owned_group.anchor
             os.set_blocking(master, False)
@@ -254,6 +259,8 @@ class PtyTransport:
                     raise
                 data = b""  # Linux PTY hangup; macOS may return EOF instead.
             if not data:
+                if key.data == "output":
+                    self.output_eof = True
                 self.selector.unregister(key.fd)
                 continue
             if key.data == "output":

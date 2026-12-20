@@ -7,7 +7,16 @@ from enum import StrEnum
 from uuid import UUID
 
 from . import validation as v
-from .models import AttemptRef, InputKind, InputStatus, Usage, validate_exit
+from .models import (
+    AttemptRef,
+    CheckResult,
+    CheckStatus,
+    Failure,
+    InputKind,
+    InputStatus,
+    Usage,
+    validate_exit,
+)
 from .states import (
     AttemptState,
     CompletionState,
@@ -168,6 +177,114 @@ class UsageReported:
             raise ValueError("usage must be Usage")
 
 
+@dataclass(frozen=True, slots=True)
+class ClientSessionObserved:
+    client_session_id: str
+
+    def __post_init__(self) -> None:
+        v.text(self.client_session_id, "client session id")
+
+
+@dataclass(frozen=True, slots=True)
+class CommandOutcomeObserved:
+    """Client tool evidence, independent of orchestrator-owned project checks."""
+
+    item_id: str
+    status: str
+    exit_code: int | None = None
+
+    def __post_init__(self) -> None:
+        v.text(self.item_id, "command item id")
+        if self.status not in ("completed", "failed"):
+            raise ValueError("command outcome must be terminal")
+        if self.exit_code is not None:
+            v.integer(self.exit_code, "command exit code")
+        if self.status == "completed" and self.exit_code != 0:
+            raise ValueError("completed commands require exit code zero")
+
+
+@dataclass(frozen=True, slots=True)
+class ClientFailureObserved:
+    failure: Failure
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.failure, Failure):
+            raise ValueError("client failure must be Failure")
+
+
+@dataclass(frozen=True, slots=True)
+class InputAcknowledged:
+    """Client confirms a sent response; the engine still owns input resolution."""
+
+    request_id: UUID
+
+    def __post_init__(self) -> None:
+        v.identifier(self.request_id, "acknowledged request id")
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionTimingObserved:
+    active_seconds: float
+    waiting_request_id: UUID | None = None
+    stopped: bool = False
+
+    def __post_init__(self) -> None:
+        v.number(self.active_seconds, "active seconds")
+        v.boolean(self.stopped, "stopped")
+        if self.waiting_request_id is not None:
+            v.identifier(self.waiting_request_id, "waiting request id")
+        if self.stopped and self.waiting_request_id is not None:
+            raise ValueError("stopped timing cannot wait for input")
+
+
+@dataclass(frozen=True, slots=True)
+class CleanupObserved:
+    group_absent: bool
+    descriptors_closed: bool
+    tool_cleanup_verified: bool
+
+    def __post_init__(self) -> None:
+        for name in self.__dataclass_fields__:
+            v.boolean(getattr(self, name), name)
+
+    @property
+    def confirmed(self) -> bool:
+        return self.group_absent and self.descriptors_closed and self.tool_cleanup_verified
+
+
+@dataclass(frozen=True, slots=True)
+class ValidationStarted:
+    validation_id: UUID
+    report_path: str
+
+    def __post_init__(self) -> None:
+        v.identifier(self.validation_id, "validation id")
+        v.relative_path(self.report_path, "validation report path")
+
+
+@dataclass(frozen=True, slots=True)
+class ValidationFinished(ValidationStarted):
+    accepted: bool
+
+    def __post_init__(self) -> None:
+        ValidationStarted.__post_init__(self)
+        v.boolean(self.accepted, "accepted")
+
+
+@dataclass(frozen=True, slots=True)
+class CheckObserved:
+    result: CheckResult
+    output_path: str | None
+    cleanup_confirmed: bool
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.result, CheckResult):
+            raise ValueError("check observation requires a CheckResult")
+        if self.output_path is not None:
+            v.relative_path(self.output_path, "check output path")
+        v.boolean(self.cleanup_confirmed, "check cleanup")
+
+
 type Payload = (
     RunStateChanged
     | TaskStateChanged
@@ -181,6 +298,15 @@ type Payload = (
     | OutputRecorded
     | Diagnostic
     | UsageReported
+    | ClientSessionObserved
+    | CommandOutcomeObserved
+    | ClientFailureObserved
+    | InputAcknowledged
+    | ExecutionTimingObserved
+    | CleanupObserved
+    | ValidationStarted
+    | ValidationFinished
+    | CheckObserved
 )
 
 
@@ -197,6 +323,15 @@ class EventKind(StrEnum):
     OUTPUT_RECORDED = "output_recorded"
     DIAGNOSTIC = "diagnostic"
     USAGE_REPORTED = "usage_reported"
+    CLIENT_SESSION_OBSERVED = "client_session_observed"
+    COMMAND_OUTCOME_OBSERVED = "command_outcome_observed"
+    CLIENT_FAILURE_OBSERVED = "client_failure_observed"
+    INPUT_ACKNOWLEDGED = "input_acknowledged"
+    EXECUTION_TIMING_OBSERVED = "execution_timing_observed"
+    CLEANUP_OBSERVED = "cleanup_observed"
+    VALIDATION_STARTED = "validation_started"
+    VALIDATION_FINISHED = "validation_finished"
+    CHECK_OBSERVED = "check_observed"
 
 
 class EventSource(StrEnum):
@@ -218,6 +353,15 @@ _KINDS: dict[type[object], EventKind] = {
     OutputRecorded: EventKind.OUTPUT_RECORDED,
     Diagnostic: EventKind.DIAGNOSTIC,
     UsageReported: EventKind.USAGE_REPORTED,
+    ClientSessionObserved: EventKind.CLIENT_SESSION_OBSERVED,
+    CommandOutcomeObserved: EventKind.COMMAND_OUTCOME_OBSERVED,
+    ClientFailureObserved: EventKind.CLIENT_FAILURE_OBSERVED,
+    InputAcknowledged: EventKind.INPUT_ACKNOWLEDGED,
+    ExecutionTimingObserved: EventKind.EXECUTION_TIMING_OBSERVED,
+    CleanupObserved: EventKind.CLEANUP_OBSERVED,
+    ValidationStarted: EventKind.VALIDATION_STARTED,
+    ValidationFinished: EventKind.VALIDATION_FINISHED,
+    CheckObserved: EventKind.CHECK_OBSERVED,
 }
 
 
@@ -237,7 +381,16 @@ class Observation:
         v.enum(self.source, EventSource, "event source")
         if isinstance(
             self.payload,
-            (RunStateChanged, TaskStateChanged, AttemptStateChanged, ProcessStateChanged),
+            (
+                RunStateChanged,
+                TaskStateChanged,
+                AttemptStateChanged,
+                ProcessStateChanged,
+                ExecutionTimingObserved,
+                CleanupObserved,
+                ValidationStarted,
+                CheckObserved,
+            ),
         ):
             if self.source is not EventSource.ENGINE:
                 raise ValueError("only the engine can author lifecycle state changes")
@@ -252,7 +405,10 @@ class Observation:
         ):
             raise ValueError("execution events require attempt provenance")
         if (
-            isinstance(self.payload, (ProcessStateChanged, OutputRecorded))
+            isinstance(
+                self.payload,
+                (ProcessStateChanged, OutputRecorded, ClientSessionObserved, CleanupObserved),
+            )
             and self.scope.session_id is None
         ):
             raise ValueError("process/output events require session provenance")
@@ -413,5 +569,70 @@ def _decode_payload(kind: EventKind, value: object) -> Payload:
         data = _record(_record(value, {"usage"})["usage"], set(Usage.__dataclass_fields__))
         return UsageReported(
             Usage(**{key: None if item is None else _integer(item) for key, item in data.items()})
+        )
+    if kind is EventKind.CLIENT_SESSION_OBSERVED:
+        return ClientSessionObserved(
+            _text(_record(value, {"client_session_id"})["client_session_id"])
+        )
+    if kind is EventKind.COMMAND_OUTCOME_OBSERVED:
+        data = _record(value, {"item_id", "status", "exit_code"})
+        return CommandOutcomeObserved(
+            _text(data["item_id"]),
+            _text(data["status"]),
+            None if data["exit_code"] is None else _integer(data["exit_code"]),
+        )
+    if kind is EventKind.CLIENT_FAILURE_OBSERVED:
+        data = _record(
+            _record(value, {"failure"})["failure"], {"code", "message", "effects_uncertain"}
+        )
+        return ClientFailureObserved(
+            Failure(
+                _text(data["code"]),
+                _text(data["message"]),
+                _boolean(data["effects_uncertain"]),
+            )
+        )
+    if kind is EventKind.INPUT_ACKNOWLEDGED:
+        return InputAcknowledged(_uuid(_record(value, {"request_id"})["request_id"]))
+    if kind is EventKind.EXECUTION_TIMING_OBSERVED:
+        data = _record(value, {"active_seconds", "waiting_request_id", "stopped"})
+        v.number(data["active_seconds"], "active seconds")
+        seconds = data["active_seconds"]
+        assert isinstance(seconds, (int, float))
+        return ExecutionTimingObserved(
+            float(seconds),
+            None if data["waiting_request_id"] is None else _uuid(data["waiting_request_id"]),
+            _boolean(data["stopped"]),
+        )
+    if kind is EventKind.CLEANUP_OBSERVED:
+        data = _record(value, {"group_absent", "descriptors_closed", "tool_cleanup_verified"})
+        return CleanupObserved(
+            _boolean(data["group_absent"]),
+            _boolean(data["descriptors_closed"]),
+            _boolean(data["tool_cleanup_verified"]),
+        )
+    if kind in (EventKind.VALIDATION_STARTED, EventKind.VALIDATION_FINISHED):
+        keys = {"validation_id", "report_path"}
+        if kind is EventKind.VALIDATION_FINISHED:
+            keys.add("accepted")
+        data = _record(value, keys)
+        if kind is EventKind.VALIDATION_STARTED:
+            return ValidationStarted(_uuid(data["validation_id"]), _text(data["report_path"]))
+        return ValidationFinished(
+            _uuid(data["validation_id"]), _text(data["report_path"]), _boolean(data["accepted"])
+        )
+    if kind is EventKind.CHECK_OBSERVED:
+        data = _record(value, {"result", "output_path", "cleanup_confirmed"})
+        check = _record(data["result"], {"name", "status", "exit_code", "expected_exit_code"})
+        result = CheckResult(
+            _text(check["name"]),
+            _enum(CheckStatus, check["status"]),
+            None if check["exit_code"] is None else _integer(check["exit_code"]),
+            _integer(check["expected_exit_code"]),
+        )
+        return CheckObserved(
+            result,
+            None if data["output_path"] is None else _text(data["output_path"]),
+            _boolean(data["cleanup_confirmed"]),
         )
     raise ValueError("unsupported event payload kind")

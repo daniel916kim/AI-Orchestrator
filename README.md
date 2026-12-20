@@ -20,3 +20,22 @@ outcomes, artifacts, and interruptions to support recovery.
 
 See [Architecture](docs/ARCHITECTURE.md) for design decisions and current
 implementation status, and [Development](DEVELOPMENT.md) for setup and checks.
+
+The CLI now provides `run start/list/inspect/attach/cancel` and
+`supervisor start/status/stop`. A detached supervisor owns execution, private IPC,
+durable start deduplication, and event replay across reconnects. Attachment is
+read-only by default; closing it does not cancel work. Saved history remains
+inspectable offline. See [command usage](DEVELOPMENT.md#run-commands-and-controlled-attachment).
+
+Single-task specifications, isolated workspaces, independent artifact/check
+validation, and review reports are implemented. Phase 2 real-client acceptance
+passed for the registered Linux Codex container image on the tested macOS host:
+real coding, live detach/reconnect, graceful cancellation and forced-client-death
+cleanup. See [acceptance results and limits](docs/CLI_ACCEPTANCE.md#verified-production-cli-results-2026-12-20).
+
+The [Linux Codex profile](docs/PROCESS_CONTAINMENT.md) requires the exact verified
+local image/version, explicit Docker socket and client-managed login volume.
+Container attempts use self-contained Git checkouts; native attempts use linked
+worktrees. Native macOS Codex tool cleanup remains UNKNOWN and blocked by the
+default cleanup requirement. Codex exec live input and resume remain unsupported.
+Concurrency, dependency scheduling, integration and automatic recovery are future work.

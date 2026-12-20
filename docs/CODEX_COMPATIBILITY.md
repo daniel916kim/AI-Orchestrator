@@ -1,5 +1,10 @@
 # Codex PTY compatibility: Phase 1, Step 3
 
+This report records the original native macOS observations. The separately
+verified Linux container profile and production CLI evidence are recorded in
+[process containment](PROCESS_CONTAINMENT.md) and [CLI acceptance](CLI_ACCEPTANCE.md).
+Native forced cleanup remains UNKNOWN.
+
 ## Decision
 
 Proceed with **validated completion for bounded, one-shot `codex exec --json`
@@ -234,6 +239,47 @@ other builds or operating systems.
   cancellation for arbitrary coding tasks.
 - Verify required filesystem/network policies, stdin task framing, and Linux
   separately. Resume stays disabled until an explicit continuation is tested.
+
+## Phase 2 preflight implementation
+
+The production preflight in `adapters/codex_profile.py` enforces the recorded
+build, macOS 26.3/arm64 host, approval/sandbox configuration, and an empty allowlist
+of extra arguments. It checks the actual executable's `--version` immediately
+before preparing an invocation; user-declared versions/capabilities cannot extend
+the evidence boundary. Live input and resume are disabled. Forced cleanup stays
+unknown and is required by default, so configurations relying on it are blocked.
+The shared transport now carries `TERM=dumb` explicitly rather than depending on
+the attaching shell's terminal type.
+
+The tracked probe adds `--case cancellation` for another self-expiring,
+graceful-cancellation observation. It records out-of-group/session identity and
+post-cleanup PID absence without signalling recorded tool PIDs. This evidence
+cannot establish safe signalling under PID reuse or forced client death.
+`--case cancellation-forced` fails before launching until a containment/ownership
+mechanism can cover escaped tool sessions. Group ownership and parent-PID
+snapshots alone do not satisfy this gate. The next required probe must verify
+that mechanism under forced client death while an out-of-group tool is running,
+including an unrelated-process control. No new real task/cancellation evidence
+is claimed by implementing these checks.
+
+## Phase 2 stream interpretation
+
+`adapters/codex.py` now implements the one-shot exec interpreter behind the
+existing preflight gate. It recognizes the observed lifecycle and agent-message,
+tool-call, and command-execution shapes. It validates item ordering, retains
+command failure separately from turn completion, and preserves reported session
+IDs/usage. Confirmation waits for EOF; process status, artifacts, and independent
+checks remain separate acceptance requirements. Unknown event/item types,
+malformed fields, and conflicting/truncated evidence produce ambiguous completion.
+No runtime input/approval detector is claimed for this exec profile.
+
+Sanitized structural fixtures and adversarial tests live in
+`tests/test_codex_adapter.py` and `tests/fixtures/codex_exec_*.jsonl`. Fixture values
+are synthetic, not copied raw transcripts. The implementation was also replayed
+against retained Phase 1 captures: the three artifact streams confirm completion,
+the denied-write stream retains a command failure alongside turn completion, and
+startup/cancellation streams remain ambiguous. This is parser validation of the
+existing evidence, not new real-client runs or expanded capability support.
 
 ## Documentation cross-check
 

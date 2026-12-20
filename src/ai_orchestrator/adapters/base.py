@@ -18,6 +18,7 @@ class Invocation:
     cwd: Path
     size: TerminalSize = TerminalSize()
     requires_process_exit: bool = True
+    environment: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("executable", "cwd"):
@@ -32,6 +33,23 @@ class Invocation:
         if not isinstance(self.size, TerminalSize):
             raise ValueError("size must be TerminalSize")
         v.boolean(self.requires_process_exit, "requires_process_exit")
+        validate_environment(self.environment)
+
+
+def validate_environment(environment: tuple[tuple[str, str], ...]) -> None:
+    """Validate explicit overrides; unspecified login/runtime variables are inherited."""
+    if not isinstance(environment, tuple):
+        raise ValueError("environment must be a tuple")
+    names: set[str] = set()
+    for entry in environment:
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            raise ValueError("environment entries must be name/value pairs")
+        name, value = entry
+        v.text(name, "environment name")
+        v.text(value, "environment value", empty=True)
+        if "=" in name or name in names:
+            raise ValueError("environment names must be valid and unique")
+        names.add(name)
 
 
 class ClientAdapter(Protocol):

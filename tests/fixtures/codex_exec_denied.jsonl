@@ -1,0 +1,5 @@
+{"type":"thread.started","thread_id":"sanitized-denied-session"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"command-0","type":"command_execution","command":"printf example > denied.txt","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"command-0","type":"command_execution","command":"printf example > denied.txt","aggregated_output":"Command denied by sandbox","exit_code":1,"status":"failed"}}
+{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":30}}

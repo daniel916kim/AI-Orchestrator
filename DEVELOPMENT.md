@@ -16,8 +16,8 @@ ai-orchestrator --help
 ```
 
 The requirements file installs the local package in editable mode, so source
-changes are immediately available without reinstalling it. The current CLI
-supports help and version output; agent execution is not implemented yet.
+changes are immediately available without reinstalling it. The CLI now supports run submission, history, attachment, cancellation, and
+supervisor lifecycle commands. Execution belongs to the detached supervisor.
 
 `pyproject.toml` contains package metadata, runtime dependency declarations, the
 build configuration, and tool settings. `requirements.txt` installs the project
@@ -55,8 +55,7 @@ mypy --cache-dir=/dev/null src/ai_orchestrator tests scripts
 
 ## Configuration and local storage
 
-Configuration and persistence are library foundations; the application CLI does
-not start runs yet. See [the example TOML](examples/orchestrator.toml) for accepted
+The application CLI selects configuration and state explicitly. See [the example TOML](examples/orchestrator.toml) for accepted
 settings. All settings are optional except the required fields of an explicitly
 configured client. Defaults are two sessions, 1800 active seconds per task, and
 100 MiB of transcripts per session, defined in `config.py`.
@@ -123,14 +122,13 @@ client text; permissions do not make them safe to publish.
 The console in `scripts/codex_pty_spike.py` uses the shared implementation in
 `src/ai_orchestrator/transport/pty.py` and process helpers in `transport/process.py`.
 It adds operator commands, not a separate launch or cleanup path. The transport
-is synchronous; the future backend/supervisor must provide event-loop integration.
+is synchronous; the execution backend integrates it through an owner thread.
 
 The harness launches one explicitly configured client with an argument
 list and no shell. It gives the client a controlling terminal, configurable size,
 and the inherited environment/login setup. Initially, input echo and output
 newline translation are disabled; canonical input remains enabled. A client can
-subsequently change its terminal settings. The application CLI still supports
-only help/version.
+subsequently change its terminal settings. The application CLI uses the detached supervisor; spike commands are development tools.
 
 For a fake-client smoke check, activate the development environment and run from
 the repository root:
@@ -199,7 +197,8 @@ The [Codex compatibility report](docs/CODEX_COMPATIBILITY.md) records the Step 3
 real-client findings, supported invocation, evidence, and open capability limits.
 The tested exec mode provides structured completion under the PTY, but rejects
 human approval requests; full interactive input and forced tool-process cleanup
-remain unresolved. No production adapter is implemented yet.
+remain unresolved. The production stream adapter is now implemented; the
+execution backend now connects it to durable lifecycle records.
 
 To explicitly repeat the bounded real-client artifact checks:
 
@@ -217,6 +216,413 @@ run as part of automated tests. The surrounding execution environment must permi
 the client to initialize its own runtime and connect to its service. Keep raw
 evidence outside Git and follow the report's limitations before using another
 client version or policy.
+
+## Phase 2 Codex execution preflight
+
+`adapters/codex_profile.py` adds the evidence-bound launch gate for the
+production adapter. This module does not start tasks or interpret streaming output;
+the [Codex adapter](#codex-exec-stream-adapter) implements that interpretation.
+`prepare_invocation()` validates the profile and requirements, checks the host
+and actual executable version, and returns the tested argument-list invocation.
+The initial host gate is macOS 26.3/arm64 and the recorded Codex build; changing
+either requires new compatibility evidence. No editor-extension path is embedded.
+
+Configuration cannot expand this support boundary. Extra arguments are rejected
+until specifically validated, including model/config overrides and alternate
+subcommands. The profile requires `on-request` approvals, the selected read-only
+or workspace-write sandbox, and observed completion support. Editing requires
+workspace-write. Live input, resume, repository-only reads, and network-denial
+requirements are blocked. The fixed invocation uses ephemeral exec with subagents
+disabled, JSON output, a multiline prompt argument, and a new final-message file
+directly inside the workspace. Prompts are capped at 32 KiB without stdin fallback.
+
+`CodexRequirements()` requires forced cleanup by default, so it currently blocks
+tool-executing production configurations. Configuration cannot mark that
+capability supported. Explicitly bounded configurations can request
+`forced_cleanup=False`; that removes a requirement and does not prove cleanup or
+authorize arbitrary tools. The backend applies this gate immediately
+before launch rather than trust a caller-supplied version string.
+
+Invocations now carry validated environment overrides through the shared PTY
+transport. Codex fixes `TERM=dumb` while inheriting the client's runtime/login
+environment. Environment values and input content are not added to event logs.
+
+To explicitly collect another bounded graceful-cancellation observation:
+
+```sh
+python -m scripts.probe_codex_compatibility \
+  --executable "$(command -v codex)" \
+  --output-dir /private/tmp/my-new-codex-cancellation-probe \
+  --case cancellation --timeout 60
+```
+
+This launches a real client in a private disposable repository. The requested
+tool records its identity and sleeps for at most 15 seconds; the harness requests
+cancellation once that identity is observed. Evidence includes whether the tool
+used a separate group/session and whether its reported PID was absent immediately
+after cleanup. Recorded PIDs are never used to send signals. A passing observation
+does not enable forced cleanup. `--case cancellation-forced` is rejected before
+launch or state creation because safe out-of-group ownership/containment is still
+unresolved. The artifact probe remains the default; cancellation runs once and
+does not retry uncertain work.
+
+Run the focused preflight tests without launching real AI clients:
+
+```sh
+python -m unittest discover -s tests -p test_codex_profile.py -v
+```
+
+## Single-task specifications and workspace preparation
+
+`orchestration/submission.py` implements schema-version-1 JSON specifications,
+focused briefs, and the `prepare_submission(spec, config, store)` library entry
+point. [The example task](examples/task.json) documents the input shape. This is
+preparation only: no client or check is started by preparation. The stream adapter and execution backend are implemented;
+the background supervisor now coordinates preparation, execution, and validation.
+
+Load and validate a specification without creating workspaces:
+
+```python
+from pathlib import Path
+from ai_orchestrator.orchestration.submission import TaskSpec
+
+spec = TaskSpec.load(Path("examples/task.json"))
+```
+
+Repository paths are relative to the specification file. `repository` must name
+an existing Git worktree root, and `base_revision` selects a commit. Bare/non-Git
+repositories and subdirectory inputs are rejected. `artifact_paths` are relative
+workspace files. Each check declares a unique name, argument array, workspace
+directory (`.` by default), positive deadline, and expected exit code (default
+0). Checks are stored for later independent validation; result text cannot add
+checks. Optional limits override active seconds/transcript bytes while preserving
+the configured session count. Unknown fields, duplicate JSON keys, unsupported
+versions, unsafe/reserved paths, and malformed values are rejected. Specification
+files are bounded to 128 KiB and the fully composed brief to the shared 32 KiB
+argument-framing limit.
+
+Optional `artifact_rules` bind a declared path to `expected_text` (exact UTF-8
+bytes), `expected_sha256` (lowercase SHA-256 hex), and/or `max_bytes` (default
+16 MiB). Rules must uniquely reference declared artifacts. Without content
+criteria, verification establishes only regular-file presence/type/size; use a
+rule or an appropriate named check for meaningful content acceptance. Prepared
+tasks record a canonical specification digest in SQLite, so changing a stored
+command, rule, or permission request cannot authorize different work. Spec files
+must be regular files; symlinks and FIFOs are rejected without blocking reads.
+
+Editing specifications require workspace-write. `requirements` can request live
+input, resume, forced cleanup, repository-only reads, or network denial. The
+example retains the default forced-cleanup requirement and is currently blocked
+by that capability gate before any worktree allocation. Tests explicitly use a
+bounded fixture configuration with `forced_cleanup=false`; this does not resolve
+the real cleanup limitation. Preparation checks declared policy/capability
+support; the actual client version/host is checked immediately before execution
+launch. No preparation call launches a version probe or AI task.
+
+For an accepted configuration, preparation resolves the revision to a full commit
+ID and creates a unique branch/worktree from that snapshot. Staged, unstaged, and
+untracked source changes are excluded. Dirty inputs produce a warning in the
+returned result and private brief metadata. The source index, checked-out branch,
+and working files are preserved; worktree creation adds Git's normal shared
+worktree/branch metadata. Setup disables repository hooks and inherited Git
+directory/index overrides. It does not stash, reset, clean, commit, or merge.
+Committed `AGENTS.md` paths are referenced in the brief; dirty source instructions
+are not copied into the new workspace.
+
+Files are arranged under the owned state directory:
+
+```text
+state.sqlite3
+runs/<run-id>/attempts/<attempt-id>/
+  metadata/setup.json
+  metadata/spec.json
+  metadata/brief.json
+  workspace/                 # Git worktree; client-produced artifacts go here
+```
+
+The final-message path `.ai-orchestrator-final.txt` is reserved inside the
+workspace for the Codex adapter. Declared artifacts/check directories cannot
+target Git internals or application metadata, traverse out of the workspace, or
+escape through existing symlinks. Sibling metadata separates application records
+from declared task outputs; it is not an OS access boundary.
+
+Profile/run/task/attempt/workspace/session persistence uses one transaction after
+filesystem preparation. The task becomes ready; the attempt remains pending and
+unsubmitted, and its process remains unstarted. Existing identical profile IDs
+are reused; changed profile settings require a new ID. Durable named checks and
+limits can be read from `metadata/spec.json`, and the workspace record retains
+the resolved commit. The supervisor reserves capacity before calling
+preparation; this function does not schedule or dispatch work.
+
+Failed setup leaves no runnable database records. `setup.json` records failure
+when writable; only a verified, newly created, still-empty workspace directory
+can be removed. Nonempty worktrees, new branches, and partial metadata are kept
+for inspection. If failure recording itself is prevented by a filesystem error,
+the original exception and absence of committed execution records remain
+authoritative. Filesystem journals alone never authorize execution or automatic
+retries. Cleanup/reconciliation remains deferred.
+
+The focused suite uses disposable repositories and verifies source preservation,
+explicit base selection, ownership/persistence, path checks, and partial failures:
+
+```sh
+python -m unittest discover -s tests -p test_submission.py -v
+```
+
+## Codex exec stream adapter
+
+`adapters/codex.py` implements `ClientAdapter` for the tested one-shot exec
+configuration. Construct one adapter per attempt, passing the accepted task
+specification's `CodexRequirements`. The default still requires forced cleanup
+and the native profile is blocked by its unresolved capability gate. The separate
+Linux adapter admits only the registered image/version and enforced container boundary. `prepare(request)` delegates
+to the existing evidence-bound preflight, checks requested capabilities and
+terminal dimensions, and returns an invocation. It launches only the bounded
+version inspection, not an AI task. Input encoding and continuations are rejected.
+
+`feed(bytes, observed_at=..., eof=...)` handles arbitrary byte boundaries,
+split UTF-8, CRLF, and a complete final JSON record without a trailing newline.
+It interprets only complete top-level JSON records. Raw bytes, message text,
+command text/output, and terminal diagnostics remain in the transport transcript;
+the adapter emits metadata, not another copy of the transcript. Normal non-JSON
+diagnostics produce one fixed diagnostic notification per stream and never
+trigger input requests or completion by substring matching.
+
+The supported sequence is one `thread.started`, one `turn.started`, item events,
+and one `turn.completed`. Supported item types are `agent_message`, `tool_call`,
+and `command_execution`. Updates require an active matching item; completed-only
+agent messages are supported as observed in the Phase 1 evidence. Tool/command
+items require start/completion pairing. Unfinished items block turn completion.
+Known command statuses/exit codes are validated, and failed commands produce
+failure evidence even when the turn subsequently completes normally.
+
+Unknown fields on recognized records are extension metadata; explicitly
+error-bearing fields cannot silently pass. Unknown top-level event or item types
+are not allowlisted and make completion ambiguous. Duplicate keys, malformed
+records/counters, invalid ordering, unfinished/truncated records, and oversized
+lines also make the stream permanently ambiguous. No success can follow that
+protocol failure. Retained lines are capped at 1 MiB, tracked item IDs at 4096,
+and identifiers at 256 characters. After a fatal protocol error the adapter
+discards subsequent input without buffering; the transport must keep draining
+and capturing bytes independently.
+
+A valid turn marker remains provisional until EOF so late duplicates, conflicting
+events, and corrupt final records cannot follow an already-confirmed observation.
+EOF alone never establishes completion. Initial output/EOF without a turn-start
+record reports unknown submission, since the prompt was supplied at process
+launch. The backend must also mark that uncertain launch boundary immediately;
+an absent client confirmation is not proof of safe pre-submission failure.
+
+Observations are client-sourced and bound to the prepared run/task/attempt/session.
+New typed payloads preserve client session IDs, command outcomes, and failures;
+they use the existing event serialization/storage layout without changing tables.
+Usage preserves only reported counters, leaving unavailable fields unknown.
+The adapter never allocates durable event IDs, modifies engine records, verifies
+artifacts, or executes project checks. A confirmed turn can coexist with a
+reported command failure. The backend must carry that failure into acceptance
+and independently require successful process exit, artifacts, and checks.
+
+No task-level approval/clarification signal is validated for this profile. A
+denied command stays failure evidence; answer text asking a question does not
+create a live input channel. An unknown structured input event fails conservatively
+rather than sending a response or pausing the active clock.
+
+Run the deterministic parser suite without real client sessions:
+
+```sh
+python -m unittest discover -s tests -p test_codex_adapter.py -v
+```
+
+The sanitized fixtures preserve the observed event/item shapes with synthetic
+identifiers, commands, text, and usage values. Additional synthetic cases cover
+protocol corruption and unsupported behavior. Local replay of the retained Phase 1
+captures confirms three successful artifact streams, the denied-command stream,
+and ambiguous startup/cancellation streams; this replay creates no new client
+compatibility evidence or cleanup guarantee.
+
+## Asynchronous execution backend
+
+`orchestration/backend.py` implements `ExecutionBackend` and `ExecutionHandle` as
+`PtyExecutionBackend` and `PtyExecutionHandle`. The default adapter factory reads
+the owned prepared specification and creates a fresh Codex adapter with its
+accepted requirements. The Codex version/policy gate remains enforced. Adapter
+factories can be injected as trusted test/implementation dependencies; task JSON
+cannot supply executable Python code or factories.
+
+Construct the backend with a `Store` owned by the calling event-loop thread.
+`await backend.start(request)` verifies that the request matches fresh durable
+records and reserves one execution transactionally. It rejects dependencies,
+stale requests, escaped workspaces, and occupied/unresolved capacity. The supervisor holds exclusive state-directory ownership and reserves
+capacity before workspace preparation; direct library callers must provide those guarantees.
+
+Each execution uses a dedicated thread with its own SQLite connection, adapter,
+and PTY. Invocation preparation/version inspection, pumping, writes, signals,
+and closure run there. Adapter invocation paths/dimensions must match the
+requested client/workspace/session. No SQLite connection moves between threads,
+and blocking PTY cleanup does not run on the event loop. Transport callbacks
+queue validated observations; lifecycle/persistence work happens after the
+callback returns. State changes and corresponding observations commit together.
+
+`handle.events(after_event_id=...)` replays committed attempt/session history in
+pages of at most 128 records and then follows changes. Wakeups are coalesced;
+subscribers have no output queue. A slow, disconnected, or cancelled subscriber
+does not stop capture or execution. `collect_result()` is repeatable, and
+cancelling a result waiter does not cancel the client. Explicit `cancel(reason)`
+acknowledges the durable request before cleanup completes. `backend.aclose()`
+cancels and joins its current owner thread; it is an explicit shutdown action.
+
+Run limits supply the active deadline and transcript cap, including the default
+30 minutes and 100 MiB. Confirmed input waits pause `ActiveClock`; unknown prompts
+and silence do not. Backend startup and input-acknowledgement deadlines default
+to 15 and 5 seconds, bounded control writes to 1 second, and each cancellation
+escalation stage to 1.5 seconds. Timing snapshots record startup, confirmed waits,
+resumption, periodic progress, and stop. Declared project-check deadlines remain
+stored in the specification; project-check execution belongs to Step 5.
+
+Submission becomes unknown immediately before PTY launch because argument
+submission may already have effects. Missing startup/turn confirmation cannot
+prove that nothing ran. Preflight and owner-thread creation failures before any
+client launch are recorded separately as known pre-submission failures. There
+are no automatic retries. Protocol ambiguity interrupts work without guessing
+success, and cancellation freezes terminal state before cleanup output is applied.
+
+The pending-observation buffer defaults to 256 records, the client-event budget
+to 4096, and the input-command queue to eight bounded responses. Overflow
+interrupts execution explicitly. Raw/display capture retains the transport cap,
+continues draining/parsing after truncation, and escapes replay controls. Output
+metadata is aggregated by bytes/time rather than written per read; interim
+output events are capped at 4096 with a final summary. Periodic timing events are
+also capped. Lifecycle and cleanup evidence survive output truncation. The
+transport records actual PTY EOF; closing a descriptor without fully draining
+output cannot certify completion. Transcript rotation remains deferred.
+
+The extra `claim_input(request_id, owner_id)` method enforces one durable owner.
+`submit_input(UserInput(...))` validates the current claim/capability/request,
+encodes the response, and sends it once. Resolution and resumption wait for a
+typed `InputAcknowledged` observation from the adapter. An acknowledgement timeout,
+partial/uncertain write, stale response, or unsupported prompt never triggers
+automatic resending. Response contents remain ephemeral and are not stored in
+events/input records; client output can still echo secrets into sensitive raw
+transcripts. Tests exercise acknowledgement using the deterministic fake adapter.
+Codex exec continues to reject live input and resume.
+
+Cleanup evidence distinguishes group absence, closed descriptors/selectors,
+direct-child reaping, and supported tool cleanup. Group existence probes use
+signal zero only and cannot authorize termination of a reused group. The native Codex
+out-of-group cleanup capability is still unknown; container execution instead
+requires independent scope-removal proof, now verified with real CLI acceptance. Neither fake success nor an
+absent PTY group upgrades it: configurations requiring it fail preflight, and
+an explicitly bounded run without verified tool cleanup retains a durable
+cleanup hold. Starting another backend cannot bypass that hold. Persisted live
+sessions or sessions missing final cleanup evidence also block new execution;
+automatic recovery and hold resolution remain deferred.
+
+`collect_result()` returns execution evidence and stores it on the attempt.
+Healthy executions remain `running` pending independent artifact/check validation;
+no artifacts are marked verified and no task/run becomes successful here. Failed,
+interrupted, and cancelled executions retain their result/history. Command
+failures, process exit, turn completion, and cleanup remain separate evidence.
+The result validator supplies artifact verification, project checks, and final acceptance.
+
+Run the fake-backed production-path suite:
+
+```sh
+python -m unittest discover -s tests -p test_backend.py -v
+```
+
+It covers real PTYs, replay/backpressure, deadlines, input ownership/acknowledgement,
+partial writes, delayed completion, cancellation/child cleanup, bounded queues,
+preflight/startup/persistence exceptions, and persistent cleanup holds. A fake
+executable also drives the default Codex adapter factory over a real PTY. No real
+AI client, login credentials, or service connection is used by these tests.
+
+## Result validation and review
+
+`orchestration/validation.py` adds `ResultValidator(store)`. After collecting the
+backend result, call `await validator.validate(handle.owner)`. It opens its own
+SQLite connection in a worker thread, reserves validation durably, and runs
+without holding a database write transaction during file reads or checks.
+Validation requires matching successful submission/turn/process evidence,
+confirmed cleanup, stopped timing, and the unchanged controller-bound spec.
+Failed or ambiguous execution retains partial, unverified artifacts and cannot
+be promoted by later checks or final-answer text.
+
+`artifacts.py` opens files relative to the owned workspace with no symlink
+traversal, checks regular-file type and hard-link aliases, and streams bounded
+content verification. It records size/hash/identity evidence and rechecks files
+after project checks. Missing files, directory/FIFO/device outputs, symlink
+escapes, changed artifacts, and failed content criteria block acceptance. The
+reserved final-message file is required and treated only as data; manifests and
+model-generated commands never supply verification or runnable checks.
+
+`checks.py` executes only the spec's named argument lists. Its production
+`MacReadOnlyChecks` runner supports the tested macOS 26.3/arm64 host and verifies
+the OS sandbox before running a check. Writes, networking, IPC, forks, and child
+spawning are denied; reads are not restricted to the repository. Checks needing
+writes/subprocesses are unsupported in this mode. There is no unrestricted
+fallback on Linux, another unvalidated host, or a host that cannot apply the
+sandbox. See [check execution compatibility](docs/CHECK_EXECUTION.md).
+
+Each check has bounded PTY output and a deadline clamped to the task's remaining
+active-time budget. Actual and expected exit codes are recorded separately,
+including explicitly expected nonzero exits. Results distinguish passed, failed,
+timed out, blocked/unknown, and skipped checks. Later checks are skipped after a
+failure. Cancellation cleans up the active check before returning. Check-process
+cleanup uncertainty creates a durable capacity hold and prevents acceptance.
+This check-only guarantee does not change the Codex worker cleanup capability.
+
+`review.py` captures a bounded binary Git patch against the recorded base and an
+inventory of new/untracked files, including ignored files. Git hooks, pagers,
+external diffs, text conversion, replacement objects, and configured filters
+cannot execute or alter review interpretation. Filter disabling and submodule
+contents not being exported are reported as limitations. Oversized/incomplete
+review capture blocks acceptance. Files and the owned branch remain available
+for inspection; nothing is committed, merged, pushed, published, or deployed.
+
+Private output is stored under:
+
+```text
+validations/<attempt-id>/<validation-id>/
+  report.json
+  changes.patch
+  untracked.json
+  isolation-probe/            # OS restriction evidence
+  check-<index>/              # bounded raw/display/check lifecycle capture
+```
+
+The report includes artifact evidence, exact checks and resolved executables,
+check outcomes/output references, source base/branch, changes, usage, failures,
+and limits. A report's `proposed_state` is provisional: only a committed
+`ValidationFinished` event and task/attempt/run state establish acceptance.
+Artifact records, check results, domain acceptance, and aggregate run outcome
+commit together after the report is written. A finalization error cannot leave
+the database claiming success without a completed validation record.
+
+Validation runs once per attempt. Calling it again after completion returns the
+recorded result without repeating checks. A crash, unfinished reservation, or
+finalization failure blocks execution/revalidation pending explicit recovery;
+there is no automatic rerun. Historical records without a specification digest
+remain readable/updatable but cannot authorize checks or acceptance through this
+new path. Existing version-1 check records retain their implicit expected code
+of zero; the additive metadata fields do not rewrite the initial SQL migration.
+
+Run deterministic validation tests without native sandbox access:
+
+```sh
+python -m unittest discover -s tests -p test_validation.py -v
+```
+
+Opt into the real macOS isolation tests in a host context that permits sandbox
+creation (no real AI clients or service connections are used):
+
+```sh
+AI_ORCHESTRATOR_NATIVE_CHECKS=1 python -m unittest discover -s tests -p test_validation.py -v
+```
+
+The native cases exercise real checks over owned PTYs, timeout/forced cleanup,
+write/network/fork/spawn denials, expected nonzero exits, and successful
+temporary-repository acceptance. Normal tests use trusted stub runners for
+failure/concurrency paths and skip the opt-in native cases explicitly.
 
 ## Integrated foundation checks
 
@@ -253,14 +659,204 @@ Automated state, transcripts, and artifacts live in temporary directories and
 are removed by the tests. For retained evidence, use the manual harness with an
 explicit output directory. Real-client evidence locations and reproduction
 commands are in [the compatibility report](docs/CODEX_COMPATIBILITY.md#reproduction-and-evidence).
-Do not commit raw captures. No real AI clients are started by the test suite.
+Do not commit raw captures. Automated tests submit no real AI tasks. Optional container client checks invoke
+only version and local sandbox-helper commands.
 
-Phase 1's six steps are implemented. Phase 2 still needs the Codex execution
-adapter/backend, background supervisor, run commands, detach/reconnect, and
-isolated editing. The tested Codex exec mode cannot accept live human approvals;
-forced cleanup of tool sessions outside the owned PTY group remains unresolved.
-Fake-client success does not enable those capabilities. macOS is verified;
-Linux compatibility remains unverified and is required before release.
+Phase 1 and Phase 2 are complete for the registered Linux Codex container
+configuration on the tested macOS host. Real coding/check/review, live
+CLI detach/reconnect and both cancellation cases passed; see
+[the evidence and supported limits](docs/CLI_ACCEPTANCE.md#verified-production-cli-results-2026-12-20).
+Native Codex out-of-group cleanup remains UNKNOWN and blocked. Codex exec live
+human input and resume remain unsupported. Phase 3 starts concurrency, dependency
+scheduling and integration; automatic crash recovery remains deferred.
+
+## Run commands and controlled attachment
+
+The CLI is an IPC client and presentation layer. `run start` and `supervisor start`
+can ensure a detached service is running; other commands never launch one.
+Use the same explicit configuration/state selection for each invocation. Options
+may appear before the command group or on its subcommand:
+
+```sh
+ai-orchestrator --config examples/orchestrator.toml --state-dir /short/private/state supervisor start
+ai-orchestrator --config examples/orchestrator.toml --state-dir /short/private/state run start --spec examples/task.json
+ai-orchestrator --state-dir /short/private/state run list
+ai-orchestrator --state-dir /short/private/state run inspect RUN_ID
+ai-orchestrator --state-dir /short/private/state run attach RUN_ID
+ai-orchestrator --state-dir /short/private/state run attach RUN_ID --after EVENT_ID --no-follow
+ai-orchestrator --state-dir /short/private/state run cancel RUN_ID
+ai-orchestrator --state-dir /short/private/state supervisor status
+ai-orchestrator --state-dir /short/private/state supervisor stop
+```
+
+`run start` validates the spec before starting a service, prints the durable run ID
+on stdout, and prints its start-request UUID on stderr. If the reply is lost,
+retry the same spec with `--request-id UUID`; never generate another ID to resolve
+an uncertain submission. Admission is not task success. The effective capacity is
+one preparation/execution/validation job, with no queue. The default Codex forced
+cleanup requirement still blocks unsupported real-client execution.
+
+List/inspect/status/cancel/stop return JSON. `run list --after RUN_ID` pages by UUID
+order (at most 64 records per page, additionally bounded by IPC size). Inspect
+includes task/attempt/session state, artifacts, pending/resolved input, profile
+capabilities, latest cleanup evidence, validation report references, and a durable
+event high-water mark. List/inspect fall back to SQLite read-only mode when no
+service is running. Offline history never creates state, migrates the database,
+adopts a process, or starts replacement work. A stopped service's saved nonterminal
+state remains historical evidence and does not prove that its old processes live.
+
+Attach replays saved events, then follows the supervisor from the last committed
+cursor. It displays captured transcript spans with terminal controls escaped and
+prints JSON event records containing replay IDs. Completed history can be replayed
+without a supervisor. `--no-follow` also permits inspecting saved live/interrupted
+history without waiting for new events. After subscriber disconnection, reconnect
+with the last fully displayed event's `--after` value.
+
+Attachment is read-only by default. Ctrl-C detaches (exit 130), SIGTERM detaches
+(exit 143), and neither cancels execution. Use `run cancel` explicitly. Cancellation
+and supervisor-stop acknowledgements precede cleanup; inspect cleanup events and
+supervisor status before assuming work or shutdown has finished. Unresolved
+cleanup can refuse service exit and block fresh execution.
+
+For an adapter with validated live input, `run attach RUN_ID --input` claims one
+confirmed current request and reads one bounded UTF-8 response from stdin. Terminal
+echo is disabled while reading and restored on normal completion or detach;
+unsubmitted terminal input is discarded. Responses are not command-line options,
+CLI output, or persisted input metadata. EOF detaches and releases the claim.
+Another attachment cannot respond or release that claim. Resolution/resumption
+requires the adapter's delivery acknowledgement; uncertain delivery is not retried.
+Unknown prompts and unsupported capabilities are rejected before writing input.
+Codex exec supports observation/cancellation only; `--input` is rejected for it.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Command succeeded, replay is nonterminal/successful, or explicit input EOF detached |
+| 2 | Usage, local configuration/spec parsing, or unsafe local path |
+| 3 | Required service/history unavailable or reply lost; no automatic retry |
+| 4 | Service/busy/policy rejection, unknown run, or incompatible IPC/input |
+| 5 | Attached/replayed run ended failed, cancelled, or interrupted |
+| 130 / 143 | CLI detached through Ctrl-C / SIGTERM |
+
+Metadata inspection returns 0 even when it describes a failed run; attach returns
+5 for that terminal outcome. Help/version are side-effect free. Subprocess tests
+use the production CLI and supervisor with a trusted fake adapter, covering
+competing claims, hidden terminal input, echo restoration, detach/reconnect,
+offline history, escaping, and lifecycle commands without a real AI service.
+
+## Background supervisor and local IPC
+
+Step 6 provides an explicit service entry point, also managed by the CLI:
+
+```sh
+python -m ai_orchestrator.orchestration.supervisor --state-dir /short/private/state --config examples/orchestrator.toml
+```
+
+For programmatic submission, `await ensure_running(state_dir, config_path=path)`
+returns an IPC `Client` after a bounded status handshake. It launches the service
+in a new OS session with stdin disconnected and stdout/stderr appended to the
+private `service/supervisor.log`. Closing the submitting process or IPC connection
+does not cancel execution. Configuration is loaded once; selecting a different
+explicit configuration for an already running service is rejected. Stop/restart
+the service to change it. Step 7 exposes run commands and controlled attachment.
+
+The supervisor holds `flock` on `service/owner.lock` for its lifetime. Only the
+lock owner can remove a stale, validated socket. It never signals saved PIDs.
+The state/service directories must be private and owned by the current user;
+symlink endpoints, non-sockets, and permissive permissions are rejected.
+`service/ipc.sock` is mode 0600. Its absolute encoded path must fit 103 bytes;
+choose a shorter state directory when needed. The socket is for trusted processes
+of the same local user, with filesystem permissions providing access control.
+
+The service admits one preparation/execution/validation job and at most 32 IPC
+connections. SQLite migration 002 adds durable start-request identity without
+changing migration 001. Repeating a start ID with the same normalized task spec
+returns the recorded outcome; changing its spec is rejected. A lost reply must be
+retried with the original ID. An unfinished reservation or nonterminal run found
+at startup requires manual reconciliation and cannot create a replacement task.
+No crash recovery or PTY adoption is implemented.
+
+Committed event pages are replayed by durable cursor and polled for follow, so
+there is no replay/live handoff gap. Each writer has bounded buffering and a
+five-second write deadline; slow subscribers disconnect and can replay from the
+last received ID. An idle attachment can keep its input claim; partial frames
+must arrive within five seconds. Claims are connection-owned, released on EOF or
+explicit release, and cannot resolve another attempt's input. Only supported
+adapters can accept responses; response text is never persisted or logged.
+Codex exec remains observation/cancellation only.
+
+Graceful `stop`, SIGINT, or SIGTERM cancels owned work, waits for PTY/check cleanup,
+and then releases the socket/lock. Stop acknowledgement precedes cleanup. If
+owned cleanup remains unresolved, shutdown is refused and the service remains
+available for inspection while new work is blocked. Previously lost ownership
+remains inspectable without adopting or signaling its old processes.
+
+See [the IPC protocol](docs/SUPERVISOR_IPC.md). Separate-process tests cover
+simultaneous startup, detach/reconnect, actual submitting-process exit, durable
+deduplication, ownership, slow subscribers, cancellation/shutdown, and crash holds.
+Tests skip socket integration if an outer sandbox denies local Unix sockets;
+run them in a local environment that permits socket binding. No test uses a real
+AI client or upgrades the unresolved Codex tool-cleanup capability.
+
+## Phase 2 real acceptance status
+
+Steps 1–7 are implemented. Step 8 provides the
+[production-CLI acceptance runbook](docs/CLI_ACCEPTANCE.md) and
+`scripts/prepare_cli_acceptance.py`. The preparation command creates private,
+disposable coding/cancellation fixtures, exact artifact criteria, a deterministic
+single-process check, and a source-preservation baseline. `--check-cli-gate`
+verifies the native profile's rejection through the production CLI without submitting a real
+AI task. Exit 2 records blocked prerequisites; preparation is never task success.
+
+The 2026-12-19 gate audit used the recorded Codex build on macOS 26.3/arm64.
+The CLI rejected before allocating any run, attempt, session, or workspace;
+source contents/index/branch were preserved and the dedicated supervisor stopped.
+Local evidence is retained at `/private/tmp/ao-phase2-20261219/` until OS cleanup.
+This is new gate-rejection evidence, not new real coding/cancellation evidence;
+the compatibility capability matrix remains unchanged.
+
+The production backend now retains private `invocations/SESSION_ID.json` after
+adapter validation and before spawn. It records exact argv/cwd, explicit environment
+overrides, dimensions, version/profile and ownership IDs. A prepared record is
+not proof of launch; correlate process/submission/client-session observations.
+Existing evidence cannot be overwritten and operator responses are not recorded.
+
+Phase 2 real acceptance passed on 2026-12-20 for the registered Linux container
+profile on macOS 26.3 arm64. The accepted coding task, live detach/reconnect,
+graceful cancellation and forced Codex SIGKILL cases all preserved source changes
+and confirmed cleanup. See [the case results](docs/CLI_ACCEPTANCE.md#verified-production-cli-results-2026-12-20)
+for exact identities, timing, failed attempts and private evidence locations.
+The full suite passed 227 tests, including opt-in native checker and controlled
+container tests. Native macOS cleanup remains UNKNOWN; the default requirement
+stays enabled. Phase 3 concurrency/scheduling/integration and automatic recovery
+are not implemented by these results.
+
+## Container execution and Linux Codex
+
+The selected container mode uses an explicitly configured local Docker engine and
+an immutable local image ID. See [process containment](docs/PROCESS_CONTAINMENT.md)
+for ownership, cleanup evidence, controlled test reproduction, image/login setup,
+and remaining Linux compatibility gates. Example settings are in
+[orchestrator-container.toml](examples/orchestrator-container.toml).
+
+The host profile executable is Docker; the guest client/Python executables are
+separate container settings. The worker binds only its workspace and the read-only
+PTY entry shim, plus an optional explicit credential volume. It does not pull
+images, mount the host home/engine socket, copy native client credentials, adopt
+persisted scope IDs, or retry uncertain task submission. Scope removal/absence and
+guest exit status are independent evidence from host PTY/Docker-CLI exit.
+
+Old stored profiles remain native (`container=None`); changed settings require a
+new profile ID. Unresolved boundary cleanup blocks new work even if no local PTY
+process was launched. Linux image/version compatibility is separately gated in
+`adapters/codex_linux.py`; only the exact observed image/version is registered.
+Container attempts use a self-contained repository at the recorded commit rather
+than a linked host worktree. It has no source config, remote or shared object
+store, so guest Git operations need no host metadata mount. Review verifies the
+controller-recorded Git directory identity and branch before capturing changes.
+The existing fixture preparer still targets native Codex; for container runs use
+the verified container configuration, preserve its fresh absolute state path,
+and select `codex-linux` in the generated specifications. Real tasks remain an
+explicit operator action; automated tests never submit them.
 
 ## Building
 

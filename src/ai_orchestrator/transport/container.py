@@ -1,0 +1,451 @@
+"""Live Docker execution scopes independent of the attached CLI or client leader.
+
+Only handles created in this process may remove containers. Journals are evidence,
+never authority for automatic adoption. An unavailable/changed engine fails closed.
+"""
+
+import hashlib
+import json
+import os
+import re
+import selectors
+import stat
+import subprocess
+import time
+from pathlib import Path
+from uuid import uuid4
+
+from ai_orchestrator.adapters.base import Invocation
+from ai_orchestrator.domain.models import ContainerSettings
+from ai_orchestrator.orchestration.workspaces import write_private_json
+from ai_orchestrator.storage.paths import private_directory
+
+from .seccomp import nested_policy
+
+MAX_REPLY = 4 * 1024 * 1024
+ENVIRONMENT = (
+    ("DOCKER_CONTEXT", ""),
+    ("DOCKER_HOST", ""),
+    ("DOCKER_TLS_VERIFY", ""),
+    ("DOCKER_CERT_PATH", ""),
+    ("DOCKER_API_VERSION", ""),
+)
+
+
+class ContainerError(RuntimeError):
+    """Boundary could not be established or verified; never echo client output."""
+
+
+class ContainerScope:
+    def __init__(self, executable: Path, settings: ContainerSettings, directory: Path) -> None:
+        self.executable = executable
+        self.settings = settings
+        self.directory = directory
+        private_directory(directory)
+        config = directory / "docker-config"
+        private_directory(config)
+        self.prefix: tuple[str, ...] = (
+            str(executable),
+            "--config",
+            str(config),
+            "--host",
+            f"unix://{settings.socket}",
+        )
+        self.token = uuid4().hex
+        self.name = f"ai-orchestrator-{self.token}"
+        self.engine_id: str | None = None
+        self.container_id: str | None = None
+        self.creation_attempted = False
+        self.removed = False
+        self.exit_code: int | None = None
+        self.guest_arguments: tuple[str, ...] = ()
+        self.seccomp: dict[str, object] | None = None
+        self._probes: list[ContainerScope] = []
+        self._command_uncertain = False
+        self._failed_commands: list[subprocess.Popen[bytes]] = []
+        self.journal = directory / "scope.json"
+        if self.journal.exists() or self.journal.is_symlink():
+            raise ContainerError("existing scope evidence cannot be adopted or replaced")
+        self._record("unallocated")
+
+    def _record(self, state: str) -> None:
+        write_private_json(
+            self.journal,
+            {
+                "version": 1,
+                "state": state,
+                "name": self.name,
+                "token": self.token,
+                "engine_id": self.engine_id,
+                "container_id": self.container_id,
+                "image": self.settings.image,
+                "exit_code": self.exit_code,
+                "guest_arguments": self.guest_arguments,
+                "command_cleanup_uncertain": self._command_uncertain,
+                "seccomp_sha256": (
+                    hashlib.sha256(json.dumps(self.seccomp, sort_keys=True).encode()).hexdigest()
+                    if self.seccomp is not None
+                    else None
+                ),
+            },
+        )
+
+    def _run(self, *arguments: str, timeout: float = 10) -> tuple[int, bytes]:
+        environment = {
+            key: value for key, value in os.environ.items() if not key.startswith("DOCKER_")
+        }
+        process = subprocess.Popen(
+            (*self.prefix, *arguments),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=environment,
+            umask=0o077,
+        )
+        assert process.stdout is not None
+        selector: selectors.BaseSelector | None = None
+        try:
+            selector = selectors.DefaultSelector()
+            output = bytearray()
+            os.set_blocking(process.stdout.fileno(), False)
+            selector.register(process.stdout, selectors.EVENT_READ)
+            deadline = time.monotonic() + timeout
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ContainerError("container engine command timed out")
+                for _, _ in selector.select(min(remaining, 0.1)):
+                    chunk = os.read(process.stdout.fileno(), 65536)
+                    if not chunk:
+                        selector.unregister(process.stdout)
+                        break
+                    output.extend(chunk)
+                    if len(output) > MAX_REPLY:
+                        raise ContainerError("container engine reply exceeded limit")
+            return process.wait(timeout=max(0.001, deadline - time.monotonic())), bytes(output)
+        except BaseException:
+            try:
+                process.kill()  # This live, unreaped engine CLI only; never a container PID.
+                process.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                self._command_uncertain = True
+                self._failed_commands.append(process)
+            raise
+        finally:
+            process.stdout.close()
+            if selector is not None:
+                selector.close()
+
+    def _engine(self) -> None:
+        info = self.settings.socket.stat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid not in (0, os.getuid()):
+            raise ContainerError("engine endpoint is not a trusted local socket")
+        code, raw = self._run(
+            "info", "--format", "{{json .ID}} {{json .OSType}} {{json .CgroupVersion}}"
+        )
+        if code:
+            raise ContainerError("local container engine is unavailable")
+        try:
+            # Docker's three JSON strings contain no spaces in these fields.
+            values = [json.loads(part) for part in raw.decode().strip().split()]
+        except (ValueError, UnicodeError) as error:
+            raise ContainerError("invalid engine identity reply") from error
+        if (
+            len(values) != 3
+            or not isinstance(values[0], str)
+            or not values[0]
+            or values[1:] != ["linux", "2"]
+        ):
+            raise ContainerError("Linux cgroup v2 engine is required")
+        if self.engine_id is not None and values[0] != self.engine_id:
+            raise ContainerError("container engine identity changed")
+        self.engine_id = values[0]
+
+    def _inspect(self, identity: str) -> dict[str, object]:
+        code, raw = self._run("container", "inspect", identity)
+        if code:
+            raise ContainerError("owned container cannot be inspected")
+        try:
+            values = json.loads(raw)
+            item = values[0]
+            config = item["Config"]
+            if (
+                len(values) != 1
+                or config["Labels"].get("ai-orchestrator.owner") != self.token
+                or item["Image"] != self.settings.image
+                or item["Name"] != "/" + self.name
+                or not re.fullmatch(r"[0-9a-f]{64}", item["Id"])
+            ):
+                raise ValueError()
+            if self.container_id is not None and item["Id"] != self.container_id:
+                raise ValueError()
+            self.container_id = item["Id"]
+            return dict(item)
+        except (ValueError, KeyError, IndexError, TypeError) as error:
+            raise ContainerError("container ownership could not be verified") from error
+
+    def prepare(self, invocation: Invocation) -> Invocation:
+        if self.creation_attempted:
+            raise ContainerError("a scope can launch only once")
+        self._engine()
+        code, raw = self._run("image", "inspect", self.settings.image)
+        try:
+            image = json.loads(raw)[0]
+            if (
+                code
+                or image["Id"] != self.settings.image
+                or image["Os"] != "linux"
+                or image["Config"].get("Volumes")
+            ):
+                raise ValueError()
+        except (ValueError, KeyError, IndexError, TypeError) as error:
+            raise ContainerError(
+                "pinned Linux image is unavailable or declares implicit volumes"
+            ) from error
+        if not invocation.cwd.is_absolute() or "," in str(invocation.cwd):
+            raise ContainerError("invalid workspace mount")
+        if os.getuid() == 0:
+            raise ContainerError("container execution requires an unprivileged host owner")
+        helper = Path(__file__).with_name("_container_entry.py").resolve()
+        if "," in str(helper):
+            raise ContainerError("invalid guest helper mount")
+        arguments = [
+            "container",
+            "create",
+            "--pull=never",
+            "--name",
+            self.name,
+            "--cidfile",
+            str(self.directory / "container.id"),
+            "--label",
+            f"ai-orchestrator.owner={self.token}",
+            "--init",
+            "--interactive",
+            "--tty",
+            "--cgroupns=private",
+            "--cap-drop=ALL",
+            "--security-opt",
+            "no-new-privileges=true",
+            "--read-only",
+            "--restart=no",
+            "--network=bridge",
+            "--pids-limit=256",
+            "--memory=2g",
+            "--cpus=2",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            "--tmpfs",
+            "/tmp:rw,nosuid,nodev,size=268435456,mode=1777",
+            "--tmpfs",
+            f"/home/agent:rw,nosuid,nodev,size=268435456,mode=0700,uid={os.getuid()},gid={os.getgid()}",
+            "--workdir",
+            "/workspace",
+            "--env",
+            "HOME=/home/agent",
+            "--env",
+            "CODEX_HOME=/home/agent/.codex",
+            "--env",
+            "TERM=dumb",
+            "--env",
+            f"LINES={invocation.size.rows}",
+            "--env",
+            f"COLUMNS={invocation.size.columns}",
+            "--mount",
+            f"type=bind,src={invocation.cwd.resolve()},dst=/workspace",
+            "--mount",
+            f"type=bind,src={helper},dst=/opt/ai-orchestrator-entry.py,readonly",
+        ]
+        if self.settings.nested_sandbox:
+            self.seccomp = nested_policy()
+            policy_path = self.directory / "nested-seccomp.json"
+            write_private_json(policy_path, self.seccomp)
+            arguments.extend(("--security-opt", f"seccomp={policy_path}"))
+        if self.settings.credential_volume:
+            code, raw = self._run("volume", "inspect", self.settings.credential_volume)
+            try:
+                volume = json.loads(raw)[0]
+                if code or volume["Driver"] != "local" or volume.get("Options"):
+                    raise ValueError()
+            except (ValueError, KeyError, IndexError, TypeError) as error:
+                raise ContainerError(
+                    "explicit credential volume must exist without driver options"
+                ) from error
+            arguments.extend(
+                (
+                    "--mount",
+                    f"type=volume,src={self.settings.credential_volume},dst=/home/agent/.codex",
+                )
+            )
+        self.guest_arguments = (
+            self.settings.python_executable,
+            "-I",
+            "-B",
+            "/opt/ai-orchestrator-entry.py",
+            str(invocation.size.rows),
+            str(invocation.size.columns),
+            str(invocation.executable),
+            *invocation.arguments,
+        )
+        arguments.extend(
+            (
+                "--entrypoint",
+                self.guest_arguments[0],
+                self.settings.image,
+                *self.guest_arguments[1:],
+            )
+        )
+        self.creation_attempted = True
+        self._record("creating")  # No workload can start until identity/constraints are verified.
+        code, _ = self._run(*arguments)
+        if code:
+            raise ContainerError(
+                "container creation failed; cleanup must reconcile this live scope"
+            )
+        item = self._inspect(self.name)
+        host = item["HostConfig"]
+        config = item["Config"]
+        assert isinstance(host, dict) and isinstance(config, dict)
+        mounts = item["Mounts"]
+        assert isinstance(mounts, list)
+        if (
+            host["Privileged"]
+            or host["PidMode"]
+            or host["CgroupnsMode"] != "private"
+            or not host["ReadonlyRootfs"]
+            or host["CapDrop"] != ["ALL"]
+            or not host["Init"]
+            or host["RestartPolicy"]["Name"] != "no"
+            or "no-new-privileges=true" not in host["SecurityOpt"]
+            or config["User"] != f"{os.getuid()}:{os.getgid()}"
+            or host["PidsLimit"] != 256
+            or host["Memory"] != 2 * 1024**3
+            or host["NetworkMode"] != "bridge"
+            or len(mounts) != 2 + bool(self.settings.credential_volume)
+        ):
+            raise ContainerError("engine did not establish the required execution boundary")
+        if self.seccomp is not None:
+            actual = [
+                item.partition("=")[2]
+                for item in host["SecurityOpt"]
+                if item.startswith("seccomp=")
+            ]
+            if len(actual) != 1 or json.loads(actual[0]) != self.seccomp:
+                raise ContainerError("engine syscall filter differs from the reviewed profile")
+        expected = {
+            "/workspace": (str(invocation.cwd.resolve()), True),
+            "/opt/ai-orchestrator-entry.py": (str(helper), False),
+        }
+        bindings = [mount for mount in mounts if mount["Type"] == "bind"]
+        if len(bindings) != 2 or any(
+            (mount["Source"], mount["RW"]) != expected.get(mount["Destination"])
+            for mount in bindings
+        ):
+            raise ContainerError("unexpected host mount in execution scope")
+        volumes = [mount for mount in mounts if mount["Type"] == "volume"]
+        if self.settings.credential_volume and (
+            len(volumes) != 1
+            or volumes[0]["Name"] != self.settings.credential_volume
+            or volumes[0]["Destination"] != "/home/agent/.codex"
+        ):
+            raise ContainerError("unexpected credential mount")
+        self._record("created")
+        return Invocation(
+            self.executable,
+            (
+                *self.prefix[1:],
+                "container",
+                "start",
+                "--attach",
+                "--interactive",
+                str(self.container_id),
+            ),
+            invocation.cwd,
+            invocation.size,
+            environment=ENVIRONMENT,
+        )
+
+    def verify_version(self, expected: str, workspace: Path) -> None:
+        probe = ContainerScope(self.executable, self.settings, self.directory / "version-probe")
+        self._probes.append(probe)
+        try:
+            invocation = probe.prepare(
+                Invocation(Path(self.settings.client_executable), ("--version",), workspace)
+            )
+            command = tuple(
+                arg
+                for arg in invocation.arguments[len(probe.prefix) - 1 :]
+                if arg != "--interactive"
+            )
+            code, raw = probe._run(*command, timeout=10)
+            if code or raw.decode("utf-8").strip() != expected:
+                raise ContainerError("Linux client version does not match recorded compatibility")
+        finally:
+            if not probe.close():
+                raise ContainerError("version probe cleanup is unresolved")
+
+    def close(self) -> bool:
+        if self.removed:
+            return True
+        if not all(probe.close() for probe in self._probes):
+            return False
+        if not self.creation_attempted:
+            if self._command_uncertain:
+                self._record("unresolved")
+                return False
+            self.removed = True
+            self._record("unallocated")
+            return True
+        try:
+            self._engine()
+            # Discovery is permitted only for creation attempted by this live object.
+            if self.container_id is None:
+                code, raw = self._run(
+                    "container",
+                    "ls",
+                    "--all",
+                    "--no-trunc",
+                    "--filter",
+                    f"name=^/{self.name}$",
+                    "--format",
+                    "{{.ID}}",
+                )
+                if code:
+                    raise ContainerError("creation outcome is unknown")
+                if not raw.strip():
+                    if self._command_uncertain:
+                        raise ContainerError("engine command cleanup remains unresolved")
+                    self.removed = True
+                    self._record("removed")
+                    return True
+                self._inspect(self.name)
+            assert self.container_id is not None
+            item = self._inspect(self.container_id)
+            state = item["State"]
+            assert isinstance(state, dict)
+            if not state["Running"]:
+                self.exit_code = int(str(state["ExitCode"]))
+            else:
+                self._run("container", "stop", "--time", "1", self.container_id, timeout=5)
+                stopped = self._inspect(self.container_id)["State"]
+                if isinstance(stopped, dict) and not stopped["Running"]:
+                    self.exit_code = int(str(stopped["ExitCode"]))
+            self._run("container", "rm", "--force", self.container_id, timeout=5)
+            self._engine()
+            code, raw = self._run(
+                "container",
+                "ls",
+                "--all",
+                "--no-trunc",
+                "--filter",
+                f"id={self.container_id}",
+                "--format",
+                "{{.ID}}",
+            )
+            if code or raw.strip() or self._command_uncertain:
+                raise ContainerError("container removal or engine-command cleanup is unverified")
+            self.removed = True
+            self._record("removed")
+            return True
+        except (OSError, ValueError, ContainerError, subprocess.SubprocessError):
+            self._record("unresolved")
+            return False

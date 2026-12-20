@@ -10,7 +10,7 @@ from types import TracebackType
 
 from .paths import DataPaths, private_directory, require_private
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class UnsupportedSchema(ValueError):
@@ -47,8 +47,24 @@ def _check_version(connection: sqlite3.Connection) -> int:
 
 
 class Database:
-    def __init__(self, state_dir: Path) -> None:
+    def __init__(self, state_dir: Path, *, read_only: bool = False) -> None:
         self.state_dir = state_dir.absolute()
+        if read_only:
+            require_private(self.state_dir, directory=True)
+            self.paths = DataPaths(self.state_dir)
+            self.path = self.state_dir / "state.sqlite3"
+            require_private(self.path, directory=False)
+            self.connection = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
+            self.connection.row_factory = sqlite3.Row
+            self._savepoint = 0
+            try:
+                if _check_version(self.connection) == 0:
+                    raise UnsupportedSchema("history database has not been initialized")
+                self.connection.execute("PRAGMA query_only=ON")
+            except BaseException:
+                self.connection.close()
+                raise
+            return
         private_directory(self.state_dir)
         self.paths = DataPaths(self.state_dir)
         self.path = self.state_dir / "state.sqlite3"
@@ -61,11 +77,11 @@ class Database:
         require_private(self.path, directory=False)
         # Reject a future schema before opening a writable connection or
         # issuing journal settings/migrations. Do not chmod existing data.
-        read_only = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
+        probe_connection = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
         try:
-            _check_version(read_only)
+            _check_version(probe_connection)
         finally:
-            read_only.close()
+            probe_connection.close()
         self.connection = sqlite3.connect(self.path, isolation_level=None, timeout=5)
         self.connection.row_factory = sqlite3.Row
         self._savepoint = 0
@@ -75,9 +91,17 @@ class Database:
                 raise RuntimeError("SQLite foreign keys could not be enabled")
             # Serializes competing initializers and rechecks under the write lock.
             with self.transaction():
-                if _check_version(self.connection) == 0:
+                current = _check_version(self.connection)
+                for version in range(current + 1, SCHEMA_VERSION + 1):
+                    migration = (
+                        _initial_migration()
+                        if version == 1
+                        else files("ai_orchestrator.storage")
+                        .joinpath("migrations/002_supervisor.sql")
+                        .read_text("utf-8")
+                    )
                     statement = ""
-                    for line in _initial_migration().splitlines(keepends=True):
+                    for line in migration.splitlines(keepends=True):
                         statement += line
                         if sqlite3.complete_statement(statement):
                             self.connection.execute(statement)
@@ -87,9 +111,9 @@ class Database:
                     self.connection.execute(
                         "INSERT INTO schema_migrations(version, applied_at) "
                         "VALUES (?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
-                        (SCHEMA_VERSION,),
+                        (version,),
                     )
-                    self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                    self.connection.execute(f"PRAGMA user_version={version}")
         except BaseException:
             self.connection.close()
             raise

@@ -58,13 +58,20 @@ def wait_forever() -> NoReturn:
         signal.pause()
 
 
-def run(scenario: str, artifact_dir: Path, children: list[subprocess.Popen[bytes]]) -> int:
+def run(
+    scenario: str,
+    artifact_dir: Path,
+    children: list[subprocess.Popen[bytes]],
+    initial_task: str | None = None,
+    automatic_output: bool = False,
+    final_message: Path | None = None,
+) -> int:
     if scenario == "startup-failure":
         emit("startup_failed", submitted=False)
         return 17
 
     emit("ready", scenario=scenario)
-    task = command("TASK")
+    task = command("TASK") if initial_task is None else initial_task
     emit("submitted")
 
     if scenario == "abrupt-exit":
@@ -103,12 +110,14 @@ def run(scenario: str, artifact_dir: Path, children: list[subprocess.Popen[bytes
             emit("output_chunk", size=len(chunk))
             sys.stdout.buffer.write(chunk)
             sys.stdout.buffer.flush()
-            command("ACK")
+            if not automatic_output:
+                command("ACK")
     if scenario == "output-burst":
         emit("output_chunk", size=len(BURST))
         sys.stdout.buffer.write(BURST)
         sys.stdout.buffer.flush()
-        command("ACK")
+        if not automatic_output:
+            command("ACK")
 
     artifact_dir.mkdir(parents=True, exist_ok=True)
     artifact = artifact_dir / "result.txt"
@@ -121,6 +130,12 @@ def run(scenario: str, artifact_dir: Path, children: list[subprocess.Popen[bytes
         emit("answer", text='Example: {"event": "completed"}')
         emit("awaiting_continue")
         command("CONTINUE")
+    if final_message is not None:
+        if not final_message.resolve().is_relative_to(artifact_dir.resolve()):
+            raise ValueError("final message must be inside the artifact directory")
+        final_message.write_text(
+            "Fixture completed; inspect the result artifact.\n", encoding="utf-8"
+        )
     emit("completed")
     if scenario == "persistent":
         emit("idle")
@@ -134,6 +149,9 @@ def main() -> int:
     parser.add_argument("--scenario", required=True, choices=SCENARIOS)
     parser.add_argument("--artifact-dir", required=True, type=Path)
     parser.add_argument("--timeout", type=int, default=30)
+    parser.add_argument("--initial-task")
+    parser.add_argument("--automatic-output", action="store_true")
+    parser.add_argument("--final-message", type=Path)
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
@@ -157,7 +175,14 @@ def main() -> int:
     signal.alarm(args.timeout)
     children: list[subprocess.Popen[bytes]] = []
     try:
-        return run(args.scenario, args.artifact_dir.resolve(), children)
+        return run(
+            args.scenario,
+            args.artifact_dir.resolve(),
+            children,
+            args.initial_task,
+            args.automatic_output,
+            args.final_message,
+        )
     except Cancelled:
         emit("cancelled")
         return 130

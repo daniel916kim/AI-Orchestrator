@@ -13,7 +13,7 @@ and working drafts can remain in the local `plans/` directory.
 
 ## Current implementation
 
-The application CLI currently supports help and version output. Development
+The application CLI supports run and supervisor commands through private IPC. Development
 scripts provide a PTY harness and an opt-in real Codex compatibility probe. A
 deterministic fake client and automated tests exercise terminal behavior and
 process lifecycle scenarios.
@@ -22,9 +22,77 @@ Typed domain records, lifecycle/acceptance rules, normalized event schemas,
 execution/adapter protocols, configuration, and SQLite storage are implemented.
 The shared POSIX PTY transport and owned-process helpers are also implemented;
 the spike console and integrated fixture checks use that same implementation.
-Production execution backends, real client adapters, the supervisor, and
-scheduling are still to be implemented. The development harness cancels
-its client when it closes; it does not provide background execution or reconnect.
+The detached supervisor is implemented; dependency scheduling remains future work.
+The development harness still cancels its client when it closes; background
+execution and reconnect use the supervisor service.
+
+Phase 2 now has an evidence-bound Codex exec preflight in
+`adapters/codex_profile.py`. It validates policy/capability requirements and the
+actual executable version before preparing the fixed invocation. Configuration
+cannot enable unobserved capabilities. Invocations carry explicit environment
+overrides through the shared transport; the tested exec profile selects
+`TERM=dumb`. Native forced cleanup remains unknown and required by default.
+The separate Linux profile registers one verified image/version and requires an
+independently owned container boundary for tool cleanup. See the
+[preflight development notes](../DEVELOPMENT.md#phase-2-codex-execution-preflight).
+
+Single-task specification parsing and isolated workspace preparation are also
+implemented in `orchestration/submission.py` and `orchestration/workspaces.py`.
+Preparation validates the requested profile, creates a uniquely branched workspace
+from a recorded commit (linked worktree for native clients, independent Git
+repository for container clients), composes a focused brief, and persists fresh execution
+records in one transaction. Source working changes are excluded and preserved.
+Private specification/setup metadata lives beside the worktree; failed setup
+has no runnable database records and retains nonempty workspaces for inspection.
+No client or project check is launched. The forced-cleanup requirement remains
+enabled by default and blocks unsupported configurations before allocation.
+See [task preparation](../DEVELOPMENT.md#single-task-specifications-and-workspace-preparation).
+
+`adapters/codex.py` implements the incremental Codex exec adapter. It prepares
+invocations through preflight and interprets bounded JSONL streams into typed
+client observations. It validates session/turn/item ordering and command outcomes,
+preserves reported usage, and confirms a turn only after a valid marker and EOF.
+Failed commands remain independent failure evidence, and malformed/unknown
+protocol data cannot become success. Raw terminal output remains in transport
+transcripts. The adapter does not modify persistence, run checks, or accept tasks;
+the backend requires process exit while the separate result validator verifies
+artifacts/checks. See [stream interpretation](../DEVELOPMENT.md#codex-exec-stream-adapter).
+
+`orchestration/backend.py` now connects those contracts through one dedicated
+PTY/adapter/SQLite owner thread per execution, with one active execution admitted
+at a time. It persists lifecycle changes before event replay, accounts for active
+time, handles acknowledged input delivery, and separates cancellation requests
+from verified cleanup. Event consumers replay bounded pages from SQLite without
+per-subscriber output queues. Unknown cleanup or missing finalization evidence
+blocks replacement even through a new backend instance. Healthy execution results
+remain unaccepted until independent validation; the backend does not mark tasks
+successful; supervisor detach/reconnect lives in the service. See the
+[backend reference](../DEVELOPMENT.md#asynchronous-execution-backend).
+
+`orchestration/validation.py` performs independent artifact/content verification,
+authorized bounded project checks, and final transactional acceptance. Prepared
+specifications are bound to immutable task metadata; final-message text cannot
+add commands or claim verification. The production check runner is a verified
+read-only, single-process macOS sandbox with no unrestricted fallback. Review
+metadata includes a binary patch, untracked inventory, source base/branch,
+artifact/check evidence, and limitations. Once-only validation reservations
+prevent duplicate checks after interruption. See
+[result validation](../DEVELOPMENT.md#result-validation-and-review) and
+[check policy evidence](CHECK_EXECUTION.md).
+
+`orchestration/supervisor.py` owns one detached service per state directory with
+an OS-held lock, private Unix-domain IPC, bounded readiness, and durable start
+request deduplication (forward SQLite migration 002). It coordinates preparation,
+execution, and independent validation. Event subscribers replay committed rows
+by cursor without an in-memory handoff. Disconnect releases input claims while
+execution continues; shutdown waits for owned cleanup or refuses to exit.
+Lost-owner nonterminal records block fresh work pending manual reconciliation.
+Step 7 exposes run submission/history/attachment/cancellation and supervisor
+lifecycle through `cli.py`. Read-only SQLite snapshots support offline history
+without initializing/migrating state. Attachment escapes terminal output and uses
+connection-owned, capability-gated input only when explicitly enabled; Ctrl-C
+detaches. See [command behavior](../DEVELOPMENT.md#run-commands-and-controlled-attachment)
+and [the protocol](SUPERVISOR_IPC.md).
 
 Phase 1's six foundation steps are complete. Integration checks run a fixture
 adapter through the shared transport, persist lifecycle/input events, verify
@@ -37,15 +105,30 @@ build/configuration. It also established two limits that later components must
 preserve: live human approval is unavailable in that exec configuration, and
 tool processes can create sessions outside the PTY's process group. Graceful
 cancellation succeeded in the observed case; forced cleanup of arbitrary tool
-processes is unresolved. The compatibility report contains the evidence and
-version-specific details.
+processes remains unresolved for the native profile. The container boundary now
+has separate real forced-death evidence. The compatibility report contains the
+historical native evidence and version-specific details.
+
+Step 8 has a [real acceptance procedure](CLI_ACCEPTANCE.md), private disposable
+fixtures, and a production-CLI rejection audit. Real coding/detach/cancellation
+acceptance passed for the registered Linux container profile on the tested macOS
+host. Phase 2 is complete for that configuration; Phase 3 concurrency and
+integration are the next implementation work. Exact prepared invocation
+metadata is retained privately before spawn and must be correlated with durable
+launch evidence; preparation does not imply submission or acceptance.
+
+The selected [container boundary](PROCESS_CONTAINMENT.md) adds per-attempt Linux
+process ownership independent of the PTY attachment. Cleanup verifies full
+container removal on the same local engine; failed verification blocks new work.
+Client protocol support remains separate: the exact Linux Codex image/version gate
+registers only the observed image/version; native macOS cleanup remains unknown.
 
 ## Scope and defaults
 
 | Area | Decision and reason |
 |---|---|
-| Runtime | Python 3.12+ with type annotations; the target engine uses asynchronous I/O for concurrency. The shared transport currently exposes a synchronous pump that future backends must integrate with their event loop. |
-| Platforms | macOS first; verify Linux before the first release. Native Windows support is deferred. |
+| Runtime | Python 3.12+ with type annotations; async handles use a dedicated owner thread for the synchronous PTY transport and a separate SQLite connection per execution. |
+| Platforms | Verified macOS host with the registered Linux container client. Native Linux host check isolation and Windows support require separate work. |
 | Deployment | Local, single-user operation with one execution owner per state directory. Distributed or shared execution is deferred. |
 | Interface | CLI first, separate from the engine so scheduling does not depend on a terminal UI. |
 | Client connection | Owned PTYs, with client-specific structured output when verified under that transport. Clients manage their own authentication and service connections. |
@@ -307,12 +390,12 @@ both be established before declaring a workflow supported.
 
 ## Validation and evolution
 
-Phase 2 must implement the actual Codex adapter/backend and background supervisor,
-CLI detach/reconnect, durable execution/input handling, and isolated editing.
-Live input for the tested Codex exec mode is unavailable, and forced cleanup of
-tool sessions outside the owned group must be resolved or explicitly blocked.
-Linux, resume, and additional permission policies need separate compatibility
-evidence. See [the client handoff](CODEX_COMPATIBILITY.md#phase-2-handoff).
+Phase 2 Step 8 passed real-client acceptance through the run CLI, background
+supervisor, adapter/backend, result validation and isolated preparation for the
+registered Linux container profile on macOS. See [the acceptance evidence](CLI_ACCEPTANCE.md).
+Live Codex input, resume, native out-of-group cleanup and additional permission
+policies remain unsupported or blocked. Other Linux images/versions and other
+host check runners require separate compatibility evidence. See [the client handoff](CODEX_COMPATIBILITY.md#phase-2-handoff).
 
 Use deterministic fake clients for repeatable lifecycle, output, input, and
 cancellation checks. Keep real-client compatibility probes opt-in, versioned,

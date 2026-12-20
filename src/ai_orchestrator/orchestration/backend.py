@@ -1,0 +1,1023 @@
+"""Asynchronous handles backed by one PTY/adapter/SQLite owner thread per execution."""
+
+import asyncio
+import concurrent.futures
+import queue
+import threading
+import time
+from collections import deque
+from collections.abc import AsyncGenerator, Callable
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from ai_orchestrator.adapters.base import ClientAdapter, validate_adapter_observations
+from ai_orchestrator.adapters.codex import CodexAdapter
+from ai_orchestrator.adapters.codex_linux import LinuxCodexAdapter
+from ai_orchestrator.config import ConfigurationError
+from ai_orchestrator.domain import validation as v
+from ai_orchestrator.domain.events import (
+    ArtifactRecorded,
+    CleanupObserved,
+    ClientFailureObserved,
+    ClientSessionObserved,
+    CompletionObserved,
+    Diagnostic,
+    Event,
+    EventScope,
+    EventSource,
+    ExecutionTimingObserved,
+    InputAcknowledged,
+    InputRequested,
+    Observation,
+    OutputRecorded,
+    Payload,
+    SubmissionObserved,
+    UsageReported,
+)
+from ai_orchestrator.domain.models import (
+    Attempt,
+    AttemptRef,
+    AttemptResult,
+    Failure,
+    InputKind,
+    InputRequest,
+    InputStatus,
+    Support,
+    UnsupportedCapability,
+    Usage,
+)
+from ai_orchestrator.domain.states import (
+    AttemptState,
+    CompletionState,
+    ProcessState,
+    RunState,
+    SubmissionState,
+    TaskState,
+)
+from ai_orchestrator.domain.timing import ActiveClock
+from ai_orchestrator.execution import ExecutionRequest, UserInput
+from ai_orchestrator.storage.database import Database
+from ai_orchestrator.storage.repositories import Store
+from ai_orchestrator.transport.container import ContainerScope
+from ai_orchestrator.transport.pty import PtyConfig, PtyTransport
+
+from .submission import SpecificationError, TaskSpec
+from .workspaces import write_private_json
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+class BackendError(RuntimeError):
+    """Execution/control failed, without embedding task input or client output."""
+
+
+class BackendBusy(BackendError):
+    """Capacity is occupied, or prior execution/cleanup is unresolved."""
+
+
+@dataclass(frozen=True, slots=True)
+class BackendOptions:
+    startup_seconds: float = 15
+    input_ack_seconds: float = 5
+    io_seconds: float = 1
+    grace_seconds: float = 1.5
+    poll_seconds: float = 0.02
+    max_pending_observations: int = 256
+    max_client_events: int = 4096
+    command_capacity: int = 8
+
+    def __post_init__(self) -> None:
+        for name in (
+            "startup_seconds",
+            "input_ack_seconds",
+            "io_seconds",
+            "grace_seconds",
+            "poll_seconds",
+        ):
+            value = getattr(self, name)
+            v.number(value, name)
+            if value <= 0:
+                raise ValueError("backend deadlines must be positive")
+        for name in ("max_pending_observations", "max_client_events", "command_capacity"):
+            v.integer(getattr(self, name), name, minimum=1)
+
+
+@dataclass(slots=True)
+class _Input:
+    response: UserInput
+    future: concurrent.futures.Future[None]
+    deadline: float = 0
+
+
+class PtyExecutionHandle:
+    """Replay committed events without allocating a per-subscriber output queue."""
+
+    def __init__(self, backend: "PtyExecutionBackend", request: ExecutionRequest) -> None:
+        self.backend = backend
+        self.request = request
+        self._loop = asyncio.get_running_loop()
+        self._changed = asyncio.Event()
+        self._notice_pending = threading.Event()
+        self._done = threading.Event()
+        self._cancel = threading.Event()
+        self._control_lock = threading.Lock()
+        self._sealed = False
+        self._reason = "Cancellation requested"
+        self._cancel_ack: concurrent.futures.Future[None] = concurrent.futures.Future()
+        self._result: concurrent.futures.Future[AttemptResult] = concurrent.futures.Future()
+        self._commands: queue.Queue[_Input] = queue.Queue(backend.options.command_capacity)
+        self.cleanup_confirmed = False
+        self._thread = threading.Thread(target=_Worker(self).run, name=f"pty-{self.session_id}")
+
+    @property
+    def owner(self) -> AttemptRef:
+        return self.request.attempt.owner
+
+    @property
+    def session_id(self) -> UUID:
+        return self.request.session.id
+
+    def _check_loop(self) -> None:
+        if asyncio.get_running_loop() is not self._loop:
+            raise BackendError("execution handle belongs to another event loop")
+
+    def _notify(self) -> None:
+        if self._notice_pending.is_set():
+            return
+        self._notice_pending.set()
+
+        def deliver() -> None:
+            self._notice_pending.clear()
+            self._changed.set()
+
+        try:
+            self._loop.call_soon_threadsafe(deliver)
+        except RuntimeError:
+            self._notice_pending.clear()  # A closed observer loop does not stop execution.
+
+    def _seal(self) -> None:
+        with self._control_lock:
+            self._sealed = True
+
+    async def events(self, *, after_event_id: int = 0) -> AsyncGenerator[Event, None]:
+        self._check_loop()
+        v.integer(after_event_id, "event cursor", minimum=0)
+        cursor = after_event_id
+        while True:
+            self._changed.clear()
+            batch = self.backend.store.events.list(
+                self.owner.run_id,
+                attempt_id=self.owner.attempt_id,
+                after_id=cursor,
+                limit=128,
+            )
+            if batch:
+                for event in batch:
+                    cursor = event.id
+                    yield event
+                continue
+            if self._done.is_set():
+                return
+            await self._changed.wait()
+
+    async def claim_input(self, request_id: UUID, owner_id: UUID) -> InputRequest:
+        self._check_loop()
+        request = self.backend.store.inputs.get(request_id)
+        if request.owner != self.owner or self._done.is_set():
+            raise ValueError("input request does not belong to this live attempt")
+        claimed = self.backend.store.inputs.claim(request_id, owner_id, at=_now())
+        self._notify()
+        return claimed
+
+    async def submit_input(self, response: UserInput) -> None:
+        self._check_loop()
+        if not isinstance(response, UserInput) or response.owner != self.owner:
+            raise ValueError("input response belongs to another attempt")
+        try:
+            if len(response.content) > 4096 or len(response.content.encode("utf-8")) > 4096:
+                raise ValueError("input response exceeds the bounded input size")
+        except UnicodeError:
+            raise ValueError("input response must be valid UTF-8") from None
+        command = _Input(response, concurrent.futures.Future())
+        with self._control_lock:
+            if self._sealed or self._cancel.is_set():
+                raise BackendError("execution no longer accepts input")
+            try:
+                self._commands.put_nowait(command)
+            except queue.Full:
+                raise BackendBusy("input command queue is full") from None
+        await asyncio.shield(asyncio.wrap_future(command.future))
+
+    async def cancel(self, reason: str) -> None:
+        self._check_loop()
+        v.text(reason, "cancellation reason")
+        if len(reason) > 1024:
+            raise ValueError("cancellation reason is too long")
+        try:
+            reason.encode("utf-8")
+        except UnicodeError:
+            raise ValueError("cancellation reason must be valid UTF-8") from None
+        with self._control_lock:
+            if self._sealed:
+                return  # Execution already crossed its final commit boundary.
+            if not self._cancel.is_set():
+                self._reason = reason
+                self._cancel.set()
+        await asyncio.shield(asyncio.wrap_future(self._cancel_ack))
+
+    async def collect_result(self) -> AttemptResult:
+        self._check_loop()
+        return await asyncio.shield(asyncio.wrap_future(self._result))
+
+
+def _codex_adapter(request: ExecutionRequest) -> ClientAdapter:
+    metadata = request.workspace.path.parent / "metadata"
+    if metadata.is_symlink() or (metadata / "spec.json").is_symlink():
+        raise BackendError("prepared task metadata cannot use symlinks")
+    specification = TaskSpec.load(metadata / "spec.json")
+    if (
+        request.task.specification_digest is not None
+        and specification.fingerprint() != request.task.specification_digest
+    ):
+        raise BackendError("prepared task specification changed after authorization")
+    if (
+        specification.client_profile != request.profile.name
+        or specification.artifact_paths != request.task.criteria.artifact_paths
+        or tuple(check.name for check in specification.checks) != request.task.criteria.check_names
+    ):
+        raise BackendError("prepared task specification does not match execution records")
+    if request.profile.container is not None:
+        return LinuxCodexAdapter(specification.requirements)
+    return CodexAdapter(specification.requirements)
+
+
+class PtyExecutionBackend:
+    """One active execution; a future supervisor supplies state-directory ownership.
+
+    store belongs to the caller's event-loop thread. Each worker opens its own
+    Database and owns all adapter/transport access. Injected adapter factories
+    are trusted implementation/test dependencies, never task-supplied code.
+    """
+
+    def __init__(
+        self,
+        store: Store,
+        *,
+        options: BackendOptions | None = None,
+        adapter_factory: Callable[[ExecutionRequest], ClientAdapter] = _codex_adapter,
+        boundary_factory: Callable[[ExecutionRequest, Store], ContainerScope] | None = None,
+    ) -> None:
+        self.store = store
+        self.options = options or BackendOptions()
+        self.adapter_factory = adapter_factory
+        self.boundary_factory = boundary_factory
+        self._active: PtyExecutionHandle | None = None
+
+    def require_capacity(self) -> None:
+        """Check admission before workspace allocation under supervisor ownership."""
+        self._require_capacity()
+
+    def _require_capacity(self) -> None:
+        if self._active is not None:
+            if not self._active._done.is_set() or not self._active.cleanup_confirmed:
+                raise BackendBusy("execution or cleanup is unresolved")
+            self._active = None
+        if self.store.db.connection.execute(
+            "SELECT 1 FROM events s WHERE s.kind='validation_started' AND NOT EXISTS "
+            "(SELECT 1 FROM events f WHERE f.attempt_id=s.attempt_id "
+            "AND f.kind='validation_finished') LIMIT 1"
+        ).fetchone():
+            raise BackendBusy("validation is active or needs explicit reconciliation")
+        if self.store.db.connection.execute(
+            "SELECT 1 FROM sessions s WHERE state IN ('starting','running') OR "
+            "(state!='created' AND NOT EXISTS (SELECT 1 FROM events e "
+            "WHERE e.attempt_id=s.attempt_id AND e.kind='cleanup_observed')) LIMIT 1"
+        ).fetchone():
+            raise BackendBusy("persisted execution needs explicit reconciliation")
+        rows = self.store.db.connection.execute(
+            "SELECT id,run_id,attempt_id FROM events WHERE kind='cleanup_observed' AND id IN "
+            "(SELECT max(id) FROM events WHERE kind='cleanup_observed' GROUP BY attempt_id)"
+        )
+        for row in rows:
+            event = self.store.events.list(
+                UUID(row["run_id"]),
+                attempt_id=UUID(row["attempt_id"]),
+                after_id=int(row["id"]) - 1,
+                limit=1,
+            )[0]
+            if not isinstance(event.payload, CleanupObserved) or not event.payload.confirmed:
+                raise BackendBusy("persisted cleanup uncertainty blocks replacement execution")
+
+    async def start(self, request: ExecutionRequest) -> PtyExecutionHandle:
+        asyncio.get_running_loop()
+        if self.store.db.connection.in_transaction:
+            raise BackendError("cannot start execution inside an outer transaction")
+        with self.store.db.transaction():
+            self._require_capacity()
+            for repository, record in (
+                (self.store.tasks, request.task),
+                (self.store.attempts, request.attempt),
+                (self.store.workspaces, request.workspace),
+                (self.store.sessions, request.session),
+                (self.store.profiles, request.profile),
+            ):
+                identifier = record.owner.attempt_id if isinstance(record, Attempt) else record.id
+                if repository.get(identifier) != record:
+                    raise BackendError("execution request differs from durable records")
+            workspace_root = request.workspace.path.resolve()
+            if (
+                request.task.dependencies
+                or not request.workspace.path.is_dir()
+                or request.workspace.path.is_symlink()
+                or workspace_root == self.store.db.paths.root
+                or not workspace_root.is_relative_to(self.store.db.paths.root)
+            ):
+                raise BackendError("backend requires one prepared task and an existing workspace")
+            run = self.store.runs.get(request.task.run_id)
+            if run.state is not RunState.PENDING:
+                raise BackendError("run must be fresh")
+            now = _now()
+            self.store.runs.transition(run, RunState.RUNNING, at=now)
+            self.store.tasks.transition(request.task, TaskState.RUNNING, at=now)
+            self.store.attempts.update(
+                request.attempt, request.attempt.transition(AttemptState.STARTING), at=now
+            )
+            self.store.sessions.update(
+                request.session, request.session.transition(ProcessState.STARTING), at=now
+            )
+        handle = PtyExecutionHandle(self, request)
+        self._active = handle
+        try:
+            handle._thread.start()
+        except BaseException:
+            try:
+                with self.store.db.transaction():
+                    now = _now()
+                    result = AttemptResult(
+                        handle.owner,
+                        SubmissionState.NOT_SUBMITTED,
+                        CompletionState.NOT_OBSERVED,
+                        ProcessState.LOST,
+                        failure=Failure(
+                            "owner_start_failed", "Execution owner could not start.", False
+                        ),
+                    )
+                    attempt = self.store.attempts.get(handle.owner.attempt_id)
+                    session = self.store.sessions.get(handle.session_id)
+                    task = self.store.tasks.get(handle.owner.task_id)
+                    run = self.store.runs.get(handle.owner.run_id)
+                    self.store.sessions.update(
+                        session, session.transition(ProcessState.LOST), at=now
+                    )
+                    self.store.attempts.update(
+                        attempt,
+                        replace(attempt.transition(AttemptState.FAILED), result=result),
+                        at=now,
+                    )
+                    self.store.tasks.transition(task, TaskState.FAILED, at=now)
+                    self.store.runs.transition(run, RunState.FAILED, at=now)
+                    self.store.events.append(
+                        Observation(
+                            EventScope.for_attempt(handle.owner, handle.session_id),
+                            CleanupObserved(True, True, True),
+                            now,
+                            EventSource.ENGINE,
+                        )
+                    )
+                handle.cleanup_confirmed = True
+                handle._result.set_result(result)
+                self._active = None
+            finally:
+                if not handle._result.done():
+                    handle._result.set_exception(
+                        BackendError("owner startup could not be finalized")
+                    )
+                handle._done.set()
+                handle._seal()
+            raise BackendError("could not start execution owner") from None
+        return handle
+
+    async def aclose(self) -> None:
+        if self._active is not None:
+            handle = self._active
+            try:
+                if not handle._done.is_set():
+                    await handle.cancel("Execution backend shutdown")
+                await handle.collect_result()
+            finally:
+                if handle._thread.ident is not None:
+                    await asyncio.to_thread(handle._thread.join)
+
+
+class _Abort(Exception):
+    def __init__(self, code: str) -> None:
+        self.code = code
+
+
+class _Worker:
+    def __init__(self, handle: PtyExecutionHandle) -> None:
+        self.handle = handle
+        self.request = handle.request
+        self.options = handle.backend.options
+        self.adapter: ClientAdapter | None = None
+        self.transport: PtyTransport | None = None
+        self.boundary: ContainerScope | None = None
+        self.boundary_closed = False
+        self.pending: deque[Observation] = deque()
+        self.adapter_broken = False
+        self.callback_error = False
+        self.prepared = False
+        self.spawn_attempted = False
+        self.terminal = False
+        self.aborting = False
+        self.client_events = 0
+        self.usage = Usage()
+        self.failure: Failure | None = None
+        self.inflight: _Input | None = None
+        self.cleanup_owner = uuid4()
+        self.output_offset = 0
+        self.output_truncated = False
+        self.output_events = 0
+        self.last_output = time.monotonic()
+        self.last_timing = time.monotonic()
+        self.timing_events = 0
+
+    def run(self) -> None:
+        result: AttemptResult | None = None
+        try:
+            with Database(self.handle.backend.store.db.state_dir) as database:
+                self.store = Store(database)
+                self.attempt = self.store.attempts.get(self.handle.owner.attempt_id)
+                self.task = self.store.tasks.get(self.handle.owner.task_id)
+                self.session = self.store.sessions.get(self.handle.session_id)
+                self.run_record = self.store.runs.get(self.handle.owner.run_id)
+                self.clock = ActiveClock.start(self.handle.owner, time.monotonic())
+                try:
+                    self._execute()
+                except Exception as error:
+                    code = error.code if isinstance(error, _Abort) else "execution_error"
+                    message = "Execution stopped; inspect private history."
+                    if isinstance(
+                        error, (ConfigurationError, SpecificationError, UnsupportedCapability)
+                    ) or (isinstance(error, BackendError) and not self.spawn_attempted):
+                        code, message = "preflight_rejected", str(error)
+                    self.aborting = True
+                    self._reload()
+                    self.failure = self.failure or Failure(code, message, self.spawn_attempted)
+                result = self._finish()
+        except BaseException:
+            # Persistence/adapter faults must not leave PTYs owned by a dead worker.
+            self.adapter_broken = True
+            if self.transport is not None:
+                try:
+                    self.transport.close()
+                except BaseException:
+                    pass
+            if self.boundary is not None:
+                try:
+                    self.boundary.close()
+                except BaseException:
+                    pass
+            self.handle.cleanup_confirmed = False
+        finally:
+            self.handle._seal()
+            self._reject_inputs()
+            if not self.handle._cancel_ack.done():
+                self.handle._cancel_ack.set_exception(
+                    BackendError("execution ended before cancellation acknowledgement")
+                )
+            self.handle._done.set()
+            if result is None:
+                self.handle._result.set_exception(
+                    BackendError("execution finalization failed; replacement execution is blocked")
+                )
+            else:
+                self.handle._result.set_result(result)
+            self.handle._notify()
+
+    def _reload(self) -> None:
+        self.attempt = self.store.attempts.get(self.handle.owner.attempt_id)
+        self.task = self.store.tasks.get(self.handle.owner.task_id)
+        self.session = self.store.sessions.get(self.handle.session_id)
+        self.run_record = self.store.runs.get(self.handle.owner.run_id)
+
+    def _observe(self, payload: Payload) -> None:
+        self.store.events.append(
+            Observation(
+                EventScope.for_attempt(self.handle.owner, self.handle.session_id),
+                payload,
+                _now(),
+                EventSource.ENGINE,
+            )
+        )
+
+    def _update_attempt(self, current: Attempt) -> None:
+        if current != self.attempt:
+            self.store.attempts.update(self.attempt, current, at=_now())
+            self.attempt = current
+
+    def _timing(self) -> None:
+        self._observe(
+            ExecutionTimingObserved(
+                self.clock.seconds(time.monotonic()),
+                self.clock.waiting_request_id,
+                self.clock.stopped,
+            )
+        )
+        self.last_timing = time.monotonic()
+        self.timing_events += 1
+
+    def _receive(self, data: bytes) -> None:
+        if self.adapter_broken:
+            return
+        assert self.adapter is not None
+        try:
+            observations = self.adapter.feed(data, observed_at=_now())
+            self._enqueue(observations)
+        except Exception:
+            self.adapter_broken = True
+            self.callback_error = True
+            self.pending.clear()
+
+    def _enqueue(self, observations: tuple[Observation, ...]) -> None:
+        validate_adapter_observations(self.request, observations)
+        if len(observations) + len(self.pending) > self.options.max_pending_observations:
+            raise BackendError("adapter observation buffer exceeded")
+        self.pending.extend(observations)
+
+    def _execute(self) -> None:
+        self._timing()
+        container = self.request.profile.container
+        if container is not None:
+            factory = self.handle.backend.boundary_factory
+            self.boundary = (
+                factory(self.request, self.store)
+                if factory is not None
+                else ContainerScope(
+                    self.request.profile.executable,
+                    container,
+                    self.store.db.paths.directory("containers") / str(self.handle.session_id),
+                )
+            )
+        self.adapter = self.handle.backend.adapter_factory(self.request)
+        invocation = self.adapter.prepare(self.request)
+        self.prepared = True
+        if (
+            invocation.cwd.resolve() != self.request.workspace.path.resolve()
+            or (invocation.executable if container is not None else invocation.executable.resolve())
+            != (
+                Path(container.client_executable)
+                if container is not None
+                else self.request.profile.executable.resolve()
+            )
+            or invocation.size != self.request.session.size
+        ):
+            raise BackendError(
+                "adapter invocation does not match the requested client/workspace/session"
+            )
+        if not invocation.requires_process_exit:
+            raise BackendError("initial backend requires one-shot process exit")
+        if self.clock.seconds(time.monotonic()) >= self.options.startup_seconds:
+            raise _Abort("startup_deadline")
+        if self.boundary is not None:
+            self.boundary.verify_version(self.request.client_version, self.request.workspace.path)
+            invocation = self.boundary.prepare(invocation)
+            if self.clock.seconds(time.monotonic()) >= self.options.startup_seconds:
+                raise _Abort("startup_deadline")
+        evidence = self.store.db.paths.directory("invocations") / f"{self.handle.session_id}.json"
+        if evidence.exists() or evidence.is_symlink():
+            raise BackendError("existing invocation evidence cannot be replaced")
+        write_private_json(
+            evidence,
+            {
+                "version": 1,
+                "phase": "prepared_before_spawn",
+                "run_id": str(self.handle.owner.run_id),
+                "attempt_id": str(self.handle.owner.attempt_id),
+                "session_id": str(self.handle.session_id),
+                "profile_id": str(self.request.profile.id),
+                "profile_version": self.request.client_version,
+                "executable": str(invocation.executable),
+                "arguments": invocation.arguments,
+                "cwd": str(invocation.cwd),
+                "rows": invocation.size.rows,
+                "columns": invocation.size.columns,
+                "environment_overrides": dict(invocation.environment),
+                "requires_process_exit": invocation.requires_process_exit,
+            },
+        )
+        output = self.store.db.paths.directory("transcripts") / str(self.handle.session_id)
+        config = PtyConfig.from_invocation(
+            invocation,
+            output,
+            timeout=self.options.startup_seconds,
+            grace=self.options.grace_seconds,
+            transcript_cap=self.run_record.limits.transcript_bytes_per_session,
+        )
+        self.transport = PtyTransport(config, on_output=self._receive)
+        if self.handle._cancel.is_set():
+            raise _Abort("cancelled")
+        self._update_attempt(replace(self.attempt, submission=SubmissionState.UNKNOWN))
+        self.handle._notify()
+        self.spawn_attempted = True
+        self.transport.__enter__()
+        while self.transport.returncode is None and not self.transport.launch_failed:
+            changes_before = self.store.db.connection.total_changes
+            if self.handle._cancel.is_set():
+                raise _Abort("cancelled")
+            if self.callback_error:
+                raise _Abort("adapter_error")
+            self._io_deadline()
+            self._commands()
+            if self.inflight is not None and time.monotonic() >= self.inflight.deadline:
+                raise _Abort("input_delivery_uncertain")
+            self.transport.deadline = self._io_deadline()
+            self.transport.pump(self.options.poll_seconds)
+            self._refresh_process()
+            if self.handle._cancel.is_set():
+                raise _Abort("cancelled")
+            if self.callback_error:
+                raise _Abort("adapter_error")
+            self._apply()
+            if self.attempt.completion is CompletionState.AMBIGUOUS:
+                raise _Abort("ambiguous_completion")
+            self._output()
+            if time.monotonic() - self.last_timing >= 30 and self.timing_events < 64:
+                self._timing()
+            if self.store.db.connection.total_changes != changes_before:
+                self.handle._notify()
+
+    def _io_deadline(self) -> float:
+        now = time.monotonic()
+        elapsed = self.clock.seconds(now)
+        remaining = self.run_record.limits.active_seconds_per_task - elapsed
+        if remaining <= 0:
+            raise _Abort("active_deadline")
+        if self.attempt.submission is not SubmissionState.SUBMITTED:
+            startup = self.options.startup_seconds - elapsed
+            if startup <= 0:
+                raise _Abort("startup_deadline")
+            remaining = min(remaining, startup)
+        # Confirmed input waits pause active/startup clocks, not control I/O.
+        return now + (
+            self.options.io_seconds
+            if self.clock.active_since is None
+            else min(self.options.io_seconds, remaining)
+        )
+
+    def _refresh_process(self) -> None:
+        transport = self.transport
+        if transport is None:
+            return
+        if transport.client_pid is not None and self.session.state is ProcessState.STARTING:
+            current = self.session.transition(
+                ProcessState.RUNNING, process=transport.client_identity()
+            )
+            self.store.sessions.update(self.session, current, at=_now())
+            self.session = current
+        if transport.closed and self.session.state in (ProcessState.STARTING, ProcessState.RUNNING):
+            exit_code = (
+                self.boundary.exit_code if self.boundary is not None else transport.returncode
+            )
+            current = (
+                self.session.transition(ProcessState.LOST)
+                if exit_code is None
+                else self.session.transition(
+                    ProcessState.EXITED,
+                    exit_code=exit_code,
+                )
+            )
+            self.store.sessions.update(self.session, current, at=_now())
+            self.session = current
+
+    def _apply(self) -> None:
+        while self.pending:
+            observation = self.pending.popleft()
+            self.client_events += 1
+            if self.client_events > self.options.max_client_events:
+                self.adapter_broken = True
+                self.pending.clear()
+                raise _Abort("client_event_limit")
+            payload = observation.payload
+            with self.store.db.transaction():
+                if isinstance(payload, InputRequested):
+                    if self.terminal:
+                        self._observe(Diagnostic("late_input_ignored", "Execution is terminating."))
+                        continue
+                    request = InputRequest(
+                        payload.request_id,
+                        self.handle.owner,
+                        payload.kind,
+                        "Client requests input; inspect the transcript.",
+                        observation.observed_at,
+                        confirmed=payload.confirmed,
+                    )
+                    self.attempt = self.store.inputs.open(request, source=EventSource.CLIENT)
+                    self.task = self.store.tasks.transition(
+                        self.task, TaskState.WAITING_FOR_INPUT, at=_now()
+                    )
+                elif isinstance(payload, ArtifactRecorded):
+                    # The client does not provide independent verification or a
+                    # trusted file-to-ID mapping. Step 5 records actual artifacts.
+                    self._observe(
+                        Diagnostic(
+                            "unverified_artifact_signal",
+                            "Client artifact signal retained in raw output.",
+                        )
+                    )
+                    continue
+                else:
+                    self.store.events.append(observation)
+                    if isinstance(payload, SubmissionObserved) and not self.terminal:
+                        if payload.state is SubmissionState.NOT_SUBMITTED:
+                            raise BackendError("client cannot undo the uncertain spawn boundary")
+                        state = self.attempt.state
+                        if (
+                            state is AttemptState.STARTING
+                            and payload.state is SubmissionState.SUBMITTED
+                        ):
+                            state = AttemptState.RUNNING
+                        self._update_attempt(
+                            replace(self.attempt, state=state, submission=payload.state)
+                        )
+                    elif isinstance(payload, CompletionObserved) and not self.terminal:
+                        if self.attempt.completion is not CompletionState.AMBIGUOUS:
+                            self._update_attempt(replace(self.attempt, completion=payload.state))
+                    elif isinstance(payload, ClientSessionObserved):
+                        if self.session.client_session_id not in (None, payload.client_session_id):
+                            raise BackendError("client session identity changed")
+                        current = replace(self.session, client_session_id=payload.client_session_id)
+                        self.store.sessions.update(self.session, current, at=_now())
+                        self.session = current
+                    elif isinstance(payload, UsageReported):
+                        self.usage = payload.usage
+                    elif isinstance(payload, ClientFailureObserved):
+                        self.failure = self.failure or payload.failure
+                    elif isinstance(payload, InputAcknowledged) and not self.terminal:
+                        self._ack_input(payload)
+            if isinstance(payload, InputRequested) and payload.confirmed:
+                self.clock = self.clock.pause_for_input(request, time.monotonic())
+                self._timing()
+            if isinstance(payload, InputAcknowledged) and not self.terminal:
+                assert self.inflight is not None
+                resolved = self.store.inputs.get(payload.request_id)
+                if self.clock.waiting_request_id is not None:
+                    self.clock = self.clock.resume(resolved, time.monotonic())
+                self._timing()
+                self.inflight.future.set_result(None)
+                self.inflight = None
+            self.handle._notify()
+
+    def _ack_input(self, payload: InputAcknowledged) -> None:
+        if self.inflight is None or self.inflight.response.request_id != payload.request_id:
+            raise BackendError("unexpected client input acknowledgement")
+        response = self.inflight.response
+        resolved = self.store.inputs.resolve(
+            response.request_id, response.input_owner_id, InputStatus.RESPONDED, at=_now()
+        )
+        self._update_attempt(self.attempt.resume(resolved))
+        self.task = self.store.tasks.transition(self.task, TaskState.RUNNING, at=_now())
+
+    def _commands(self) -> None:
+        assert self.adapter is not None and self.transport is not None
+        while not self.handle._commands.empty():
+            command = self.handle._commands.get_nowait()
+            try:
+                if self.inflight is not None:
+                    raise ValueError("response is already in flight")
+                request = self.store.inputs.get(command.response.request_id)
+                command.response.validate_for(request, self.request.profile)
+                if not request.confirmed or request.kind is InputKind.UNKNOWN:
+                    raise ValueError("unknown prompts cannot receive automatic responses")
+                data = self.adapter.encode_input(command.response)
+                if not isinstance(data, bytes) or len(data) > 4096:
+                    raise ValueError("encoded input exceeds the bounded write size")
+            except Exception:
+                command.future.set_exception(
+                    ValueError("input response is stale, unsupported, or unowned")
+                )
+                continue
+            self.inflight = command
+            command.deadline = time.monotonic() + self.options.input_ack_seconds
+            self._observe(
+                Diagnostic(
+                    "input_delivery_started",
+                    "Response delivery attempted; awaiting client acknowledgement.",
+                )
+            )
+            self.transport.deadline = self._io_deadline()
+            try:
+                self.transport.send(data)
+            except Exception:
+                raise _Abort("input_delivery_uncertain") from None
+
+    def _cancel_acknowledged(self) -> None:
+        if self.handle._cancel.is_set() and not self.handle._cancel_ack.done():
+            self._observe(Diagnostic("cancellation_requested", self.handle._reason))
+            self.handle._cancel_ack.set_result(None)
+            self.handle._notify()
+
+    def _terminate(self, *, ambiguous: bool = False) -> None:
+        if self.terminal:
+            return
+        cancelled = self.handle._cancel.is_set()
+        if not cancelled and self.failure is None:
+            return
+        target = (
+            AttemptState.CANCELLED
+            if cancelled
+            else (
+                AttemptState.INTERRUPTED
+                if self.failure is not None and self.failure.effects_uncertain
+                else AttemptState.FAILED
+            )
+        )
+        with self.store.db.transaction():
+            if self.attempt.pending_input_id is not None:
+                request = self.store.inputs.get(self.attempt.pending_input_id)
+                owner = request.input_owner_id
+                if owner is None:
+                    owner = self.cleanup_owner
+                    self.store.inputs.claim(request.id, owner, at=_now())
+                self.store.inputs.resolve(request.id, owner, InputStatus.CANCELLED, at=_now())
+            self._update_attempt(
+                replace(
+                    self.attempt.transition(target),
+                    completion=CompletionState.AMBIGUOUS
+                    if ambiguous or cancelled
+                    else self.attempt.completion,
+                )
+            )
+            self.task = self.store.tasks.transition(self.task, TaskState(target.value), at=_now())
+            self.run_record = self.store.runs.transition(
+                self.run_record, RunState(target.value), at=_now()
+            )
+        self.terminal = True
+        self.handle._notify()
+
+    def _output(self, *, force: bool = False) -> None:
+        transport = self.transport
+        if transport is None or transport.raw is None:
+            return
+        changed = (
+            transport.captured > self.output_offset or transport.truncated != self.output_truncated
+        )
+        if not changed:
+            return
+        if not force and (
+            self.output_events >= 4096
+            or (
+                transport.captured - self.output_offset < 65536
+                and transport.truncated == self.output_truncated
+                and time.monotonic() - self.last_output < 0.5
+            )
+        ):
+            return
+        path = str((transport.config.output_dir / "raw.bin").relative_to(self.store.db.paths.root))
+        self._observe(
+            OutputRecorded(
+                path,
+                self.output_offset,
+                transport.captured - self.output_offset,
+                transport.truncated,
+            )
+        )
+        self.output_offset = transport.captured
+        self.output_truncated = transport.truncated
+        self.last_output = time.monotonic()
+        self.output_events += 1
+
+    def _finish(self) -> AttemptResult:
+        self._cancel_acknowledged()
+        if self.aborting or self.handle._cancel.is_set():
+            self._terminate(ambiguous=True)
+        if self.boundary is not None:
+            self.boundary_closed = self.boundary.close()
+        if self.transport is not None:
+            try:
+                self.transport.close()
+            except Exception:
+                self.failure = self.failure or Failure(
+                    "cleanup_error", "Transport cleanup reported an error."
+                )
+        self._refresh_process()
+        if (
+            self.transport is not None
+            and self.transport.process is not None
+            and not self.transport.output_eof
+        ):
+            self.failure = self.failure or Failure(
+                "output_drain_incomplete",
+                "PTY output was not fully drained before descriptor closure.",
+            )
+            self._update_attempt(replace(self.attempt, completion=CompletionState.AMBIGUOUS))
+        if self.transport is None:
+            current = self.session.transition(ProcessState.LOST)
+            self.store.sessions.update(self.session, current, at=_now())
+            self.session = current
+        try:
+            self._apply()
+            if self.prepared and not self.adapter_broken:
+                assert self.adapter is not None
+                self._enqueue(self.adapter.feed(b"", observed_at=_now(), eof=True))
+                self._apply()
+        except Exception:
+            self._reload()
+            self._update_attempt(replace(self.attempt, completion=CompletionState.AMBIGUOUS))
+            self.failure = self.failure or Failure(
+                "adapter_error", "Final client evidence is uncertain."
+            )
+        self.handle._seal()
+        self._cancel_acknowledged()
+        if self.handle._cancel.is_set():
+            self.failure = Failure(
+                "cancelled",
+                "Cancellation requested; partial effects may remain.",
+                self.spawn_attempted,
+            )
+        if self.inflight is not None and self.failure is None:
+            self.failure = Failure(
+                "input_delivery_uncertain", "Client did not confirm response delivery."
+            )
+        transport = self.transport
+        descriptors_closed = transport is None or (
+            transport.closed
+            and all(
+                getattr(transport, name) == -1 for name in ("master", "status_fd", "control_fd")
+            )
+            and all(
+                stream is None or stream.closed
+                for stream in (transport.raw, transport.display, transport.history)
+            )
+            and transport.selector.get_map() is None
+        )
+        group_absent = (
+            transport is None or transport.owned_group is None or transport.owned_group.absent()
+        )
+        no_process = transport is None or transport.process is None or transport.launch_failed
+        direct_reaped = no_process or (transport is not None and transport.returncode is not None)
+        tools_verified = (
+            self.boundary_closed
+            if self.boundary is not None
+            else no_process or self.request.profile.capabilities.forced_cleanup is Support.SUPPORTED
+        )
+
+        cleanup = CleanupObserved(
+            group_absent, descriptors_closed, tools_verified and direct_reaped
+        )
+        if not cleanup.confirmed:
+            self.failure = self.failure or Failure(
+                "cleanup_uncertain",
+                "Owned tool cleanup is unverified; replacement execution is blocked.",
+            )
+        if self.failure is None and (
+            self.attempt.submission is not SubmissionState.SUBMITTED
+            or self.attempt.completion is not CompletionState.CONFIRMED
+            or self.session.state is not ProcessState.EXITED
+            or self.session.exit_code != 0
+        ):
+            self.failure = Failure(
+                "execution_incomplete",
+                "Execution ended without sufficient completion/process evidence.",
+                self.spawn_attempted,
+            )
+        self._terminate()
+        self._output(force=True)
+        self.clock = self.clock.stop(time.monotonic())
+        result = AttemptResult(
+            self.handle.owner,
+            self.attempt.submission,
+            self.attempt.completion,
+            self.session.state,
+            self.session.exit_code,
+            usage=self.usage,
+            failure=self.failure,
+        )
+        with self.store.db.transaction():
+            self._timing()
+            self._update_attempt(replace(self.attempt, result=result))
+            self._observe(cleanup)
+            self._observe(
+                Diagnostic(
+                    "execution_collected",
+                    "Evidence collected; artifacts/checks await independent validation.",
+                )
+            )
+        self.handle.cleanup_confirmed = cleanup.confirmed
+        self.handle._notify()
+        return result
+
+    def _reject_inputs(self) -> None:
+        if self.inflight is not None:
+            if not self.inflight.future.done():
+                self.inflight.future.set_exception(
+                    BackendError("input delivery ended without confirmed resumption")
+                )
+            self.inflight = None
+        while not self.handle._commands.empty():
+            command = self.handle._commands.get_nowait()
+            command.future.set_exception(BackendError("execution no longer accepts input"))

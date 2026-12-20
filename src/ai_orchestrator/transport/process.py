@@ -25,6 +25,7 @@ class OwnedProcessGroup:
         terminal_fd: int,
         status_fd: int,
         control_fd: int,
+        environment: tuple[tuple[str, str], ...] = (),
     ) -> "OwnedProcessGroup":
         anchor = subprocess.Popen(
             [
@@ -42,6 +43,7 @@ class OwnedProcessGroup:
             cwd=cwd,
             start_new_session=True,
             pass_fds=(status_fd, control_fd),
+            env={**os.environ, **dict(environment)},
         )
         return cls(anchor)
 
@@ -62,3 +64,19 @@ class OwnedProcessGroup:
     def identity(self, client_pid: int) -> ProcessIdentity:
         """Record the launch identity; cancellation still requires this live handle."""
         return ProcessIdentity(client_pid, self.anchor.pid, self.anchor.pid, self.token)
+
+    def absent(self) -> bool:
+        """Observe group absence after reaping; never signal a saved PID/group.
+
+        A reused group ID causes a conservative false result, never authority to
+        kill it. This says nothing about descendants that changed their group.
+        """
+        if self.anchor.poll() is None:
+            return False
+        try:
+            os.killpg(self.anchor.pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            pass
+        return False

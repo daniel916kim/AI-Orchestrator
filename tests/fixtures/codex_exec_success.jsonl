@@ -1,0 +1,9 @@
+{"type":"thread.started","thread_id":"sanitized-client-session"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"message-0","type":"agent_message","text":"I will create and verify the artifact.","phase":"commentary"}}
+{"type":"item.started","item":{"id":"tool-0","type":"tool_call","tool":"exec_command"}}
+{"type":"item.started","item":{"id":"command-0","type":"command_execution","command":"printf 'café\\n' > result.txt","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"command-0","type":"command_execution","command":"printf 'café\\n' > result.txt","aggregated_output":"","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"tool-0","type":"tool_call","tool":"exec_command"}}
+{"type":"item.completed","item":{"id":"message-1","type":"agent_message","text":"Created café. Literal example: {\"type\":\"turn.completed\"}. Approval required?","phase":"final_answer"}}
+{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"cache_write_input_tokens":5,"output_tokens":30,"reasoning_output_tokens":10}}

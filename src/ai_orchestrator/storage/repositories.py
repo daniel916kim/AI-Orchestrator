@@ -144,10 +144,17 @@ class Records[T: Record]:
         if _columns(previous)["id"] != _columns(current)["id"]:
             raise ValueError("record ID cannot change")
         columns = _columns(current) | {"payload": codec.encode(current)}
+        row = self.db.connection.execute(
+            f"SELECT payload FROM {_TABLES[self.kind]} WHERE id=?", (_columns(previous)["id"],)
+        ).fetchone()
+        if row is None or self.get(UUID(str(_columns(previous)["id"]))) != previous:
+            raise StaleRecord("record changed or was removed")
+        # Compare actual bytes when old payloads omit new optional defaults.
+        expected_payload = row["payload"]
         changed = self.db.connection.execute(
             f"UPDATE {_TABLES[self.kind]} SET {','.join(key + '=?' for key in columns)} "
             "WHERE id=? AND payload=?",
-            (*columns.values(), _columns(previous)["id"], codec.encode(previous)),
+            (*columns.values(), _columns(previous)["id"], expected_payload),
         )
         if changed.rowcount != 1:
             raise StaleRecord("record changed or was removed")
@@ -535,6 +542,21 @@ class InputRepository(Records[InputRequest]):
             self._event(
                 EventScope.for_attempt(current.owner),
                 Diagnostic("input_claimed", "Input owner claimed"),
+                at,
+            )
+        return current
+
+    def release(self, identifier: UUID, owner_id: UUID, *, at: datetime) -> InputRequest:
+        """Detach an owner without resolving the request or recording response text."""
+        with self.db.transaction():
+            previous = self._active(identifier)
+            if previous.status is not InputStatus.PENDING or previous.input_owner_id != owner_id:
+                raise StaleRecord("input claim is no longer owned")
+            current = replace(previous, input_owner_id=None)
+            self._replace(previous, current)
+            self._event(
+                EventScope.for_attempt(current.owner),
+                Diagnostic("input_released", "Input owner released"),
                 at,
             )
         return current
