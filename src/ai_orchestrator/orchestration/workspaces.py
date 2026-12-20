@@ -5,7 +5,7 @@ import os
 import selectors
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -148,6 +148,8 @@ class WorkspaceSetup:
     metadata: Path
     snapshot: RepositorySnapshot
     directory_identity: tuple[int, int]
+    portable: bool = False
+    git_directory_identity: tuple[int, int] | None = None
 
     def record(self, status: str) -> None:
         write_private_json(
@@ -165,6 +167,8 @@ class WorkspaceSetup:
                 "workspace": str(self.workspace.path),
                 "source_dirty": self.snapshot.source_dirty,
                 "source_changes_excluded": True,
+                "layout": "portable_repository" if self.portable else "linked_worktree",
+                "git_directory_identity": self.git_directory_identity,
             },
         )
 
@@ -190,6 +194,8 @@ def create_workspace(
     snapshot: RepositorySnapshot,
     owner: AttemptRef,
     workspace_id: UUID,
+    *,
+    portable: bool = False,
 ) -> WorkspaceSetup:
     parent = paths.directory(f"runs/{owner.run_id}/attempts")
     attempt_directory = parent / str(owner.attempt_id)
@@ -206,22 +212,47 @@ def create_workspace(
         snapshot.commit,
         f"ai-orchestrator/{owner.run_id}/{owner.attempt_id}",
     )
-    setup = WorkspaceSetup(workspace, metadata, snapshot, (info.st_dev, info.st_ino))
+    setup = WorkspaceSetup(workspace, metadata, snapshot, (info.st_dev, info.st_ino), portable)
     try:
         setup.record("preparing")
         assert workspace.branch is not None
-        git(
-            snapshot.repository,
-            "worktree",
-            "add",
-            "-b",
-            workspace.branch,
-            "--",
-            str(directory),
-            snapshot.commit,
-        )
+        if portable:
+            # Linked worktrees contain an absolute host gitdir reference. A
+            # container mounts only this workspace, so give it independent
+            # metadata/objects without copying source configuration or dirt.
+            git(directory, "init", "--quiet", "--template=")
+            bounded_git(
+                directory,
+                (
+                    "fetch",
+                    "--quiet",
+                    "--depth=1",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--no-write-fetch-head",
+                    "--",
+                    str(snapshot.repository),
+                    snapshot.commit,
+                ),
+                config=("-c", "protocol.file.allow=always"),
+            )
+            git(directory, "checkout", "--quiet", "-b", workspace.branch, snapshot.commit)
+        else:
+            git(
+                snapshot.repository,
+                "worktree",
+                "add",
+                "-b",
+                workspace.branch,
+                "--",
+                str(directory),
+                snapshot.commit,
+            )
         if git(directory, "rev-parse", "HEAD").decode("ascii").strip() != snapshot.commit:
             raise WorkspaceError("created worktree does not match its recorded base")
+        if portable:
+            identity = (directory / ".git").stat()
+            setup = replace(setup, git_directory_identity=(identity.st_dev, identity.st_ino))
     except BaseException:
         setup.fail()
         raise

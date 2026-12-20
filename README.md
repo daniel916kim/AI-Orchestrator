@@ -27,15 +27,15 @@ durable start deduplication, and event replay across reconnects. Attachment is
 read-only by default; closing it does not cancel work. Saved history remains
 inspectable offline. See [command usage](DEVELOPMENT.md#run-commands-and-controlled-attachment).
 
-Single-task specifications, isolated worktrees, independent artifact/check
-validation, and review reports are implemented. Real-client end-to-end acceptance
-is blocked at Phase 2 Step 8. The [acceptance procedure](docs/CLI_ACCEPTANCE.md)
-provides private disposable fixtures and a production-CLI gate audit; it does not
-claim real acceptance has passed. Codex exec live input is unsupported, and forced cleanup
-of out-of-group tool processes remains unresolved and blocked by default.
+Single-task specifications, isolated workspaces, independent artifact/check
+validation, and review reports are implemented. Phase 2 real-client acceptance
+passed for the registered Linux Codex container image on the tested macOS host:
+real coding, live detach/reconnect, graceful cancellation and forced-client-death
+cleanup. See [acceptance results and limits](docs/CLI_ACCEPTANCE.md#verified-production-cli-results-2026-12-20).
 
-Container-backed execution now provides an independently owned Linux process
-scope for tools that leave the PTY group. Controlled cleanup tests pass; the
-[new Linux Codex profile](docs/PROCESS_CONTAINMENT.md#selected-implementation-and-current-evidence)
-still requires its own reviewed image/version and real-client compatibility
-before production submission is enabled. Native macOS compatibility is unchanged.
+The [Linux Codex profile](docs/PROCESS_CONTAINMENT.md) requires the exact verified
+local image/version, explicit Docker socket and client-managed login volume.
+Container attempts use self-contained Git checkouts; native attempts use linked
+worktrees. Native macOS Codex tool cleanup remains UNKNOWN and blocked by the
+default cleanup requirement. Codex exec live input and resume remain unsupported.
+Concurrency, dependency scheduling, integration and automatic recovery are future work.

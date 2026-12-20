@@ -5,6 +5,8 @@ import os
 import sqlite3
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -13,8 +15,9 @@ from uuid import uuid4
 
 from ai_orchestrator.adapters.codex_profile import TESTED_VERSION, CodexRequirements
 from ai_orchestrator.config import AppConfig, ConfigurationError
-from ai_orchestrator.domain.models import Support, UnsupportedCapability
+from ai_orchestrator.domain.models import ContainerSettings, Support, UnsupportedCapability
 from ai_orchestrator.domain.states import AttemptState, ProcessState, SubmissionState, TaskState
+from ai_orchestrator.orchestration.review import capture_changes
 from ai_orchestrator.orchestration.submission import (
     FINAL_MESSAGE,
     MAX_SPEC_BYTES,
@@ -292,6 +295,83 @@ class SubmissionTests(unittest.TestCase):
             json.loads((prepared.metadata / "setup.json").read_text())["status"], "prepared"
         )
         self.assertFalse(prepared.metadata.is_relative_to(prepared.workspace.path))
+
+    def test_container_checkout_is_portable_without_source_config_or_shared_metadata(self) -> None:
+        image = "sha256:" + "a" * 64
+        config = replace(
+            self.config,
+            clients=(
+                replace(
+                    self.config.clients[0],
+                    container=ContainerSettings(image, Path("/engine.sock"), nested_sandbox=True),
+                ),
+            ),
+        )
+        (self.repo / "tracked.txt").write_text("operator change\n")
+        (self.repo / "untracked.txt").write_text("operator untracked\n")
+        git(self.repo, "config", "credential.helper", "SOURCE_CONFIG_MUST_NOT_COPY")
+        before = self.snapshot_source()
+        with patch.dict(
+            "ai_orchestrator.adapters.codex_linux.VERIFIED_LINUX_IMAGES",
+            {image: TESTED_VERSION},
+        ):
+            prepared = prepare_submission(self.spec, config, self.store)
+        root = prepared.workspace.path
+        self.assertTrue((root / ".git").is_dir())
+        self.assertFalse((root / ".git/objects/info/alternates").exists())
+        self.assertNotIn("SOURCE_CONFIG_MUST_NOT_COPY", (root / ".git/config").read_text())
+        self.assertEqual(git(root, "remote"), b"")
+        self.assertEqual(git(root, "rev-parse", "HEAD").decode().strip(), self.commit)
+        self.assertEqual((root / "tracked.txt").read_text(), "committed\n")
+        self.assertFalse((root / "untracked.txt").exists())
+        self.assertEqual(self.snapshot_source(), before)
+        (root / "tracked.txt").write_text("worker change\n")
+        review_directory = self.root / "review"
+        review_directory.mkdir(mode=0o700)
+        review = capture_changes(
+            prepared.workspace,
+            self.repo,
+            review_directory,
+            threading.Event(),
+            time.monotonic() + 10,
+            patch_limit=65536,
+            file_limit=65536,
+            count_limit=20,
+            portable=True,
+        )
+        self.assertTrue(review["complete"], review)
+        self.assertIn(b"worker change", (review_directory / "changes.patch").read_bytes())
+        (root / "tracked.txt").write_text("committed\n")
+        # Mounting at /workspace changes the absolute root. No host gitdir
+        # reference may be required for ordinary Git operations after relocation.
+        moved = self.root / "relocated"
+        root.rename(moved)
+        self.assertEqual(git(moved, "status", "--porcelain=v1"), b"")
+        (moved / "tracked.txt").write_text("worker change\n")
+        self.assertIn(b"worker change", git(moved, "diff", self.commit))
+        self.assertEqual(self.snapshot_source(), before)
+        moved.rename(root)
+        # Replacing the metadata directory with another otherwise valid repo
+        # cannot satisfy the controller's recorded directory identity.
+        original = root / ".git-original"
+        (root / ".git").rename(original)
+        import shutil
+
+        shutil.copytree(original, root / ".git")
+        failed_directory = self.root / "failed-review"
+        failed_directory.mkdir(mode=0o700)
+        rejected = capture_changes(
+            prepared.workspace,
+            self.repo,
+            failed_directory,
+            threading.Event(),
+            time.monotonic() + 10,
+            patch_limit=65536,
+            file_limit=65536,
+            count_limit=20,
+            portable=True,
+        )
+        self.assertFalse(rejected["complete"])
 
     def test_each_attempt_has_a_unique_branch_and_existing_profile_is_reused(self) -> None:
         first = prepare_submission(self.spec, self.config, self.store)

@@ -374,7 +374,8 @@ python -m unittest discover -s tests -p test_submission.py -v
 `adapters/codex.py` implements `ClientAdapter` for the tested one-shot exec
 configuration. Construct one adapter per attempt, passing the accepted task
 specification's `CodexRequirements`. The default still requires forced cleanup
-and is blocked by the unresolved capability gate. `prepare(request)` delegates
+and the native profile is blocked by its unresolved capability gate. The separate
+Linux adapter admits only the registered image/version and enforced container boundary. `prepare(request)` delegates
 to the existing evidence-bound preflight, checks requested capabilities and
 terminal dimensions, and returns an invocation. It launches only the bounded
 version inspection, not an AI task. Input encoding and continuations are rejected.
@@ -507,8 +508,9 @@ Codex exec continues to reject live input and resume.
 
 Cleanup evidence distinguishes group absence, closed descriptors/selectors,
 direct-child reaping, and supported tool cleanup. Group existence probes use
-signal zero only and cannot authorize termination of a reused group. The real Codex
-out-of-group cleanup capability is still unknown. Neither fake success nor an
+signal zero only and cannot authorize termination of a reused group. The native Codex
+out-of-group cleanup capability is still unknown; container execution instead
+requires independent scope-removal proof, now verified with real CLI acceptance. Neither fake success nor an
 absent PTY group upgrades it: configurations requiring it fail preflight, and
 an explicitly bounded run without verified tool cleanup retains a durable
 cleanup hold. Starting another backend cannot bypass that hold. Persisted live
@@ -660,14 +662,13 @@ commands are in [the compatibility report](docs/CODEX_COMPATIBILITY.md#reproduct
 Do not commit raw captures. Automated tests submit no real AI tasks. Optional container client checks invoke
 only version and local sandbox-helper commands.
 
-Phase 1's six steps are implemented. Phase 2 still needs real-client end-to-end
-acceptance (Step 8). The detached supervisor, exec adapter, execution backend,
-isolated workspace preparation, and independent result/check validation are implemented.
-The tested Codex exec
-mode cannot accept live human approvals;
-forced cleanup of tool sessions outside the owned PTY group remains unresolved.
-Fake-client success does not enable those capabilities. macOS is verified;
-Linux compatibility remains unverified and is required before release.
+Phase 1 and Phase 2 are complete for the registered Linux Codex container
+configuration on the tested macOS host. Real coding/check/review, live
+CLI detach/reconnect and both cancellation cases passed; see
+[the evidence and supported limits](docs/CLI_ACCEPTANCE.md#verified-production-cli-results-2026-12-20).
+Native Codex out-of-group cleanup remains UNKNOWN and blocked. Codex exec live
+human input and resume remain unsupported. Phase 3 starts concurrency, dependency
+scheduling and integration; automatic crash recovery remains deferred.
 
 ## Run commands and controlled attachment
 
@@ -803,7 +804,7 @@ Steps 1–7 are implemented. Step 8 provides the
 `scripts/prepare_cli_acceptance.py`. The preparation command creates private,
 disposable coding/cancellation fixtures, exact artifact criteria, a deterministic
 single-process check, and a source-preservation baseline. `--check-cli-gate`
-verifies current rejection through the production CLI without submitting a real
+verifies the native profile's rejection through the production CLI without submitting a real
 AI task. Exit 2 records blocked prerequisites; preparation is never task success.
 
 The 2026-12-19 gate audit used the recorded Codex build on macOS 26.3/arm64.
@@ -819,11 +820,15 @@ overrides, dimensions, version/profile and ownership IDs. A prepared record is
 not proof of launch; correlate process/submission/client-session observations.
 Existing evidence cannot be overwritten and operator responses are not recorded.
 
-Phase 2 remains incomplete because out-of-group forced cleanup is unverified.
-Do not disable the default cleanup requirement to obtain a passing demo. The next
-required work is verified ownership/containment under forced client death with
-an unrelated-process control, followed by the real CLI acceptance cases. Linux,
-resume, concurrency, integration, and automatic recovery remain deferred.
+Phase 2 real acceptance passed on 2026-12-20 for the registered Linux container
+profile on macOS 26.3 arm64. The accepted coding task, live detach/reconnect,
+graceful cancellation and forced Codex SIGKILL cases all preserved source changes
+and confirmed cleanup. See [the case results](docs/CLI_ACCEPTANCE.md#verified-production-cli-results-2026-12-20)
+for exact identities, timing, failed attempts and private evidence locations.
+The full suite passed 227 tests, including opt-in native checker and controlled
+container tests. Native macOS cleanup remains UNKNOWN; the default requirement
+stays enabled. Phase 3 concurrency/scheduling/integration and automatic recovery
+are not implemented by these results.
 
 ## Container execution and Linux Codex
 
@@ -843,8 +848,15 @@ guest exit status are independent evidence from host PTY/Docker-CLI exit.
 Old stored profiles remain native (`container=None`); changed settings require a
 new profile ID. Unresolved boundary cleanup blocks new work even if no local PTY
 process was launched. Linux image/version compatibility is separately gated in
-`adapters/codex_linux.py`; its reviewed registry is currently empty. Controlled
-container tests do not establish real Linux Codex support or close real acceptance.
+`adapters/codex_linux.py`; only the exact observed image/version is registered.
+Container attempts use a self-contained repository at the recorded commit rather
+than a linked host worktree. It has no source config, remote or shared object
+store, so guest Git operations need no host metadata mount. Review verifies the
+controller-recorded Git directory identity and branch before capturing changes.
+The existing fixture preparer still targets native Codex; for container runs use
+the verified container configuration, preserve its fresh absolute state path,
+and select `codex-linux` in the generated specifications. Real tasks remain an
+explicit operator action; automated tests never submit them.
 
 ## Building
 

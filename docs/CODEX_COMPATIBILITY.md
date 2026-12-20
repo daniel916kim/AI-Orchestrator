@@ -1,5 +1,10 @@
 # Codex PTY compatibility: Phase 1, Step 3
 
+This report records the original native macOS observations. The separately
+verified Linux container profile and production CLI evidence are recorded in
+[process containment](PROCESS_CONTAINMENT.md) and [CLI acceptance](CLI_ACCEPTANCE.md).
+Native forced cleanup remains UNKNOWN.
+
 ## Decision
 
 Proceed with **validated completion for bounded, one-shot `codex exec --json`

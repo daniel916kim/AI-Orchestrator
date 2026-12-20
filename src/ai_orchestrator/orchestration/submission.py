@@ -436,7 +436,9 @@ def prepare_submission(spec: TaskSpec, config: AppConfig, store: Store) -> Prepa
     now = datetime.now(UTC)
     run = Run(uuid4(), spec.brief, spec.limits.apply(config.limits), now)
     owner = AttemptRef(run.id, uuid4(), uuid4())
-    setup = create_workspace(store.db.paths, snapshot, owner, uuid4())
+    setup = create_workspace(
+        store.db.paths, snapshot, owner, uuid4(), portable=profile.container is not None
+    )
     try:
         for reference in spec.artifact_paths:
             store.db.paths.artifact(setup.workspace.path, reference)

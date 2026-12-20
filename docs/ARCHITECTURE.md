@@ -31,14 +31,16 @@ Phase 2 now has an evidence-bound Codex exec preflight in
 actual executable version before preparing the fixed invocation. Configuration
 cannot enable unobserved capabilities. Invocations carry explicit environment
 overrides through the shared transport; the tested exec profile selects
-`TERM=dumb`. Forced cleanup remains unknown and required by default, blocking general tool execution
-until out-of-group ownership/containment is established. See the
+`TERM=dumb`. Native forced cleanup remains unknown and required by default.
+The separate Linux profile registers one verified image/version and requires an
+independently owned container boundary for tool cleanup. See the
 [preflight development notes](../DEVELOPMENT.md#phase-2-codex-execution-preflight).
 
 Single-task specification parsing and isolated workspace preparation are also
 implemented in `orchestration/submission.py` and `orchestration/workspaces.py`.
-Preparation validates the requested profile, creates a uniquely branched worktree
-from a recorded commit, composes a focused brief, and persists fresh execution
+Preparation validates the requested profile, creates a uniquely branched workspace
+from a recorded commit (linked worktree for native clients, independent Git
+repository for container clients), composes a focused brief, and persists fresh execution
 records in one transaction. Source working changes are excluded and preserved.
 Private specification/setup metadata lives beside the worktree; failed setup
 has no runnable database records and retains nonempty workspaces for inspection.
@@ -103,28 +105,30 @@ build/configuration. It also established two limits that later components must
 preserve: live human approval is unavailable in that exec configuration, and
 tool processes can create sessions outside the PTY's process group. Graceful
 cancellation succeeded in the observed case; forced cleanup of arbitrary tool
-processes is unresolved. The compatibility report contains the evidence and
-version-specific details.
+processes remains unresolved for the native profile. The container boundary now
+has separate real forced-death evidence. The compatibility report contains the
+historical native evidence and version-specific details.
 
 Step 8 has a [real acceptance procedure](CLI_ACCEPTANCE.md), private disposable
 fixtures, and a production-CLI rejection audit. Real coding/detach/cancellation
-acceptance remains blocked by unknown out-of-group forced cleanup; Phase 2 is
-incomplete and Phase 3 concurrency remains deferred. Exact prepared invocation
+acceptance passed for the registered Linux container profile on the tested macOS
+host. Phase 2 is complete for that configuration; Phase 3 concurrency and
+integration are the next implementation work. Exact prepared invocation
 metadata is retained privately before spawn and must be correlated with durable
 launch evidence; preparation does not imply submission or acceptance.
 
 The selected [container boundary](PROCESS_CONTAINMENT.md) adds per-attempt Linux
 process ownership independent of the PTY attachment. Cleanup verifies full
 container removal on the same local engine; failed verification blocks new work.
-Client protocol support remains separate: the new Linux Codex image/version gate
-has no reviewed entries yet, and native macOS cleanup support remains unknown.
+Client protocol support remains separate: the exact Linux Codex image/version gate
+registers only the observed image/version; native macOS cleanup remains unknown.
 
 ## Scope and defaults
 
 | Area | Decision and reason |
 |---|---|
 | Runtime | Python 3.12+ with type annotations; async handles use a dedicated owner thread for the synchronous PTY transport and a separate SQLite connection per execution. |
-| Platforms | macOS first; verify Linux before the first release. Native Windows support is deferred. |
+| Platforms | Verified macOS host with the registered Linux container client. Native Linux host check isolation and Windows support require separate work. |
 | Deployment | Local, single-user operation with one execution owner per state directory. Distributed or shared execution is deferred. |
 | Interface | CLI first, separate from the engine so scheduling does not depend on a terminal UI. |
 | Client connection | Owned PTYs, with client-specific structured output when verified under that transport. Clients manage their own authentication and service connections. |
@@ -386,13 +390,12 @@ both be established before declaring a workflow supported.
 
 ## Validation and evolution
 
-Phase 2 Step 8 must prove real-client end-to-end acceptance through the
-implemented run CLI, background supervisor, adapter/backend, result validation,
-and isolated preparation.
-Live input for the tested Codex exec mode is unavailable, and forced cleanup of
-tool sessions outside the owned group must be resolved or explicitly blocked.
-Linux, resume, and additional permission policies need separate compatibility
-evidence. See [the client handoff](CODEX_COMPATIBILITY.md#phase-2-handoff).
+Phase 2 Step 8 passed real-client acceptance through the run CLI, background
+supervisor, adapter/backend, result validation and isolated preparation for the
+registered Linux container profile on macOS. See [the acceptance evidence](CLI_ACCEPTANCE.md).
+Live Codex input, resume, native out-of-group cleanup and additional permission
+policies remain unsupported or blocked. Other Linux images/versions and other
+host check runners require separate compatibility evidence. See [the client handoff](CODEX_COMPATIBILITY.md#phase-2-handoff).
 
 Use deterministic fake clients for repeatable lifecycle, output, input, and
 cancellation checks. Keep real-client compatibility probes opt-in, versioned,

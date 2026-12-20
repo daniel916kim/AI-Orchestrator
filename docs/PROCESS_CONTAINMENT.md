@@ -176,17 +176,15 @@ application does neither. Use the Linux client's own login flow into the selecte
 credential volume, initialized for the host UID/GID. Do not mount the Docker
 socket, host home, or host Codex credentials into the worker.
 
-`adapters/codex_linux.py` deliberately has an empty reviewed image/version registry.
-The native macOS compatibility report is unchanged. Production Linux submissions
-remain blocked before workspace allocation until the exact Linux image/version,
-fixed invocation (including container Git-check handling), structured completion,
-usage, policy and authentication are verified. The registry is reviewed source,
+`adapters/codex_linux.py` registers only the exact image/version verified below.
+The native macOS compatibility report is unchanged. Other Linux images/versions
+remain blocked before workspace allocation. The registry is reviewed source,
 not a user-provided assertion or self-issued receipt. The version is also checked
 inside its own disposable owned scope immediately before execution.
 
 Client-managed login and the replacement image's bounded real compatibility
-probe have now passed (evidence below). Next: review and register only the observed
-image/version, then execute the real CLI acceptance cases. Native forced cleanup remains
+probe have now passed (evidence below). The observed image/version is now registered; production CLI acceptance is
+recorded in [the acceptance report](CLI_ACCEPTANCE.md). Native forced cleanup remains
 UNKNOWN; container test success does not promote that native capability.
 
 ### Local candidate image and authentication handoff
@@ -210,8 +208,8 @@ sha256:7f96df7a00fe7258f919fe345cf880fc52160271ebf0d8c69e9923b56482184f
 
 Private build/provenance/help/scope evidence is retained at
 `/private/tmp/ao-codex-linux-20261219/` until OS cleanup. This is a local candidate,
-not a published image, supported Linux profile, or completed real acceptance.
-The reviewed Linux registry remains empty.
+not a published image. Only this exact local image/version is registered;
+acceptance results and remaining limits are recorded separately.
 
 To authenticate deliberately in a terminal, create a **fresh** named volume and
 initialize only that volume for your host UID/GID. The following login uses the
@@ -240,9 +238,8 @@ docker run --rm -it --init --pull=never --read-only \
 
 Complete the client-provided authentication in your browser, then set
 `credential_volume` to that exact volume name in a private candidate TOML. Do not
-share authentication codes or credential file contents. Authentication does not
-enable production execution; reviewed real Linux completion/tool/policy evidence
-is still required before changing the compatibility registry.
+share authentication codes or credential file contents. Authentication alone does not enable production execution; the exact image/version
+must also match the reviewed compatibility registry.
 
 
 ### Constrained inner-sandbox support
@@ -341,6 +338,14 @@ Observed evidence:
 This establishes bounded authenticated shell-tool completion for this exact
 candidate under the fixed invocation. It does not prove cancellation during a
 real tool run, live detach/reconnect, or production coding/check/review acceptance.
-The compatibility registry remains unchanged pending registration review; the
-remaining real CLI acceptance cases are still required. No second task was
-automatically submitted.
+The exact image/version was subsequently registered after reviewing this evidence
+and the controlled sandbox/containment checks. Production CLI acceptance is
+recorded separately in [the acceptance report](CLI_ACCEPTANCE.md). No second task
+was automatically submitted by this probe.
+
+Container attempts now use a self-contained Git checkout at the recorded commit.
+The controller fetches only committed objects into private metadata, without a
+remote, source configuration, shared object storage, or host gitdir references.
+The guest can run ordinary Git commands at `/workspace` without mounting source
+Git metadata. Review checks the controller-recorded Git directory identity and
+branch before capturing changes. Native attempts retain linked worktrees.

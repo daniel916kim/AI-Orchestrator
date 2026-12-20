@@ -22,9 +22,13 @@ from .base import Invocation
 from .codex import CodexAdapter
 from .codex_profile import FINAL_MESSAGE_FILENAME, MAX_PROMPT_BYTES, CodexRequirements
 
-# No Linux image has authenticated completion/tool/policy evidence yet.
-# Version/help observations alone cannot enable production support.
-VERIFIED_LINUX_IMAGES: dict[str, str] = {}
+# Exact package/image binding reviewed against the authenticated 2026-12-20
+# compatibility probe and controlled sandbox/containment checks. See
+# docs/PROCESS_CONTAINMENT.md. This does not promote native macOS cleanup.
+LINUX_TESTED_VERSION = "codex-cli 0.179.0-alpha.5.1"
+VERIFIED_LINUX_IMAGES: dict[str, str] = {
+    "sha256:7f96df7a00fe7258f919fe345cf880fc52160271ebf0d8c69e9923b56482184f": LINUX_TESTED_VERSION,
+}
 
 
 def validate_linux_candidate(profile: ClientProfile, requirements: CodexRequirements) -> None:

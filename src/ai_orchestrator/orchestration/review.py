@@ -1,5 +1,6 @@
 """Bounded, read-only change capture against the attempt's recorded Git base."""
 
+import json
 import os
 import threading
 import time
@@ -8,6 +9,7 @@ from pathlib import Path
 
 from ai_orchestrator.domain.models import Workspace
 from ai_orchestrator.domain.validation import relative_path
+from ai_orchestrator.storage.paths import require_private
 
 from .artifacts import verify_file
 from .workspaces import WorkspaceError, bounded_git, write_private_json
@@ -23,6 +25,7 @@ def capture_changes(
     patch_limit: int,
     file_limit: int,
     count_limit: int,
+    portable: bool = False,
 ) -> dict[str, object]:
     review: dict[str, object] = {
         "complete": False,
@@ -59,11 +62,28 @@ def capture_changes(
         ):
             raise WorkspaceError("Git worktree location changed")
         common = read("rev-parse", "--path-format=absolute", "--git-common-dir").strip()
-        expected = bounded_git(
-            source,
-            ("rev-parse", "--path-format=absolute", "--git-common-dir"),
-            timeout=min(30, max(0.001, deadline - time.monotonic())),
-        ).strip()
+        if portable:
+            metadata = workspace.path.parent / "metadata" / "setup.json"
+            require_private(metadata, directory=False)
+            setup = json.loads(metadata.read_text())
+            gitdir = workspace.path / ".git"
+            if gitdir.is_symlink() or not gitdir.is_dir():
+                raise WorkspaceError("portable Git directory changed")
+            info = gitdir.stat()
+            if (
+                setup.get("layout") != "portable_repository"
+                or setup.get("workspace_id") != str(workspace.id)
+                or setup.get("base_commit") != workspace.base_commit
+                or setup.get("git_directory_identity") != [info.st_dev, info.st_ino]
+            ):
+                raise WorkspaceError("portable Git ownership changed")
+            expected = os.fsencode(gitdir.resolve())
+        else:
+            expected = bounded_git(
+                source,
+                ("rev-parse", "--path-format=absolute", "--git-common-dir"),
+                timeout=min(30, max(0.001, deadline - time.monotonic())),
+            ).strip()
         if (
             common != expected
             or read("symbolic-ref", "HEAD").decode().strip() != f"refs/heads/{workspace.branch}"

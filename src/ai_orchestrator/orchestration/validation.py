@@ -444,6 +444,7 @@ class ResultValidator:
                     patch_limit=self.options.max_patch_bytes,
                     file_limit=self.options.max_file_bytes,
                     count_limit=self.options.max_inventory_files,
+                    portable=store.profiles.get(attempt.profile_id).container is not None,
                 )
                 if not review.get("complete"):
                     failure = failure or Failure(
