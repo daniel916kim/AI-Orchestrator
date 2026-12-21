@@ -34,10 +34,16 @@ def bounded_git(
     timeout: float = 30,
     config: tuple[str, ...] = (),
     allowed_codes: tuple[int, ...] = (0,),
+    index_file: Path | None = None,
+    isolated_config: bool = False,
 ) -> bytes:
     """Run explicit local Git operations without hooks or inherited Git overrides."""
     environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     environment.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    if index_file is not None:
+        environment["GIT_INDEX_FILE"] = str(index_file)
+    if isolated_config:
+        environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
     try:
         process = subprocess.Popen(
             [

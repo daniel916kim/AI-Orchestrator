@@ -72,6 +72,24 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
                     (str(run_id),),
                 )
             ]
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE name='integrations'").fetchone():
+            for table in ("integrations", "integration_steps", "change_bundles"):
+                result[table] = [
+                    dict(row)
+                    for row in connection.execute(
+                        f"SELECT * FROM {table} WHERE run_id=? ORDER BY rowid LIMIT 64",
+                        (str(run_id),),
+                    )
+                ]
+            result["unapplied_bundles"] = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT b.* FROM change_bundles b WHERE b.run_id=? AND NOT EXISTS "
+                    "(SELECT 1 FROM integration_steps s WHERE s.attempt_id=b.attempt_id "
+                    "AND s.state='applied') ORDER BY b.rowid LIMIT 64",
+                    (str(run_id),),
+                )
+            ]
         result["last_event_id"] = connection.execute(
             "SELECT coalesce(max(id),0) FROM events WHERE run_id=?", (str(run_id),)
         ).fetchone()[0]

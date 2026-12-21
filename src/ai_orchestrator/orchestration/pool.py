@@ -1,6 +1,7 @@
 """Live graph ownership. Reservations are consumed once and never replayed."""
 
 import asyncio
+import threading
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -14,6 +15,8 @@ from ai_orchestrator.storage.repositories import Store
 from .backend import PtyExecutionBackend, PtyExecutionHandle
 from .coordinator import Coordinator, Dispatch, OwnershipError
 from .handoffs import HandoffError, Handoffs
+from .integration import Integration
+from .scheduler import TERMINAL_TASKS
 from .submission import PreparedSubmission, RunSpec, prepare_submission
 from .validation import ResultValidator
 
@@ -46,6 +49,35 @@ class RunPool:
         self.git = asyncio.Lock()
         self.validation = asyncio.Semaphore(1)
         self.cancellation: asyncio.Task[None] | None = None
+        self.integration_cancel = threading.Event()
+        self.integration_job: asyncio.Task[bool] | None = None
+        self.integration_done = asyncio.Event()
+
+    def _integrate(self) -> bool:
+        with Database(self.config.state_dir) as db:
+            integration = Integration(
+                Coordinator(Store(db), self.coordinator.run_id, self.coordinator.owner_id),
+                self.integration_cancel,
+            )
+            integration.run()
+            return integration.clean
+
+    async def _integration(self) -> None:
+        async with self.git:
+            if self.cancelled:
+                return
+            work = self.coordinator.reserve_work("git", at=now())
+            if work is None:
+                return
+            clean = False
+            try:
+                self.integration_job = asyncio.create_task(asyncio.to_thread(self._integrate))
+                clean = await asyncio.shield(self.integration_job)
+            finally:
+                try:
+                    self.coordinator.finish_work(work, cleanup_confirmed=clean, at=now())
+                finally:
+                    self.integration_done.set()
 
     def _prepare(self, dispatch: Dispatch) -> PreparedSubmission:
         with Database(self.config.state_dir) as db:
@@ -230,6 +262,21 @@ class RunPool:
                 if not self.cancelled and not self.failed:
                     Handoffs(self.coordinator).refresh()
                 _, outcome, capacity = self.coordinator.inspect()
+                if (
+                    not self.cancelled
+                    and not self.failed
+                    and not capacity.cleanup_hold
+                    and all(t.task.state in TERMINAL_TASKS for t in self.coordinator._tasks())
+                    and not (
+                        capacity.occupied_sessions
+                        or capacity.occupied_validations
+                        or capacity.occupied_preparations
+                        or capacity.occupied_git
+                    )
+                    and self.integration_job is None
+                ):
+                    await self._integration()
+                    _, outcome, capacity = self.coordinator.inspect()
                 if outcome.state is not RunState.RUNNING:
                     run = self.store.runs.get(self.coordinator.run_id)
                     if run.state is RunState.RUNNING:
@@ -254,6 +301,7 @@ class RunPool:
             # Lost authority already forbids dispatch. Retain only live handle authority.
             self.failed = True
         self.cancelled = True
+        self.integration_cancel.set()
         if self.cancellation is None:
             self.cancellation = asyncio.create_task(self._cancel_owned())
 
@@ -267,6 +315,9 @@ class RunPool:
         for task in tuple(self.validations):
             task.cancel()
         await asyncio.gather(*self.jobs.values(), return_exceptions=True)
+        if self.integration_job is not None:
+            await asyncio.gather(self.integration_job, return_exceptions=True)
+            await self.integration_done.wait()
         # A collected attempt may still be queued for validation when the fence lands.
         for attempt_id in self.jobs:
             try:

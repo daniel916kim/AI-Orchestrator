@@ -464,6 +464,7 @@ class ResultValidator:
                     file_limit=self.options.max_file_bytes,
                     count_limit=self.options.max_inventory_files,
                     portable=store.profiles.get(attempt.profile_id).container is not None,
+                    complete_bundle=graph is not None,
                 )
                 if not review.get("complete"):
                     failure = failure or Failure(
@@ -566,6 +567,20 @@ class ResultValidator:
                             ),
                         )
                 if accepted:
+                    if graph is not None:
+                        from .bundles import digest
+
+                        manifest = directory / "bundle.json"
+                        database.connection.execute(
+                            "INSERT INTO change_bundles VALUES (?,?,?,?,?)",
+                            (
+                                str(owner.attempt_id),
+                                str(owner.run_id),
+                                manifest.relative_to(database.paths.root).as_posix(),
+                                digest(manifest.read_bytes()),
+                                workspace.base_commit,
+                            ),
+                        )
                     store.attempts.update(
                         attempt, attempt.accept_result(result), at=datetime.now(UTC)
                     )

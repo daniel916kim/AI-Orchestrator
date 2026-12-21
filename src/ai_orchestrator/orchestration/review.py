@@ -27,6 +27,7 @@ def capture_changes(
     file_limit: int,
     count_limit: int,
     portable: bool = False,
+    complete_bundle: bool = False,
 ) -> dict[str, object]:
     review: dict[str, object] = {
         "complete": False,
@@ -90,7 +91,8 @@ def capture_changes(
             or read("symbolic-ref", "HEAD").decode().strip() != f"refs/heads/{workspace.branch}"
         ):
             raise WorkspaceError("Git workspace ownership or branch changed")
-        read("merge-base", "--is-ancestor", workspace.base_commit, "HEAD")
+        if not complete_bundle:
+            read("merge-base", "--is-ancestor", workspace.base_commit, "HEAD")
         filter_keys = read(
             "config", "--null", "--name-only", "--get-regexp", "^filter\\.", codes=(0, 1)
         ).split(b"\0")
@@ -151,6 +153,21 @@ def capture_changes(
             else:
                 inventory.append({"path": reference, "kind": "special-file-not-read"})
         write_private_json(directory / "untracked.json", {"files": inventory})
+        if complete_bundle:
+            from .bundles import capture_bundle
+
+            review["bundle"] = capture_bundle(
+                workspace.path,
+                workspace.base_commit,
+                directory,
+                cancel,
+                deadline,
+                config=tuple(settings),
+                patch_limit=patch_limit,
+                file_limit=file_limit,
+                count_limit=count_limit,
+            )
+            review["limitations"] = []
         review.update(
             complete=True,
             patch="changes.patch",

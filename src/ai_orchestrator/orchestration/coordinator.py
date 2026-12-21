@@ -25,7 +25,15 @@ from ai_orchestrator.domain.models import Attempt
 from ai_orchestrator.domain.states import RunState, TaskState
 from ai_orchestrator.storage.repositories import Store
 
-from .scheduler import Aggregate, Capacity, Schedule, TaskSnapshot, aggregate, schedule
+from .scheduler import (
+    Aggregate,
+    Capacity,
+    Schedule,
+    StageOutcome,
+    TaskSnapshot,
+    aggregate,
+    schedule,
+)
 
 
 class OwnershipError(RuntimeError):
@@ -139,6 +147,7 @@ class Coordinator:
             self.db.connection.execute(
                 "SELECT 1 FROM dispatch_reservations WHERE cleanup_uncertain=1 "
                 "UNION ALL SELECT 1 FROM coordinator_work WHERE cleanup_uncertain=1 "
+                "UNION ALL SELECT 1 FROM integrations WHERE state='interrupted' "
                 "UNION ALL SELECT 1 FROM coordinators WHERE ownership_lost=1 LIMIT 1"
             ).fetchone()
         )
@@ -217,10 +226,27 @@ class Coordinator:
                 raise OwnershipError("coordinator is not initialized")
             tasks, capacity = self._tasks(), self._capacity()
             cancelled = bool(row["cancelled"])
+            integrated = self.db.connection.execute(
+                "SELECT state FROM integrations WHERE run_id=?", (str(self.run_id),)
+            ).fetchone()
+            integration = StageOutcome.PENDING
+            if integrated is not None:
+                state = integrated[0]
+                integration = (
+                    StageOutcome.FAILED
+                    if state in ("failed", "conflicted", "partial")
+                    else StageOutcome.RUNNING
+                    if state in ("preparing", "running")
+                    else StageOutcome(state)
+                )
             return (
                 schedule(tasks, capacity, cancelled=cancelled),
                 aggregate(
-                    tasks, capacity, cancelled=cancelled, ownership_lost=bool(row["ownership_lost"])
+                    tasks,
+                    capacity,
+                    cancelled=cancelled,
+                    ownership_lost=bool(row["ownership_lost"]),
+                    integration=integration,
                 ),
                 capacity,
             )

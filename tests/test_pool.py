@@ -186,7 +186,7 @@ class PoolTests(IsolatedAsyncioTestCase):
         assert self.service.job is not None
         await asyncio.wait_for(asyncio.shield(self.service.job), 10)
         self.assertTrue(all(t.accepted for t in pool.coordinator._tasks()))
-        self.assertEqual(pool.coordinator.inspect()[1].phase, "integration")
+        self.assertEqual(pool.coordinator.inspect()[1].phase, "combined_checks")
         self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "running")
 
     async def test_capacity_one_and_recorded_base_survives_source_advance(self) -> None:
@@ -771,3 +771,76 @@ class PoolTests(IsolatedAsyncioTestCase):
         self.assertEqual(
             self.db.connection.execute("SELECT count(*) FROM attempts").fetchone()[0], 0
         )
+
+    async def test_pool_integrates_disjoint_edits_after_all_tasks_settle(self) -> None:
+        await self.start()
+        await self.waiting(2)
+        pool = self.service.pool
+        assert pool is not None
+        for i, handle in enumerate(pool.handles.values()):
+            (handle.request.workspace.path / f"edit-{i}.txt").write_text(f"edit {i}\n")
+        for task in pool.coordinator._tasks():
+            await self.answer(task.task.id)
+        assert self.service.job is not None
+        await asyncio.wait_for(asyncio.shield(self.service.job), 15)
+        record = self.db.connection.execute("SELECT * FROM integrations").fetchone()
+        self.assertEqual(record["state"], "succeeded")
+        root = Path(record["workspace_path"])
+        self.assertEqual((root / "edit-0.txt").read_text(), "edit 0\n")
+        self.assertEqual((root / "edit-1.txt").read_text(), "edit 1\n")
+        self.assertEqual(pool.coordinator.inspect()[1].phase, "combined_checks")
+        self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "running")
+        self.assertFalse((self.repo / "edit-0.txt").exists())
+
+    async def test_cancel_during_integration_keeps_ipc_responsive_and_joins_git_worker(
+        self,
+    ) -> None:
+        import threading
+
+        from ai_orchestrator.orchestration.integration import Integration
+
+        entered = threading.Event()
+        release = threading.Event()
+        original = Integration._git
+
+        def blocked(owner: Integration, root: Path, *args: str, limit: int = 1048576) -> bytes:
+            data = original(owner, root, *args, limit=limit)
+            if args[0] == "apply":
+                entered.set()
+                if not release.wait(10):
+                    raise RuntimeError("test Git barrier expired")
+            return data
+
+        with patch.object(Integration, "_git", blocked):
+            try:
+                await self.start()
+                await self.waiting(2)
+                pool = self.service.pool
+                assert pool is not None
+                for task in pool.coordinator._tasks():
+                    await self.answer(task.task.id)
+                self.assertTrue(await asyncio.to_thread(entered.wait, 10))
+                self.assertEqual(pool.coordinator.inspect()[2].occupied_git, 1)
+                response = await asyncio.wait_for(
+                    self.service._dispatch(
+                        str(uuid4()),
+                        "cancel",
+                        {"run_id": str(pool.coordinator.run_id)},
+                        uuid4(),
+                        set(),
+                    ),
+                    1,
+                )
+                self.assertNotIn("error", response)
+            finally:
+                release.set()
+            assert pool.cancellation is not None
+            await asyncio.wait_for(pool.cancellation, 10)
+            assert self.service.job is not None
+            await asyncio.wait_for(asyncio.shield(self.service.job), 10)
+        record = self.db.connection.execute("SELECT * FROM integrations").fetchone()
+        self.assertEqual(record["state"], "cancelled")
+        self.assertEqual(record["checkpoint"], self.commit)
+        self.assertEqual(pool.coordinator.inspect()[2].occupied_git, 0)
+        self.assertTrue(all(task.accepted for task in pool.coordinator._tasks()))
+        self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "cancelled")

@@ -105,6 +105,8 @@ class Supervisor:
                 "SELECT 1 FROM start_requests WHERE response IS NULL "
                 "UNION ALL SELECT 1 FROM dispatch_reservations WHERE state!='released' "
                 "UNION ALL SELECT 1 FROM coordinator_work WHERE released=0 "
+                "UNION ALL SELECT 1 FROM integrations "
+                "WHERE state IN ('preparing','running','interrupted') "
                 "UNION ALL SELECT 1 FROM coordinators WHERE ownership_lost=1 LIMIT 1"
             ).fetchone()
         )

@@ -1096,3 +1096,57 @@ or a replacement attempt. Missing outputs remain unaccepted. Further work needs
 a new explicit submission. Automated handoff and clarification tests use the
 production pool with fake clients; real-client concurrent acceptance remains
 step 8. Integration and combined validation remain steps 5–6.
+
+## Phase 3 change bundles and serialized integration (step 5)
+
+Graph validation now captures an immutable `bundle.patch` and `bundle.json`
+before accepting an attempt. The private manifest records the resolved run base,
+completeness, patch size/digest, and changed-file paths, old/new Git object IDs,
+modes, sizes and content digests. `change_bundles` binds the manifest digest to
+the accepted attempt in the same acceptance transaction. Legacy single-task
+review behavior remains available.
+
+Capture uses a temporary private Git index initialized from the recorded base;
+worker commits and the worker index cannot choose the export base. Patches
+include tracked edits, deletions, executable modes, binary contents, and new
+files (including ignored files). Reserved inputs and the final-message runtime
+file are excluded. Changed symlinks, submodules, hard-linked files, special files,
+unsafe paths and incomplete captures prevent acceptance. Git filter programs are
+disabled; attribute transformations that change exported bytes are rejected.
+Default capture bounds are 16 MiB per file, 8 MiB total changed-file content and
+patch output, 4,096 changed files, and 100,000 inspected filesystem entries.
+Bundle files are private and read-only; integration rechecks their digests.
+
+After task outcomes settle and cleanup is confirmed, `RunPool` uses its existing
+Git lock/reservation to run `Integration` off the event loop. The integration
+workspace is a separate private Git repository under
+`runs/RUN_ID/integration/workspace`, with a unique
+`ai-orchestrator/integration/RUN_ID/UUID` branch. It fetches only the recorded
+source commit and never modifies the user's branch, index or working files.
+Accepted bundles apply in stable topological/specification order using
+`git apply --3way --index`. Each accepted application produces an orchestrator
+commit with explicit local identity; hooks, signing and inherited system/global
+Git configuration are disabled. Integration does not commit worker workspaces.
+
+Migration 006 records setup intent and every application intent before Git
+writes. Each applied step records its source attempt, manifest digest, previous
+checkpoint and verified resulting commit. An unfinished intent or a write without
+a verified database checkpoint is never replayed. Interrupted integration holds
+new execution for inspection, including after supervisor restart.
+Cancellation fences new operations, joins the current bounded Git operation,
+and retains evidence. Operations have a 30-second maximum and integration has a
+five-minute budget; evidence reads have separate five-second bounds.
+
+Conflicts stop later applications and retain the last verified checkpoint,
+unmerged index, worktree, conflicting paths and bounded diagnostics. Inspection
+includes integration/step records, bundle references and the unapplied inventory.
+A failed graph can retain a labelled `partial` preview of accepted work; its
+failed tasks remain failed. Integration failure preserves accepted task results.
+Successful integration leaves the run `running` at `combined_checks`: combined
+validation/reporting remains step 6, graph CLI presentation step 7, and real
+concurrent-client acceptance step 8. No new real-client capability is claimed.
+
+```sh
+python -m unittest discover -s tests -p test_integration.py -v
+python -m unittest discover -s tests -p test_pool.py -v
+```

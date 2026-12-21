@@ -23,7 +23,9 @@ execution/adapter protocols, configuration, and SQLite storage are implemented.
 The shared POSIX PTY transport and owned-process helpers are also implemented;
 the spike console and integrated fixture checks use that same implementation.
 The detached supervisor, graph scheduling and reservation-driven pool are implemented.
-Artifact handoffs and integration remain later Phase 3 steps.
+Verified artifact handoffs, complete change bundles and serial integration in a
+private run-owned repository are implemented. Combined validation/reporting and
+graph CLI presentation remain later Phase 3 steps.
 The development harness still cancels its client when it closes; background
 execution and reconnect use the supervisor service.
 
@@ -113,12 +115,13 @@ historical native evidence and version-specific details.
 Step 8 has a [real acceptance procedure](CLI_ACCEPTANCE.md), private disposable
 fixtures, and a production-CLI rejection audit. Real coding/detach/cancellation
 acceptance passed for the registered Linux container profile on the tested macOS
-host. Phase 2 is complete for that configuration. Phase 3 steps 1–3 add graph
-admission, deterministic scheduling and concurrent backend/supervisor ownership.
-Fake-backed tests cover concurrent sessions, separate portable checkouts/container
-scopes, independent deadlines, cancellation and replay. Handoffs, integration,
+host. Phase 2 is complete for that configuration. Phase 3 steps 1–5 add graph
+admission, scheduling, concurrent backend ownership, verified handoffs and serial
+integration with durable application intents and verified checkpoints.
+Fake-backed tests cover session isolation, deadlines, cancellation, replay,
+change capture, conflicts and interrupted integration. Combined validation,
 graph CLI presentation and real concurrent acceptance remain later steps. See
-[the pool scope](../DEVELOPMENT.md#phase-3-backend-and-supervisor-pool-step-3). Exact prepared invocation
+[the integration scope](../DEVELOPMENT.md#phase-3-change-bundles-and-serialized-integration-step-5). Exact prepared invocation
 metadata is retained privately before spawn and must be correlated with durable
 launch evidence; preparation does not imply submission or acceptance.
 
