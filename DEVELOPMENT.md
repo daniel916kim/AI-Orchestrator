@@ -869,3 +869,65 @@ python -m pip wheel --no-deps --wheel-dir dist .
 The build backend and its dependencies are installed into a temporary isolated
 environment automatically. Keep `.venv/`, `dist/`, and generated runtime files
 out of Git. No `.env` file or provider API credentials are needed.
+
+## Phase 3 graph admission (step 1)
+
+`orchestration.submission.RunSpec` reads version-2 graph specifications; see
+[the graph example](examples/run-graph.json). This step provides a library admission
+boundary. The production CLI/supervisor still use the version-1 execution path;
+graph scheduling, dispatch, handoffs and integration are subsequent steps. Loading
+or admitting a graph does not launch clients or checks, deliver files, or prepare
+workspaces. An admitted graph remains pending until coordinator support exists.
+
+A version-2 document declares `goal`, `repository`, `base_revision`,
+`client_profile`, and an ordered `tasks` array. Optional `requirements` and `limits`
+supply execution defaults; limits also accept `max_sessions`. Optional
+`combined_checks` use the same named check format as task checks. Each task has a
+local `key`, `brief`, and nonempty `artifact_paths`; it may declare `dependencies`,
+`artifact_inputs`, `artifact_rules`, `checks`, and overrides for `client_profile`,
+`requirements`, and the active-time/transcript limits. Missing task override fields
+inherit run defaults. The existing capability gates apply to every effective task
+profile, including the default forced-cleanup requirement.
+
+Every task starts at the same recorded run commit. `source_mode` may only be
+`run_base` (also its default). Dependencies impose ordering and supply explicitly
+bound artifacts; they never inherit predecessor source edits. A binding contains
+`dependency` (a declared local task key), `artifact` (an exact declared producer
+output path), and `input_path` (a distinct file below `.ai-orchestrator-inputs/`).
+Outputs cannot occupy that reserved input area. Paths cannot overlap, including
+case-folded matches and ancestor/descendant collisions. Existing Git/application
+reserved paths remain forbidden. References to other runs, unknown fields,
+undeclared outputs, duplicate edges/keys, missing dependencies and cycles fail
+validation.
+
+Version-2 limits are 64 tasks, 256 dependency edges, 64 artifacts/checks/inputs per task,
+64 combined checks, 64 ASCII characters per task key, 32 KiB per string and
+128 KiB for both the incoming and normalized document. Bounds apply to file and
+mapping input. JSON files must be regular, nonsymlink UTF-8 files without duplicate
+keys. Version-1 documents retain their existing parser and execution behavior;
+`RunSpec` can also represent them as a single `task` node with their original
+normalized mapping and fingerprint.
+
+For programmatic admission, call
+`admit_submission(spec, config, store, request_id=uuid)` under the service's
+admission/cleanup fence. It validates profiles and resolves the requested base
+once, then commits the run, pending tasks, dependency edges, effective task specs,
+specification order, topological order, resolved source commit and start response
+in one transaction. It returns `AdmittedSubmission`, with no attempt/session/
+workspace allocation. A repeated UUID with the same normalized spec returns the
+stored run without resolving a moving ref again; changed content is rejected.
+Another nonterminal run or unfinished start reservation blocks admission. An
+admission response explicitly records `admitted: true` and `launched: false`.
+
+Forward migration 003 adds versioned `run_submissions` and ordered
+`submitted_tasks`, reusing existing domain records, `task_dependencies` and
+`start_requests`. Migrations 001/002 and existing serialized domain/events remain
+unchanged. Read-only history accepts Phase 2 databases without migrating them;
+writable opening migrates transactionally. Dispatch reservations and later
+handoff/integration/request records belong to the steps introducing those actions.
+
+Run the graph admission tests with:
+
+```sh
+python -m unittest discover -s tests -p test_graph_submission.py -v
+```

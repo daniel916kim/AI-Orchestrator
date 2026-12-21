@@ -30,7 +30,7 @@ from ai_orchestrator.orchestration.ipc import (
 from ai_orchestrator.orchestration.submission import TaskSpec
 from ai_orchestrator.orchestration.supervisor import ensure_running
 from ai_orchestrator.orchestration.workspaces import git
-from ai_orchestrator.storage.database import Database, _initial_migration
+from ai_orchestrator.storage.database import SCHEMA_VERSION, Database, _initial_migration
 from ai_orchestrator.storage.repositories import Store
 
 
@@ -329,9 +329,12 @@ class SupervisorTests(SupervisorFixture):
         connection.close()
         path.chmod(0o600)
         with Database(self.state) as db:
-            self.assertEqual(db.connection.execute("PRAGMA user_version").fetchone()[0], 2)
             self.assertEqual(
-                db.connection.execute("SELECT count(*) FROM schema_migrations").fetchone()[0], 2
+                db.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
+            )
+            self.assertEqual(
+                db.connection.execute("SELECT count(*) FROM schema_migrations").fetchone()[0],
+                SCHEMA_VERSION,
             )
             db.connection.execute("SELECT * FROM start_requests")
 

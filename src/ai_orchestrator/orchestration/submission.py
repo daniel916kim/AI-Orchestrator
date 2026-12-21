@@ -1,14 +1,15 @@
-"""Strict single-task specifications and durable preparation, without launching clients."""
+"""Versioned task/graph specifications, atomic admission, and isolated preparation."""
 
 import hashlib
 import json
 import os
+import re
 import stat
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from ai_orchestrator.adapters.codex_profile import (
     FINAL_MESSAGE_FILENAME,
@@ -499,3 +500,564 @@ def prepare_submission(spec: TaskSpec, config: AppConfig, store: Store) -> Prepa
     except BaseException:
         setup.fail()
         raise
+
+
+MAX_TASKS = 64
+MAX_EDGES = 256
+MAX_FIELD_BYTES = 32 * 1024
+MAX_TASK_ITEMS = 64
+INPUT_DIRECTORY = ".ai-orchestrator-inputs"
+
+
+def _bounded_payload(value: object) -> None:
+    """Apply the same bounds to IPC, file, and programmatic submissions."""
+
+    def visit(item: object) -> None:
+        if isinstance(item, str):
+            v.text(item, "specification string", empty=True)
+            if len(item.encode("utf-8")) > MAX_FIELD_BYTES:
+                raise SpecificationError("specification string exceeds byte limit")
+        elif isinstance(item, Mapping):
+            for key, child in item.items():
+                visit(key)
+                visit(child)
+        elif isinstance(item, (list, tuple)):
+            for child in item:
+                visit(child)
+
+    visit(value)
+    if len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode()) > MAX_SPEC_BYTES:
+        raise SpecificationError("run specification exceeds byte limit")
+
+
+def _key(value: object) -> str:
+    key = _text(value)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", key):
+        raise SpecificationError("task key must be a local identifier of at most 64 characters")
+    return key
+
+
+def _overlap(first: str, second: str) -> bool:
+    # Conservative across supported case-sensitive and case-insensitive hosts.
+    a, b = Path(first.casefold()), Path(second.casefold())
+    return a == b or a in b.parents or b in a.parents
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactBinding:
+    dependency: str
+    artifact: str
+    input_path: str
+
+    def __post_init__(self) -> None:
+        _key(self.dependency)
+        _file_reference(self.artifact)
+        _file_reference(self.input_path)
+        if Path(self.input_path).parts[0] != INPUT_DIRECTORY:
+            raise SpecificationError("artifact inputs must be below .ai-orchestrator-inputs/")
+        if len(Path(self.input_path).parts) < 2:
+            raise SpecificationError("artifact input must name a file")
+
+    @classmethod
+    def from_mapping(cls, value: object) -> "ArtifactBinding":
+        data = _object(value, {"dependency", "artifact", "input_path"})
+        return cls(_text(data["dependency"]), _text(data["artifact"]), _text(data["input_path"]))
+
+
+@dataclass(frozen=True, slots=True)
+class GraphTaskSpec:
+    key: str
+    execution: TaskSpec
+    dependencies: tuple[str, ...] = ()
+    artifact_inputs: tuple[ArtifactBinding, ...] = ()
+
+    def __post_init__(self) -> None:
+        _key(self.key)
+        if not isinstance(self.execution, TaskSpec):
+            raise SpecificationError("graph task requires a task specification")
+        v.unique_tuple(self.dependencies, str, "dependencies")
+        v.unique_tuple(self.artifact_inputs, ArtifactBinding, "artifact inputs")
+        for dependency in self.dependencies:
+            _key(dependency)
+
+    def validate_paths(self) -> None:
+        spec = self.execution
+        if (
+            max(len(spec.artifact_paths), len(spec.checks), len(self.artifact_inputs))
+            > MAX_TASK_ITEMS
+        ):
+            raise SpecificationError("too many task artifacts, checks, or inputs")
+        paths = (*spec.artifact_paths, *(binding.input_path for binding in self.artifact_inputs))
+        if any(_overlap(a, b) for i, a in enumerate(paths) for b in paths[i + 1 :]):
+            raise SpecificationError("artifact output and input paths must be distinct")
+        if any(_overlap(path, INPUT_DIRECTORY) for path in spec.artifact_paths):
+            raise SpecificationError("artifact outputs cannot target the reserved input area")
+
+    def to_mapping(self) -> dict[str, object]:
+        execution = self.execution.to_mapping()
+        for name in ("schema_version", "repository", "base_revision"):
+            del execution[name]
+        return {
+            "key": self.key,
+            **execution,
+            "dependencies": list(self.dependencies),
+            "artifact_inputs": [asdict(binding) for binding in self.artifact_inputs],
+            "source_mode": "run_base",
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RunSpec:
+    """Normalized graph; dependencies supply artifacts, never inherited source edits."""
+
+    goal: str
+    repository: Path
+    base_revision: str
+    client_profile: str
+    tasks: tuple[GraphTaskSpec, ...]
+    combined_checks: tuple[CheckSpec, ...] = ()
+    limits: LimitOverrides = LimitOverrides()
+    max_sessions: int | None = None
+    requirements: CodexRequirements = field(
+        default_factory=lambda: CodexRequirements(needs_write=True)
+    )
+    schema_version: int = 2
+    legacy: TaskSpec | None = None
+
+    def __post_init__(self) -> None:
+        v.integer(self.schema_version, "schema version")
+        if self.schema_version not in (1, 2) or (self.schema_version == 1) != (
+            self.legacy is not None
+        ):
+            raise SpecificationError("unsupported run specification version")
+        if self.legacy is not None:
+            legacy = self.legacy
+            if (
+                self.goal,
+                self.repository,
+                self.base_revision,
+                self.client_profile,
+                self.tasks,
+                self.combined_checks,
+                self.limits,
+                self.max_sessions,
+                self.requirements,
+            ) != (
+                legacy.brief,
+                legacy.repository,
+                legacy.base_revision,
+                legacy.client_profile,
+                (GraphTaskSpec("task", legacy),),
+                (),
+                legacy.limits,
+                None,
+                legacy.requirements,
+            ):
+                raise SpecificationError("legacy graph must preserve its original specification")
+        v.text(self.goal, "run goal")
+        if not isinstance(self.repository, Path) or not self.repository.is_absolute():
+            raise SpecificationError("repository must be an absolute Path")
+        v.text(self.base_revision, "base revision")
+        if self.base_revision.startswith("-"):
+            raise SpecificationError("base revision cannot be a Git option")
+        v.text(self.client_profile, "client profile")
+        if not isinstance(self.limits, LimitOverrides) or not isinstance(
+            self.requirements, CodexRequirements
+        ):
+            raise SpecificationError("invalid run policy or limits")
+        if self.max_sessions is not None:
+            v.integer(self.max_sessions, "session limit", minimum=1)
+        v.unique_tuple(self.tasks, GraphTaskSpec, "tasks")
+        v.unique_tuple(self.combined_checks, CheckSpec, "combined checks")
+        if not 1 <= len(self.tasks) <= MAX_TASKS or len(self.combined_checks) > MAX_TASK_ITEMS:
+            raise SpecificationError("run task or check count exceeds bounds")
+        if len({check.name for check in self.combined_checks}) != len(self.combined_checks):
+            raise SpecificationError("combined check names must be unique")
+        by_key = {task.key: task for task in self.tasks}
+        if len(by_key) != len(self.tasks):
+            raise SpecificationError("duplicate task key")
+        if sum(len(task.dependencies) for task in self.tasks) > MAX_EDGES:
+            raise SpecificationError("run dependency edge limit exceeded")
+        for task in self.tasks:
+            if self.schema_version == 2:
+                task.validate_paths()
+            if (task.execution.repository, task.execution.base_revision) != (
+                self.repository,
+                self.base_revision,
+            ):
+                raise SpecificationError("tasks must use the recorded run source")
+            if task.key in task.dependencies or any(key not in by_key for key in task.dependencies):
+                raise SpecificationError("self dependency or unknown dependency")
+            for binding in task.artifact_inputs:
+                if binding.dependency not in task.dependencies:
+                    raise SpecificationError("artifact binding must name a declared dependency")
+                if binding.artifact not in by_key[binding.dependency].execution.artifact_paths:
+                    raise SpecificationError("artifact binding names an undeclared output")
+        self.topological_keys()
+        if self.schema_version == 2:
+            _bounded_payload(self.to_mapping())
+
+    def topological_keys(self) -> tuple[str, ...]:
+        remaining = list(self.tasks)
+        ordered: list[str] = []
+        while remaining:
+            ready = next(
+                (task for task in remaining if set(task.dependencies) <= set(ordered)), None
+            )
+            if ready is None:
+                raise SpecificationError("dependency graph contains a cycle")
+            ordered.append(ready.key)
+            remaining.remove(ready)
+        return tuple(ordered)
+
+    @classmethod
+    def from_mapping(cls, value: object, *, base_dir: Path) -> "RunSpec":
+        try:
+            if (
+                isinstance(value, Mapping)
+                and type(value.get("schema_version")) is int
+                and value.get("schema_version") == 1
+            ):
+                legacy = TaskSpec.from_mapping(value, base_dir=base_dir)
+                return cls(
+                    legacy.brief,
+                    legacy.repository,
+                    legacy.base_revision,
+                    legacy.client_profile,
+                    (GraphTaskSpec("task", legacy),),
+                    limits=legacy.limits,
+                    requirements=legacy.requirements,
+                    schema_version=1,
+                    legacy=legacy,
+                )
+            _bounded_payload(value)
+            data = _object(
+                value,
+                {
+                    "schema_version",
+                    "goal",
+                    "repository",
+                    "base_revision",
+                    "client_profile",
+                    "limits",
+                    "requirements",
+                    "tasks",
+                    "combined_checks",
+                },
+            )
+            if type(data["schema_version"]) is not int or data["schema_version"] != 2:
+                raise SpecificationError("unsupported run specification version")
+            tasks, checks = data["tasks"], data.get("combined_checks", [])
+            if not isinstance(tasks, list) or not isinstance(checks, list):
+                raise SpecificationError("tasks and combined checks must be arrays")
+            limits = _object(
+                data.get("limits", {}),
+                {
+                    "max_sessions",
+                    "active_seconds_per_task",
+                    "transcript_bytes_per_session",
+                },
+            )
+            has_session_limit = "max_sessions" in limits
+            max_sessions = limits.pop("max_sessions", None)
+            if max_sessions is not None:
+                v.integer(max_sessions, "session limit", minimum=1)
+            elif has_session_limit:
+                raise SpecificationError("session limit cannot be null")
+            # Delegate execution defaults/overrides to the strict legacy execution schema.
+            template = TaskSpec.from_mapping(
+                {
+                    "schema_version": 1,
+                    "repository": data["repository"],
+                    "base_revision": data["base_revision"],
+                    "brief": data["goal"],
+                    "client_profile": data["client_profile"],
+                    "artifact_paths": ["placeholder"],
+                    "limits": limits,
+                    "requirements": data.get("requirements", {}),
+                },
+                base_dir=base_dir,
+            )
+            parsed: list[GraphTaskSpec] = []
+            for value_task in tasks:
+                task = _object(
+                    value_task,
+                    {
+                        "key",
+                        "brief",
+                        "dependencies",
+                        "artifact_paths",
+                        "artifact_rules",
+                        "artifact_inputs",
+                        "checks",
+                        "client_profile",
+                        "limits",
+                        "requirements",
+                        "source_mode",
+                    },
+                )
+                if task.get("source_mode", "run_base") != "run_base":
+                    raise SpecificationError(
+                        "implicit dependency source inheritance is unsupported"
+                    )
+                dependencies, inputs = task.get("dependencies", []), task.get("artifact_inputs", [])
+                if not isinstance(dependencies, list) or not isinstance(inputs, list):
+                    raise SpecificationError("dependencies and artifact inputs must be arrays")
+                execution = template.to_mapping() | {
+                    "brief": task["brief"],
+                    "artifact_paths": task["artifact_paths"],
+                    "checks": task.get("checks", []),
+                    "artifact_rules": task.get("artifact_rules", []),
+                    "client_profile": task.get("client_profile", template.client_profile),
+                    "limits": limits
+                    | _object(
+                        task.get("limits", {}),
+                        set(limits)
+                        | {
+                            "active_seconds_per_task",
+                            "transcript_bytes_per_session",
+                        },
+                    ),
+                    "requirements": {
+                        key: option
+                        for key, option in asdict(template.requirements).items()
+                        if key != "needs_write"
+                    }
+                    | _object(
+                        task.get("requirements", {}),
+                        set(asdict(template.requirements)) - {"needs_write"},
+                    ),
+                }
+                parsed.append(
+                    GraphTaskSpec(
+                        _key(task["key"]),
+                        TaskSpec.from_mapping(execution, base_dir=base_dir),
+                        tuple(_key(key) for key in dependencies),
+                        tuple(ArtifactBinding.from_mapping(binding) for binding in inputs),
+                    )
+                )
+            assert max_sessions is None or isinstance(max_sessions, int)
+            return cls(
+                _text(data["goal"]),
+                template.repository,
+                template.base_revision,
+                template.client_profile,
+                tuple(parsed),
+                tuple(CheckSpec.from_mapping(check) for check in checks),
+                template.limits,
+                max_sessions,
+                template.requirements,
+            )
+        except (KeyError, TypeError, ValueError, RecursionError):
+            raise SpecificationError(
+                "invalid run specification: check graph, fields, paths, and bounds"
+            ) from None
+
+    @classmethod
+    def load(cls, path: Path) -> "RunSpec":
+        def unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            result: dict[str, object] = {}
+            for key, value in pairs:
+                if key in result:
+                    raise SpecificationError("duplicate run specification field")
+                result[key] = value
+            return result
+
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise SpecificationError("run specification must be a regular file")
+                raw = stream.read(MAX_SPEC_BYTES + 1)
+            if len(raw) > MAX_SPEC_BYTES:
+                raise SpecificationError("run specification exceeds byte limit")
+            return cls.from_mapping(
+                json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs),
+                base_dir=path.absolute().parent,
+            )
+        except (UnicodeError, json.JSONDecodeError, RecursionError):
+            raise SpecificationError("run specification is not valid bounded UTF-8 JSON") from None
+
+    def to_mapping(self) -> dict[str, object]:
+        if self.legacy is not None:
+            return self.legacy.to_mapping()
+        requirements = asdict(self.requirements)
+        del requirements["needs_write"]
+        return {
+            "schema_version": 2,
+            "goal": self.goal,
+            "repository": str(self.repository),
+            "base_revision": self.base_revision,
+            "client_profile": self.client_profile,
+            "limits": {
+                **{
+                    key: float(value) if key == "active_seconds_per_task" else value
+                    for key, value in asdict(self.limits).items()
+                    if value is not None
+                },
+                **({"max_sessions": self.max_sessions} if self.max_sessions is not None else {}),
+            },
+            "requirements": requirements,
+            "tasks": [task.to_mapping() for task in self.tasks],
+            "combined_checks": [
+                {
+                    **asdict(check),
+                    "argv": list(check.argv),
+                    "timeout_seconds": float(check.timeout_seconds),
+                }
+                for check in self.combined_checks
+            ],
+        }
+
+    def fingerprint(self) -> str:
+        return hashlib.sha256(
+            json.dumps(
+                self.to_mapping(), sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode()
+        ).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class AdmittedSubmission:
+    run: Run
+    tasks: tuple[Task, ...]
+    base_commit: str
+    request_id: UUID
+
+
+def admit_submission(
+    spec: RunSpec, config: AppConfig, store: Store, *, request_id: UUID
+) -> AdmittedSubmission:
+    """Admit exactly once without preparing attempts or launching processes.
+
+    The caller owns the supervisor admission/capacity fence. Git inspection happens
+    outside the write transaction; all durable admission evidence commits together.
+    An existing request is checked before resolving a possibly moving source ref.
+    """
+    v.identifier(request_id, "start request id")
+    if config.state_dir.resolve() != store.db.paths.root:
+        raise ConfigurationError("configuration and store must use the same state directory")
+    if store.db.connection.in_transaction:
+        raise SpecificationError("admission cannot hold an outer database transaction")
+    digest = spec.fingerprint()
+
+    def existing() -> AdmittedSubmission | None:
+        row = store.db.connection.execute(
+            "SELECT digest FROM start_requests WHERE id=?", (str(request_id),)
+        ).fetchone()
+        if row is None:
+            return None
+        if row["digest"] != digest:
+            raise SpecificationError("start request identity has different specification content")
+        record = store.db.connection.execute(
+            "SELECT run_id,base_commit FROM run_submissions WHERE request_id=?", (str(request_id),)
+        ).fetchone()
+        if record is None:
+            raise SpecificationError("start request requires reconciliation")
+        task_rows = store.db.connection.execute(
+            "SELECT task_id FROM submitted_tasks WHERE run_id=? ORDER BY position",
+            (record["run_id"],),
+        ).fetchall()
+        return AdmittedSubmission(
+            store.runs.get(UUID(record["run_id"])),
+            tuple(store.tasks.get(UUID(row["task_id"])) for row in task_rows),
+            record["base_commit"],
+            request_id,
+        )
+
+    prior = existing()
+    if prior is not None:
+        return prior
+    profiles: dict[UUID, ClientProfile] = {}
+    for task in spec.tasks:
+        profile = config.select_client(task.execution.client_profile, needs_write=True)
+        if profile.container is None:
+            validate_profile(profile, task.execution.requirements)
+        else:
+            from ai_orchestrator.adapters.codex_linux import validate_linux_profile
+
+            validate_linux_profile(profile, task.execution.requirements)
+        profiles[profile.id] = profile
+    snapshot = inspect_repository(spec.repository, spec.base_revision)
+    now = datetime.now(UTC)
+    limits = spec.limits.apply(config.limits)
+    if spec.max_sessions is not None:
+        limits = replace(limits, max_sessions=spec.max_sessions)
+    run = Run(uuid4(), spec.goal, limits, now)
+    identifiers = {task.key: uuid4() for task in spec.tasks}
+    tasks = tuple(
+        Task(
+            identifiers[task.key],
+            run.id,
+            task.execution.brief,
+            CompletionCriteria(
+                task.execution.artifact_paths, tuple(c.name for c in task.execution.checks)
+            ),
+            tuple(identifiers[key] for key in task.dependencies),
+            specification_digest=task.execution.fingerprint(),
+        )
+        for task in spec.tasks
+    )
+    order = spec.topological_keys()
+    with store.db.transaction():
+        prior = existing()
+        if prior is not None:
+            return prior
+        if store.db.connection.execute(
+            "SELECT 1 FROM runs "
+            "WHERE state NOT IN ('succeeded','failed','cancelled','interrupted') "
+            "UNION ALL SELECT 1 FROM start_requests WHERE response IS NULL LIMIT 1"
+        ).fetchone():
+            raise SpecificationError("supervisor already has an unresolved or admitted run")
+        for profile in profiles.values():
+            try:
+                saved = store.profiles.get(profile.id)
+            except KeyError:
+                store.profiles.add(profile)
+            else:
+                if saved != profile:
+                    raise ConfigurationError("changed client settings require a new profile ID")
+        response = {
+            "version": 1,
+            "id": str(request_id),
+            "result": {
+                "run_id": str(run.id),
+                "admitted": True,
+                "launched": False,
+            },
+        }
+        store.db.connection.execute(
+            "INSERT INTO start_requests(id,digest,response) VALUES (?,?,?)",
+            (str(request_id), digest, json.dumps(response)),
+        )
+        store.runs.add(run)
+        store.tasks.add_many(tasks, at=now)
+        store.db.connection.execute(
+            "INSERT INTO run_submissions VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                str(run.id),
+                str(request_id),
+                1,
+                spec.schema_version,
+                digest,
+                json.dumps(spec.to_mapping(), allow_nan=False),
+                str(snapshot.repository),
+                snapshot.commit,
+                int(snapshot.source_dirty),
+            ),
+        )
+        store.db.connection.executemany(
+            "INSERT INTO submitted_tasks VALUES (?,?,?,?,?,?)",
+            (
+                (
+                    str(task.id),
+                    str(run.id),
+                    entry.key,
+                    index,
+                    order.index(entry.key),
+                    json.dumps(entry.to_mapping(), allow_nan=False),
+                )
+                for index, (task, entry) in enumerate(zip(tasks, spec.tasks, strict=True))
+            ),
+        )
+    return AdmittedSubmission(run, tasks, snapshot.commit, request_id)
