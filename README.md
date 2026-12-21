@@ -38,4 +38,8 @@ local image/version, explicit Docker socket and client-managed login volume.
 Container attempts use self-contained Git checkouts; native attempts use linked
 worktrees. Native macOS Codex tool cleanup remains UNKNOWN and blocked by the
 default cleanup requirement. Codex exec live input and resume remain unsupported.
-Concurrency, dependency scheduling, integration and automatic recovery are future work.
+Phase 3 graph admission, dependency scheduling and the supervisor session pool
+are implemented through the library/IPC API, with deterministic fake-client tests.
+Artifact handoffs, integration, graph CLI presentation and real concurrent-client
+acceptance remain in later steps. See [the current scope](DEVELOPMENT.md#phase-3-backend-and-supervisor-pool-step-3).
+Automatic recovery remains future work.

@@ -983,11 +983,63 @@ handles remain the caller's responsibility until cleanup is verified.
 
 Migration 004 adds versioned coordinator ownership and unique per-task dispatch
 reservations, input gates, and bounded worker leases. It preserves earlier
-migrations and history. The CLI/supervisor still execute the version-1 path;
-connecting this coordinator to the backend is step 3. No real concurrent-client
+migrations and history. The original step-2 library boundary launches no clients;
+step 3 below connects it to the production supervisor/backend. No real concurrent-client
 capability is claimed by these library tests.
 
 ```sh
 python -m unittest discover -s tests -p test_scheduler.py -v
 python -m unittest discover -s tests -p test_coordinator.py -v
+```
+
+
+## Phase 3 backend and supervisor pool (step 3)
+
+`Supervisor` accepts version-2 `RunSpec` values through the existing bounded IPC
+`start` method. It returns the durable admission response (`run_id`,
+`admitted: true`, `launched: false`), independently of workspace preparation or
+client launch. One nonterminal run is admitted at a time, including a graph
+waiting for handoff or integration evidence. Version-1 launch acknowledgements
+and completion behavior remain unchanged. CLI graph parsing/presentation is
+still scheduled for step 7; use the library/IPC boundary for this increment.
+
+`orchestration.pool.RunPool` consumes only newly committed reservations. Each
+attempt has a unique session, workspace, branch, transcript and container scope.
+All workspaces use the admitted full source commit, even if the source branch
+moves before another task dispatches. Dependency edits are never inherited.
+Private controller metadata binds the focused brief before attempt creation.
+Every preparation repeats the registered profile/policy checks.
+
+The backend keeps attempt-keyed execution handles, with one thread-local SQLite
+connection, adapter and transport per live execution. A graph launch requires
+its dispatch identity and current coordinator owner. Existing unowned sessions,
+unconfirmed cleanup and unfinished validation outside owned work block launch.
+Per-task active-time and transcript overrides remain independent. Confirmed live
+input waits pause their owner's active clock while retaining capacity.
+
+The pool uses the admitted session limit (default two), two preparation
+reservations, one Git worker and one validation worker. Preparation and validation
+Git operations serialize; blocking Git/check operations execute outside the
+service event loop and write transactions. Validation accepts only its task and
+attempt while graph run finalization stays with the coordinator. Output remains
+bounded per session and subscriber; event cursors replay globally ordered,
+committed observations with attempt/session provenance.
+
+Whole-run cancellation commits the dispatch fence before acknowledging IPC,
+then cancels every owned client and validation worker. Preparation is joined and
+its late result cannot launch. Shutdown waits for all owned work and refuses
+unconfirmed cleanup. Restart observes unresolved runs, reservations and work
+leases as reconciliation holds; it never replays a saved launch or adopts a PID.
+Live input selection uses the request's exact attempt owner.
+
+Artifact-bound consumers remain unavailable until step 4 supplies verified
+handoffs. All accepted tasks leave a graph in `running` at the `integration`
+stage until steps 5–6 provide integration and combined validation. A settled
+failed/interrupted/cancelled graph can finalize after confirmed cleanup.
+The new deterministic fake-client tests establish pool behavior, not new Codex
+or host compatibility. Real concurrent container acceptance remains step 8.
+
+```sh
+python -m unittest discover -s tests -p test_pool.py -v
+python -m unittest discover -s tests -p test_supervisor.py -v
 ```

@@ -25,6 +25,7 @@ from ai_orchestrator.storage.paths import require_private
 from ai_orchestrator.storage.repositories import Store
 
 from .backend import PtyExecutionBackend, PtyExecutionHandle
+from .coordinator import Coordinator
 from .ipc import (
     MAX_MESSAGE,
     VERSION,
@@ -38,7 +39,15 @@ from .ipc import (
     receive,
     send,
 )
-from .submission import MAX_SPEC_BYTES, PreparedSubmission, TaskSpec, prepare_submission
+from .pool import RunPool
+from .submission import (
+    MAX_SPEC_BYTES,
+    PreparedSubmission,
+    RunSpec,
+    TaskSpec,
+    admit_submission,
+    prepare_submission,
+)
 from .validation import ResultValidator
 
 TERMINAL_RUNS = "'succeeded','failed','cancelled','interrupted'"
@@ -85,12 +94,17 @@ class Supervisor:
         self.job: asyncio.Task[None] | None = None
         self.ready: asyncio.Future[dict[str, object]] | None = None
         self.handle: PtyExecutionHandle | None = None
+        self.pool: RunPool | None = None
+        self.admitting = False
         self.reconciliation_required = bool(
             store.db.connection.execute(
                 f"SELECT 1 FROM runs WHERE state NOT IN ({TERMINAL_RUNS}) LIMIT 1"
             ).fetchone()
             or store.db.connection.execute(
-                "SELECT 1 FROM start_requests WHERE response IS NULL LIMIT 1"
+                "SELECT 1 FROM start_requests WHERE response IS NULL "
+                "UNION ALL SELECT 1 FROM dispatch_reservations WHERE state!='released' "
+                "UNION ALL SELECT 1 FROM coordinator_work WHERE released=0 "
+                "UNION ALL SELECT 1 FROM coordinators WHERE ownership_lost=1 LIMIT 1"
             ).fetchone()
         )
 
@@ -155,11 +169,63 @@ class Supervisor:
                 # An interrupted preparation is never safe to repeat under the same ID.
                 ready.set_result(_reply(identity, error="reconciliation_required"))
 
+    def _admit(self, spec: RunSpec, identity: str) -> UUID:
+        with Database(self.config.state_dir) as db:
+            return admit_submission(spec, self.config, Store(db), request_id=UUID(identity)).run.id
+
+    async def _start_graph(self, identity: str, spec: RunSpec) -> dict[str, object]:
+        existing = self.store.db.connection.execute(
+            "SELECT digest,response FROM start_requests WHERE id=?", (identity,)
+        ).fetchone()
+        if existing is not None:
+            if existing["digest"] != spec.fingerprint():
+                return _reply(identity, error="request_id_conflict")
+            if existing["response"] is not None:
+                return dict(json.loads(existing["response"]))
+            return _reply(identity, error="reconciliation_required")
+        if self.reconciliation_required or self.stopping.is_set():
+            return _reply(identity, error="reconciliation_required")
+        if (
+            self.admitting
+            or (self.job is not None and not self.job.done())
+            or self.store.db.connection.execute(
+                f"SELECT 1 FROM runs WHERE state NOT IN ({TERMINAL_RUNS}) LIMIT 1"
+            ).fetchone()
+        ):
+            return _reply(identity, error="busy")
+        self.backend.require_capacity()
+        self.admitting = True
+        try:
+            run_id = await asyncio.to_thread(self._admit, spec, identity)
+            coordinator = Coordinator(self.store, run_id, UUID(self.instance_id))
+            coordinator.initialize(at=_now())
+            self.pool = RunPool(
+                self.config, self.store, self.backend, self.validator, coordinator, spec
+            )
+            self.job = asyncio.create_task(self.pool.run())
+            self.job.add_done_callback(self._job_finished)
+            row = self.store.db.connection.execute(
+                "SELECT response FROM start_requests WHERE id=?", (identity,)
+            ).fetchone()
+            return dict(json.loads(row["response"]))
+        except Exception:
+            if self.store.db.connection.execute(
+                "SELECT 1 FROM run_submissions WHERE request_id=?", (identity,)
+            ).fetchone():
+                self.reconciliation_required = True
+            raise
+        finally:
+            self.admitting = False
+
     async def _start(self, identity: str, params: dict[str, object]) -> dict[str, object]:
         _fields(params, {"spec"})
         if len(json.dumps(params["spec"], ensure_ascii=False).encode()) > MAX_SPEC_BYTES:
             raise ProtocolError("specification exceeds size limit")
-        spec = TaskSpec.from_mapping(params["spec"], base_dir=self.config.base_dir)
+        graph_spec = RunSpec.from_mapping(params["spec"], base_dir=self.config.base_dir)
+        if graph_spec.schema_version == 2:
+            return await self._start_graph(identity, graph_spec)
+        assert graph_spec.legacy is not None
+        spec = graph_spec.legacy
         digest = spec.fingerprint()
         existing = self.store.db.connection.execute(
             "SELECT digest,response FROM start_requests WHERE id=?",
@@ -176,7 +242,13 @@ class Supervisor:
             return _reply(identity, error="reconciliation_required")
         if self.stopping.is_set() or self.reconciliation_required:
             return _reply(identity, error="reconciliation_required")
-        if self.job is not None and not self.job.done():
+        if (
+            self.admitting
+            or (self.job is not None and not self.job.done())
+            or self.store.db.connection.execute(
+                f"SELECT 1 FROM runs WHERE state NOT IN ({TERMINAL_RUNS}) LIMIT 1"
+            ).fetchone()
+        ):
             return _reply(identity, error="busy")
         if self.store.db.connection.execute(
             "SELECT 1 FROM start_requests WHERE response IS NULL LIMIT 1"
@@ -189,16 +261,23 @@ class Supervisor:
                 "INSERT INTO start_requests(id,digest) VALUES (?,?)",
                 (identity, digest),
             )
+        self.pool = None
         self.ready = asyncio.get_running_loop().create_future()
         self.job = asyncio.create_task(self._execute(identity, spec))
         self.job.add_done_callback(self._job_finished)
         return await asyncio.shield(self.ready)
 
     def _job_finished(self, task: asyncio.Task[None]) -> None:
+        if task is not self.job:
+            return
         if not task.cancelled() and task.exception() is not None:
             self.reconciliation_required = True
         try:
-            self.backend.require_capacity()
+            if self.pool is not None:
+                _, _, capacity = self.pool.coordinator.inspect()
+                self.reconciliation_required |= capacity.cleanup_hold or self.pool.failed
+            else:
+                self.backend.require_capacity()
         except (RuntimeError, sqlite3.Error):
             self.reconciliation_required = True
 
@@ -208,7 +287,11 @@ class Supervisor:
         self.store.runs.get(run_id)
         return run_id
 
-    def _owned_handle(self, run_id: UUID) -> PtyExecutionHandle:
+    def _owned_handle(self, run_id: UUID, attempt_id: UUID | None = None) -> PtyExecutionHandle:
+        if self.pool is not None and self.pool.coordinator.run_id == run_id:
+            if attempt_id is None or attempt_id not in self.pool.handles:
+                raise ProtocolError("input attempt is not owned by this supervisor")
+            return self.pool.handles[attempt_id]
         if self.handle is None or self.handle.owner.run_id != run_id:
             raise ProtocolError("run is not owned by this supervisor")
         return self.handle
@@ -228,7 +311,21 @@ class Supervisor:
             result: object = {
                 "instance_id": self.instance_id,
                 "config_digest": configuration_digest(self.config),
-                "capacity": 1,
+                "capacity": (
+                    self.store.runs.get(self.pool.coordinator.run_id).limits.max_sessions
+                    if self.pool
+                    else 1
+                ),
+                "occupied_sessions": (
+                    self.pool.coordinator.inspect()[2].occupied_sessions
+                    if self.pool
+                    else int(self.job is not None and not self.job.done())
+                ),
+                "cleanup_hold": (
+                    self.pool.coordinator.inspect()[2].cleanup_hold
+                    if self.pool
+                    else self.reconciliation_required
+                ),
                 "active": self.job is not None and not self.job.done(),
                 "reconciliation_required": self.reconciliation_required,
                 "stopping": self.stopping.is_set(),
@@ -255,6 +352,9 @@ class Supervisor:
             result = inspect_run(self.store, run_id)
         elif method == "cancel":
             run_id = self._run(params)
+            if self.pool is not None and self.pool.coordinator.run_id == run_id:
+                self.pool.request_cancel()
+                return _reply(identity, result={"acknowledged": True, "cleanup_confirmed": False})
             handle = self._owned_handle(run_id)
             if self.job is not None and not self.job.done():
                 await handle.cancel("operator cancellation")
@@ -269,9 +369,9 @@ class Supervisor:
         elif method in {"claim", "respond", "release"}:
             extra = {"request_id", "content"} if method == "respond" else {"request_id"}
             run_id = self._run(params, extra)
-            handle = self._owned_handle(run_id)
             request_id = identifier(params["request_id"])
             request = self.store.inputs.get(request_id)
+            handle = self._owned_handle(run_id, request.owner.attempt_id)
             if request.owner != handle.owner:
                 raise ProtocolError("input belongs to another attempt")
             if method == "claim":
@@ -290,6 +390,8 @@ class Supervisor:
             result = {"acknowledged": True}
         elif method == "stop":
             _fields(params, set())
+            if self.pool is not None and self.pool.coordinator.inspect()[2].cleanup_hold:
+                return _reply(identity, error="cleanup_unresolved")
             if self.handle is not None and (self.job is None or self.job.done()):
                 try:
                     self.backend.require_capacity()
@@ -395,8 +497,14 @@ class Supervisor:
             while True:
                 await self.stopping.wait()
                 try:
-                    # Preparation must finish before we can cancel its newly owned PTY.
-                    if self.job is not None and not self.job.done():
+                    # Admission and preparation retain ownership until their worker joins.
+                    while self.admitting:
+                        await asyncio.sleep(0.02)
+                    if self.pool is not None:
+                        await self.pool.close()
+                        if self.job is not None:
+                            await asyncio.gather(self.job, return_exceptions=True)
+                    elif self.job is not None and not self.job.done():
                         if self.ready is not None:
                             await asyncio.shield(self.ready)
                         if self.handle is not None:

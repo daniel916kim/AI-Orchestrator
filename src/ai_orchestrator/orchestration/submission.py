@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 from ai_orchestrator.adapters.codex_profile import (
@@ -40,6 +41,9 @@ from .workspaces import (
     instruction_files,
     write_private_json,
 )
+
+if TYPE_CHECKING:
+    from .coordinator import Dispatch
 
 MAX_SPEC_BYTES = 128 * 1024
 FINAL_MESSAGE = FINAL_MESSAGE_FILENAME
@@ -379,7 +383,9 @@ def focused_brief(
         "Task goal:\n" + spec.brief,
         f"Workspace: {Path('/workspace') if container else workspace.path}\n"
         f"Recorded committed base: {workspace.base_commit}\n"
-        "Source uncommitted changes are excluded; work only in this isolated workspace.",
+        "Source uncommitted changes are excluded; work only in this isolated workspace. "
+        "Dependencies provide ordering and declared artifacts only; "
+        "source edits are not inherited.",
         "Required output files (relative to workspace):\n" + json.dumps(spec.artifact_paths),
         "Artifact content criteria:\n"
         + json.dumps([asdict(rule) for rule in spec.artifact_rules], ensure_ascii=False),
@@ -409,7 +415,9 @@ def focused_brief(
     return prompt
 
 
-def prepare_submission(spec: TaskSpec, config: AppConfig, store: Store) -> PreparedSubmission:
+def prepare_submission(
+    spec: TaskSpec, config: AppConfig, store: Store, *, dispatch: "Dispatch | None" = None
+) -> PreparedSubmission:
     """Prepare files and persist one fresh attempt atomically; launch no client/checks.
 
     The future supervisor must hold its capacity/ownership lock before calling.
@@ -420,6 +428,26 @@ def prepare_submission(spec: TaskSpec, config: AppConfig, store: Store) -> Prepa
         raise ConfigurationError("configuration and store must use the same state directory")
     if store.db.connection.in_transaction:
         raise SpecificationError("workspace preparation cannot hold an outer database transaction")
+    if dispatch is not None:
+        reserved = store.db.connection.execute(
+            "SELECT d.*,c.cancelled,c.ownership_lost,r.repository "
+            "FROM dispatch_reservations d JOIN coordinators c ON c.run_id=d.run_id "
+            "JOIN run_submissions r ON r.run_id=d.run_id WHERE d.id=?",
+            (str(dispatch.id),),
+        ).fetchone()
+        if (
+            reserved is None
+            or reserved["state"] != "preparing"
+            or reserved["cancelled"]
+            or reserved["ownership_lost"]
+            or any(
+                reserved[name] != str(getattr(dispatch, name))
+                for name in ("run_id", "task_id", "attempt_id", "workspace_id", "session_id")
+            )
+            or Path(reserved["repository"]) != spec.repository.resolve()
+            or store.tasks.get(dispatch.task_id).specification_digest != spec.fingerprint()
+        ):
+            raise SpecificationError("preparation requires the unchanged admitted reservation")
     profile = config.select_client(spec.client_profile, needs_write=True)
     if profile.container is None:
         validate_profile(profile, spec.requirements)
@@ -433,12 +461,29 @@ def prepare_submission(spec: TaskSpec, config: AppConfig, store: Store) -> Prepa
         existing = None
     if existing is not None and existing != profile:
         raise ConfigurationError("changed client settings require a new profile ID")
-    snapshot = inspect_repository(spec.repository, spec.base_revision)
+    revision = spec.base_revision
+    if dispatch is not None:
+        revision = store.db.connection.execute(
+            "SELECT base_commit FROM run_submissions WHERE run_id=?", (str(dispatch.run_id),)
+        ).fetchone()[0]
+    snapshot = inspect_repository(spec.repository, revision)
     now = datetime.now(UTC)
-    run = Run(uuid4(), spec.brief, spec.limits.apply(config.limits), now)
-    owner = AttemptRef(run.id, uuid4(), uuid4())
+    run = (
+        store.runs.get(dispatch.run_id)
+        if dispatch
+        else Run(uuid4(), spec.brief, spec.limits.apply(config.limits), now)
+    )
+    owner = (
+        AttemptRef(run.id, dispatch.task_id, dispatch.attempt_id)
+        if dispatch
+        else AttemptRef(run.id, uuid4(), uuid4())
+    )
     setup = create_workspace(
-        store.db.paths, snapshot, owner, uuid4(), portable=profile.container is not None
+        store.db.paths,
+        snapshot,
+        owner,
+        dispatch.workspace_id if dispatch else uuid4(),
+        portable=profile.container is not None,
     )
     try:
         for reference in spec.artifact_paths:
@@ -471,8 +516,10 @@ def prepare_submission(spec: TaskSpec, config: AppConfig, store: Store) -> Prepa
             CompletionCriteria(spec.artifact_paths, tuple(check.name for check in spec.checks)),
             specification_digest=spec.fingerprint(),
         )
+        if dispatch is not None:
+            task = store.tasks.get(dispatch.task_id)
         attempt = Attempt(owner, profile.id, setup.workspace.id, task.criteria)
-        session = Session(uuid4(), owner, TerminalSize(24, 80))
+        session = Session(dispatch.session_id if dispatch else uuid4(), owner, TerminalSize(24, 80))
         warnings = (
             ("Source working changes are excluded; using only the recorded commit.",)
             if snapshot.source_dirty
@@ -490,10 +537,26 @@ def prepare_submission(spec: TaskSpec, config: AppConfig, store: Store) -> Prepa
             else:
                 if stored_profile != profile:
                     raise ConfigurationError("changed client settings require a new profile ID")
-            store.runs.add(run)
-            store.tasks.add_many((task,), at=now)
+            if dispatch is None:
+                store.runs.add(run)
+                store.tasks.add_many((task,), at=now)
+            else:
+                row = store.db.connection.execute(
+                    "SELECT d.state,c.cancelled,c.ownership_lost FROM dispatch_reservations d "
+                    "JOIN coordinators c ON c.run_id=d.run_id WHERE d.id=?",
+                    (str(dispatch.id),),
+                ).fetchone()
+                if (
+                    row is None
+                    or row["state"] != "preparing"
+                    or row["cancelled"]
+                    or row["ownership_lost"]
+                ):
+                    raise SpecificationError("preparation fenced by cancellation or lost ownership")
+                task = store.tasks.bind_brief(task, prompt, at=now)
             store.attempts.create(attempt, setup.workspace, session, at=now)
-            task = store.tasks.transition(task, TaskState.READY, at=now)
+            if dispatch is None:
+                task = store.tasks.transition(task, TaskState.READY, at=now)
         return PreparedSubmission(
             run, task, attempt, setup.workspace, session, profile, setup.metadata, warnings
         )

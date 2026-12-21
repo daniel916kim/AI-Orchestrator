@@ -256,7 +256,7 @@ def _codex_adapter(request: ExecutionRequest) -> ClientAdapter:
 
 
 class PtyExecutionBackend:
-    """One active execution; a future supervisor supplies state-directory ownership.
+    """Attempt-keyed execution owners under the supervisor capacity fence.
 
     store belongs to the caller's event-loop thread. Each worker opens its own
     Database and owns all adapter/transport access. Injected adapter factories
@@ -276,28 +276,40 @@ class PtyExecutionBackend:
         self.adapter_factory = adapter_factory
         self.boundary_factory = boundary_factory
         self._active: PtyExecutionHandle | None = None
+        self._handles: dict[UUID, PtyExecutionHandle] = {}
 
     def require_capacity(self) -> None:
         """Check admission before workspace allocation under supervisor ownership."""
         self._require_capacity()
 
-    def _require_capacity(self) -> None:
-        if self._active is not None:
+    def _require_capacity(self, *, graph: bool = False) -> None:
+        if self._active is not None and not graph:
             if not self._active._done.is_set() or not self._active.cleanup_confirmed:
                 raise BackendBusy("execution or cleanup is unresolved")
             self._active = None
         if self.store.db.connection.execute(
             "SELECT 1 FROM events s WHERE s.kind='validation_started' AND NOT EXISTS "
             "(SELECT 1 FROM events f WHERE f.attempt_id=s.attempt_id "
-            "AND f.kind='validation_finished') LIMIT 1"
+            "AND f.kind='validation_finished') "
+            + (
+                "AND NOT EXISTS (SELECT 1 FROM coordinator_work w WHERE w.kind='validation' "
+                "AND w.released=0 AND w.dispatch_id IN (SELECT d.id FROM dispatch_reservations d "
+                "WHERE d.attempt_id=s.attempt_id)) "
+                if graph
+                else ""
+            )
+            + "LIMIT 1"
         ).fetchone():
             raise BackendBusy("validation is active or needs explicit reconciliation")
-        if self.store.db.connection.execute(
-            "SELECT 1 FROM sessions s WHERE state IN ('starting','running') OR "
+        for row in self.store.db.connection.execute(
+            "SELECT id FROM sessions s WHERE state IN ('starting','running') OR "
             "(state!='created' AND NOT EXISTS (SELECT 1 FROM events e "
-            "WHERE e.attempt_id=s.attempt_id AND e.kind='cleanup_observed')) LIMIT 1"
-        ).fetchone():
-            raise BackendBusy("persisted execution needs explicit reconciliation")
+            "WHERE e.attempt_id=s.attempt_id AND e.kind='cleanup_observed'))"
+        ):
+            if not graph or UUID(row["id"]) not in self._handles:
+                raise BackendBusy("persisted execution needs explicit reconciliation")
+        if any(h._done.is_set() and not h.cleanup_confirmed for h in self._handles.values()):
+            raise BackendBusy("owned cleanup is unresolved")
         rows = self.store.db.connection.execute(
             "SELECT id,run_id,attempt_id FROM events WHERE kind='cleanup_observed' AND id IN "
             "(SELECT max(id) FROM events WHERE kind='cleanup_observed' GROUP BY attempt_id)"
@@ -312,12 +324,37 @@ class PtyExecutionBackend:
             if not isinstance(event.payload, CleanupObserved) or not event.payload.confirmed:
                 raise BackendBusy("persisted cleanup uncertainty blocks replacement execution")
 
-    async def start(self, request: ExecutionRequest) -> PtyExecutionHandle:
+    async def start(
+        self, request: ExecutionRequest, *, coordinator_owner: UUID | None = None
+    ) -> PtyExecutionHandle:
         asyncio.get_running_loop()
         if self.store.db.connection.in_transaction:
             raise BackendError("cannot start execution inside an outer transaction")
         with self.store.db.transaction():
-            self._require_capacity()
+            graph = coordinator_owner is not None
+            self._require_capacity(graph=graph)
+            if graph:
+                row = self.store.db.connection.execute(
+                    "SELECT d.state,c.owner_id,c.cancelled,c.ownership_lost "
+                    "FROM dispatch_reservations d "
+                    "JOIN coordinators c ON c.run_id=d.run_id "
+                    "WHERE d.id=? AND d.attempt_id=? AND d.session_id=?",
+                    (
+                        str(request.dispatch_id),
+                        str(request.attempt.owner.attempt_id),
+                        str(request.session.id),
+                    ),
+                ).fetchone()
+                if (
+                    row is None
+                    or row["state"] != "running"
+                    or row["cancelled"]
+                    or row["ownership_lost"]
+                    or row["owner_id"] != str(coordinator_owner)
+                ):
+                    raise BackendError("launch requires a live coordinator reservation")
+                if request.session.id in self._handles:
+                    raise BackendBusy("attempt already launched")
             for repository, record in (
                 (self.store.tasks, request.task),
                 (self.store.attempts, request.attempt),
@@ -330,7 +367,7 @@ class PtyExecutionBackend:
                     raise BackendError("execution request differs from durable records")
             workspace_root = request.workspace.path.resolve()
             if (
-                request.task.dependencies
+                (request.task.dependencies and not graph)
                 or not request.workspace.path.is_dir()
                 or request.workspace.path.is_symlink()
                 or workspace_root == self.store.db.paths.root
@@ -338,11 +375,12 @@ class PtyExecutionBackend:
             ):
                 raise BackendError("backend requires one prepared task and an existing workspace")
             run = self.store.runs.get(request.task.run_id)
-            if run.state is not RunState.PENDING:
-                raise BackendError("run must be fresh")
+            if run.state is not (RunState.RUNNING if graph else RunState.PENDING):
+                raise BackendError("run state does not authorize launch")
             now = _now()
-            self.store.runs.transition(run, RunState.RUNNING, at=now)
-            self.store.tasks.transition(request.task, TaskState.RUNNING, at=now)
+            if not graph:
+                self.store.runs.transition(run, RunState.RUNNING, at=now)
+                self.store.tasks.transition(request.task, TaskState.RUNNING, at=now)
             self.store.attempts.update(
                 request.attempt, request.attempt.transition(AttemptState.STARTING), at=now
             )
@@ -350,7 +388,9 @@ class PtyExecutionBackend:
                 request.session, request.session.transition(ProcessState.STARTING), at=now
             )
         handle = PtyExecutionHandle(self, request)
-        self._active = handle
+        if not graph:
+            self._active = handle
+        self._handles[handle.session_id] = handle
         try:
             handle._thread.start()
         except BaseException:
@@ -379,7 +419,8 @@ class PtyExecutionBackend:
                         at=now,
                     )
                     self.store.tasks.transition(task, TaskState.FAILED, at=now)
-                    self.store.runs.transition(run, RunState.FAILED, at=now)
+                    if not graph:
+                        self.store.runs.transition(run, RunState.FAILED, at=now)
                     self.store.events.append(
                         Observation(
                             EventScope.for_attempt(handle.owner, handle.session_id),
@@ -402,8 +443,7 @@ class PtyExecutionBackend:
         return handle
 
     async def aclose(self) -> None:
-        if self._active is not None:
-            handle = self._active
+        async def close(handle: PtyExecutionHandle) -> None:
             try:
                 if not handle._done.is_set():
                     await handle.cancel("Execution backend shutdown")
@@ -411,6 +451,12 @@ class PtyExecutionBackend:
             finally:
                 if handle._thread.ident is not None:
                     await asyncio.to_thread(handle._thread.join)
+
+        outcomes = await asyncio.gather(
+            *(close(h) for h in self._handles.values()), return_exceptions=True
+        )
+        if any(isinstance(result, BaseException) for result in outcomes):
+            raise BackendError("execution cleanup requires reconciliation")
 
 
 class _Abort(Exception):
@@ -455,6 +501,12 @@ class _Worker:
                 self.task = self.store.tasks.get(self.handle.owner.task_id)
                 self.session = self.store.sessions.get(self.handle.session_id)
                 self.run_record = self.store.runs.get(self.handle.owner.run_id)
+                self.limits = self.run_record.limits
+                if self.request.dispatch_id is not None:
+                    specification = TaskSpec.load(
+                        self.request.workspace.path.parent / "metadata" / "spec.json"
+                    )
+                    self.limits = specification.limits.apply(self.limits)
                 self.clock = ActiveClock.start(self.handle.owner, time.monotonic())
                 try:
                     self._execute()
@@ -616,7 +668,7 @@ class _Worker:
             output,
             timeout=self.options.startup_seconds,
             grace=self.options.grace_seconds,
-            transcript_cap=self.run_record.limits.transcript_bytes_per_session,
+            transcript_cap=self.limits.transcript_bytes_per_session,
         )
         self.transport = PtyTransport(config, on_output=self._receive)
         if self.handle._cancel.is_set():
@@ -654,7 +706,7 @@ class _Worker:
     def _io_deadline(self) -> float:
         now = time.monotonic()
         elapsed = self.clock.seconds(now)
-        remaining = self.run_record.limits.active_seconds_per_task - elapsed
+        remaining = self.limits.active_seconds_per_task - elapsed
         if remaining <= 0:
             raise _Abort("active_deadline")
         if self.attempt.submission is not SubmissionState.SUBMITTED:
@@ -705,7 +757,8 @@ class _Worker:
             payload = observation.payload
             with self.store.db.transaction():
                 if isinstance(payload, InputRequested):
-                    if self.terminal:
+                    self.task = self.store.tasks.get(self.task.id)
+                    if self.terminal or self.task.state is TaskState.CANCELLED:
                         self._observe(Diagnostic("late_input_ignored", "Execution is terminating."))
                         continue
                     request = InputRequest(
@@ -852,10 +905,17 @@ class _Worker:
                     else self.attempt.completion,
                 )
             )
-            self.task = self.store.tasks.transition(self.task, TaskState(target.value), at=_now())
-            self.run_record = self.store.runs.transition(
-                self.run_record, RunState(target.value), at=_now()
-            )
+            self.task = self.store.tasks.get(self.task.id)
+            if self.task.state in (TaskState.RUNNING, TaskState.WAITING_FOR_INPUT):
+                self.task = self.store.tasks.transition(
+                    self.task, TaskState(target.value), at=_now()
+                )
+            if not self.store.db.connection.execute(
+                "SELECT 1 FROM coordinators WHERE run_id=?", (str(self.run_record.id),)
+            ).fetchone():
+                self.run_record = self.store.runs.transition(
+                    self.run_record, RunState(target.value), at=_now()
+                )
         self.terminal = True
         self.handle._notify()
 

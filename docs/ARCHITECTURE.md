@@ -22,7 +22,8 @@ Typed domain records, lifecycle/acceptance rules, normalized event schemas,
 execution/adapter protocols, configuration, and SQLite storage are implemented.
 The shared POSIX PTY transport and owned-process helpers are also implemented;
 the spike console and integrated fixture checks use that same implementation.
-The detached supervisor is implemented; dependency scheduling remains future work.
+The detached supervisor, graph scheduling and reservation-driven pool are implemented.
+Artifact handoffs and integration remain later Phase 3 steps.
 The development harness still cancels its client when it closes; background
 execution and reconnect use the supervisor service.
 
@@ -59,8 +60,8 @@ the backend requires process exit while the separate result validator verifies
 artifacts/checks. See [stream interpretation](../DEVELOPMENT.md#codex-exec-stream-adapter).
 
 `orchestration/backend.py` now connects those contracts through one dedicated
-PTY/adapter/SQLite owner thread per execution, with one active execution admitted
-at a time. It persists lifecycle changes before event replay, accounts for active
+PTY/adapter/SQLite owner thread per execution. Version-2 graphs use a bounded
+session pool (default two) within one admitted run; version-1 behavior is retained. It persists lifecycle changes before event replay, accounts for active
 time, handles acknowledged input delivery, and separates cancellation requests
 from verified cleanup. Event consumers replay bounded pages from SQLite without
 per-subscriber output queues. Unknown cleanup or missing finalization evidence
@@ -112,8 +113,12 @@ historical native evidence and version-specific details.
 Step 8 has a [real acceptance procedure](CLI_ACCEPTANCE.md), private disposable
 fixtures, and a production-CLI rejection audit. Real coding/detach/cancellation
 acceptance passed for the registered Linux container profile on the tested macOS
-host. Phase 2 is complete for that configuration; Phase 3 concurrency and
-integration are the next implementation work. Exact prepared invocation
+host. Phase 2 is complete for that configuration. Phase 3 steps 1–3 add graph
+admission, deterministic scheduling and concurrent backend/supervisor ownership.
+Fake-backed tests cover concurrent sessions, separate portable checkouts/container
+scopes, independent deadlines, cancellation and replay. Handoffs, integration,
+graph CLI presentation and real concurrent acceptance remain later steps. See
+[the pool scope](../DEVELOPMENT.md#phase-3-backend-and-supervisor-pool-step-3). Exact prepared invocation
 metadata is retained privately before spawn and must be correlated with durable
 launch evidence; preparation does not imply submission or acceptance.
 

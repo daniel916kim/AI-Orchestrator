@@ -28,8 +28,8 @@ a timed-out start may still execute and must be retried with the original ID.
 
 | Method | Exact parameters | Result |
 |---|---|---|
-| `status` | `{}` | Service instance/config digest, effective capacity 1, active/reconciliation/stopping flags |
-| `start` | `{"spec": TASK_SPEC}` | Durable `run_id` and `attempt_id`; no queue |
+| `status` | `{}` | Service instance/config digest, effective capacity, occupied session count, active/reconciliation/stopping flags |
+| `start` | `{"spec": TASK_SPEC}` | Version 1: launched `run_id`/`attempt_id`; version 2: durable graph admission |
 | `list` | `{"after": ""}` or last run UUID | At most 64 run records, additionally bounded by frame size; ordered by UUID |
 | `inspect` | `{"run_id": UUID}` | Run plus bounded task, attempt, session, artifact, and input records |
 | `subscribe` | `{"run_id": UUID, "after": EVENT_ID}` | Subscription acknowledgement, then one committed event per response frame |
@@ -39,14 +39,18 @@ a timed-out start may still execute and must be retried with the original ID.
 | `cancel` | `{"run_id": UUID}` | Cancellation acknowledged separately from cleanup confirmation |
 | `stop` | `{}` | Shutdown requested; cleanup must complete before service exit |
 
-Task specs use the existing versioned task schema, with a 128 KiB encoded limit.
+Task/run specs use version 1 or 2, with a 128 KiB encoded limit.
+Version-2 `start` returns `run_id`, `admitted: true`, `launched: false`;
+this acknowledges admission and does not assert a launch. Tasks within that run
+queue under its session limit (default two). Another nonterminal run returns
+`busy` before workspace allocation. Graph CLI presentation remains step 7.
 Resolve repository paths before sending; relative paths use the service's config
 base directory. List/inspect use the existing versioned persisted record format.
 Inspect also includes profiles, latest cleanup events, validation event/report
 references, and `last_event_id` from the same committed snapshot.
 For list pagination, supply the last returned `record.id` as `after`; an empty
-page ends pagination. Inspect collections currently cap at 64 records; Phase 2
-accepts one task/attempt per run. Raw transcripts and reports remain private file
+page ends pagination. Inspect collections currently cap at 64 records; graph admission bounds tasks
+to that limit and dispatch creates at most one attempt per task. Raw transcripts and reports remain private file
 references. Output events identify committed transcript offsets, not terminal
 commands to execute. Consumers must escape displayed terminal content.
 
