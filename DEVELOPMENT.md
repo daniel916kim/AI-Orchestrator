@@ -875,9 +875,9 @@ out of Git. No `.env` file or provider API credentials are needed.
 `orchestration.submission.RunSpec` reads version-2 graph specifications; see
 [the graph example](examples/run-graph.json). This step provides a library admission
 boundary. The production CLI/supervisor still use the version-1 execution path;
-graph scheduling, dispatch, handoffs and integration are subsequent steps. Loading
+graph execution, handoffs and integration are subsequent steps. Loading
 or admitting a graph does not launch clients or checks, deliver files, or prepare
-workspaces. An admitted graph remains pending until coordinator support exists.
+workspaces. An admitted graph remains pending until explicitly driven through the library coordinator.
 
 A version-2 document declares `goal`, `repository`, `base_revision`,
 `client_profile`, and an ordered `tasks` array. Optional `requirements` and `limits`
@@ -930,4 +930,64 @@ Run the graph admission tests with:
 
 ```sh
 python -m unittest discover -s tests -p test_graph_submission.py -v
+```
+
+## Phase 3 scheduling policy and reservations (step 2)
+
+`orchestration.scheduler` is a pure policy module: `schedule` takes immutable
+`TaskSnapshot` values in the admitted graph's stable topological order and a
+`Capacity`, then returns ready/selected tasks and explicit wait/block reasons.
+Dependencies require a matching accepted `Attempt`, task success and confirmed
+cleanup. Handoff availability and pre-dispatch clarification are independent
+readiness gates. Client turns, process exit and early artifacts cannot establish
+acceptance. Failed/cancelled/interrupted/blocked predecessors block descendants;
+independent branches remain eligible. There are no automatic retries.
+
+`aggregate` derives a run state and phase separately from task outcomes. It
+requires all tasks accepted, integration succeeded, combined checks passed and
+confirmed cleanup for success. Empty queues can mean pending evidence, input,
+validation or blocked dependencies. Cancellation and interrupted ownership remain
+visible alongside cleanup holds. Integration/check stage evidence is supplied by
+the caller; durable integration and final report publication arrive in steps 5–6.
+
+`orchestration.coordinator.Coordinator(store, run_id, owner_id)` drives an admitted
+graph without executing processes. Call `initialize(at=...)` once with a live
+supervisor owner UUID, then `reserve_ready(at=...)`. Each returned `Dispatch` has
+unique dispatch/attempt/session/workspace IDs committed with task state and events
+before it is returned. Preparation must use those IDs outside the transaction.
+Repeated wakeups return only new reservations, including after a lost reply.
+Reservation history is evidence, never a launch queue to replay after a crash.
+A different owner is refused; `lose_ownership` permanently fences fresh work
+pending future reconciliation support. Public mutation calls reject outer
+transactions so callers cannot publish uncommitted reservations.
+
+The run's session limit defaults to two through graph admission. Preparation,
+validation and Git work have separate bounds (defaults two, one and one).
+`prepared` releases preparation capacity while preserving the session slot;
+`observe_session` records a live wait or cleanup stage. Confirmed input waits use
+the existing `ActiveClock` to pause active time and retain their session slot.
+`finish` records preparation/execution failure and cleanup; only verified cleanup
+releases a slot. It does not accept task results. Validation continues to use the
+existing attempt/task acceptance repositories. `reserve_work`/`finish_work` bound
+validation and Git workers, including uncertain worker cleanup. Any uncertain
+cleanup or interrupted ownership blocks all new work across the supervisor;
+Phase 2 cleanup evidence remains part of this fence.
+
+`set_gates` is a trusted coordinator evidence hook for undispatched tasks. Tasks
+with declared artifact inputs start with handoffs unavailable. Actual immutable
+handoff snapshots and clarification routing arrive in step 4. `cancel` durably
+fences dispatch and cancels task states before returning live reservations for
+the caller to cancel; acknowledgement does not assert process or worker cleanup.
+Late preparation/session callbacks cannot revive cancelled work. Existing owned
+handles remain the caller's responsibility until cleanup is verified.
+
+Migration 004 adds versioned coordinator ownership and unique per-task dispatch
+reservations, input gates, and bounded worker leases. It preserves earlier
+migrations and history. The CLI/supervisor still execute the version-1 path;
+connecting this coordinator to the backend is step 3. No real concurrent-client
+capability is claimed by these library tests.
+
+```sh
+python -m unittest discover -s tests -p test_scheduler.py -v
+python -m unittest discover -s tests -p test_coordinator.py -v
 ```

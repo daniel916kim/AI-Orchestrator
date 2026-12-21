@@ -362,8 +362,10 @@ class GraphTests(unittest.TestCase):
         prepared = prepare_submission(self.spec, self.config, self.store)
         # Recreate the exact v2 boundary while preserving real v1 domain/event payloads.
         self.db.connection.executescript(
+            "DROP TABLE coordinator_work; DROP TABLE dispatch_reservations; "
+            "DROP TABLE task_gates; DROP TABLE coordinators; "
             "DROP TABLE submitted_tasks; DROP TABLE run_submissions; "
-            "DELETE FROM schema_migrations WHERE version=3; PRAGMA user_version=2;"
+            "DELETE FROM schema_migrations WHERE version>=3; PRAGMA user_version=2;"
         )
         with Database(self.config.state_dir, read_only=True) as database:
             self.assertEqual(database.connection.execute("PRAGMA user_version").fetchone()[0], 2)
@@ -379,8 +381,10 @@ class GraphTests(unittest.TestCase):
 
     def test_failed_forward_migration_rolls_back_without_altering_phase2(self) -> None:
         self.db.connection.executescript(
+            "DROP TABLE coordinator_work; DROP TABLE dispatch_reservations; "
+            "DROP TABLE task_gates; DROP TABLE coordinators; "
             "DROP TABLE submitted_tasks; DROP TABLE run_submissions; "
-            "DELETE FROM schema_migrations WHERE version=3; PRAGMA user_version=2;"
+            "DELETE FROM schema_migrations WHERE version>=3; PRAGMA user_version=2;"
         )
         resource = files("ai_orchestrator.storage").joinpath("migrations/003_graph_admission.sql")
         with patch("ai_orchestrator.storage.database.files") as mocked:

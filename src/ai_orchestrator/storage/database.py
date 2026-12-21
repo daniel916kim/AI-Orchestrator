@@ -10,7 +10,7 @@ from types import TracebackType
 
 from .paths import DataPaths, private_directory, require_private
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 class UnsupportedSchema(ValueError):
@@ -101,6 +101,8 @@ class Database:
                             "migrations/002_supervisor.sql"
                             if version == 2
                             else "migrations/003_graph_admission.sql"
+                            if version == 3
+                            else "migrations/004_dispatch_policy.sql"
                         )
                         .read_text("utf-8")
                     )
