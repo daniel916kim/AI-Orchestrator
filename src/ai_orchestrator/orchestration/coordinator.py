@@ -300,7 +300,7 @@ class Coordinator:
         clarification_resolved: bool,
         at: datetime,
     ) -> None:
-        """Trusted coordinator evidence hook; snapshot/clarification routing arrives in step 4."""
+        """Trusted coordinator evidence hook used by handoff and clarification routing."""
         v.boolean(handoffs_ready, "handoffs ready")
         v.boolean(clarification_resolved, "clarification resolved")
         with self._transaction():

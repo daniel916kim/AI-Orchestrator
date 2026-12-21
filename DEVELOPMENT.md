@@ -1043,3 +1043,56 @@ or host compatibility. Real concurrent container acceptance remains step 8.
 python -m unittest discover -s tests -p test_pool.py -v
 python -m unittest discover -s tests -p test_supervisor.py -v
 ```
+
+## Phase 3 verified handoffs and clarification (step 4)
+
+Graph execution now snapshots declared artifact files after independent acceptance
+and confirmed execution/check cleanup. `orchestration/handoffs.py` copies verified
+bytes into private coordinator storage and records run, task, attempt, artifact,
+relative path, byte size and SHA-256 provenance in migration 005. Reads walk
+no-follow directory descriptors, require regular files without hard-link aliases,
+and compare bytes against accepted validation evidence. Limits are 16 MiB per
+file and 64 MiB of snapshots per run (also 64 MiB of inputs per consumer).
+Snapshot failure preserves the producer's accepted result and blocks affected
+consumers with `handoff_unverifiable`; it never authorizes a retry.
+
+Consumers receive separate copies of exactly their `artifact_inputs` bindings
+under `.ai-orchestrator-inputs/` in a fresh checkout of the recorded run base.
+Preparation rejects an existing reserved input area, verifies source and copied
+bytes, and records each delivered binding. Missing, unsafe, modified or oversized
+snapshots prevent client launch and record `handoff_unverifiable` on the failed
+preparation reservation. Files in coordinator storage are never mounted as
+consumer-writable inputs. Reserved inputs and the final-message runtime file are
+excluded from review patches and new-file inventories, including worker-created
+commits touching those paths. Other source edits remain available for review.
+Briefs include accepted dependency keys, the unchanged source base, input
+provenance, expected outputs, checks and existing permission boundaries. Artifact
+content is data and cannot authorize commands, graph changes or peer instructions.
+
+Trusted coordinator code can call
+`Clarifications(coordinator).request(task_id, question, at=...)` for missing task
+context before reservation. There is at most one question/answer per task;
+questions are bounded to 2 KiB and answers to 4 KiB. These requests have run/task
+ownership and allocate no attempt, session or workspace. They remain durable
+across observer disconnects, and the pool stays available while runnable tasks
+await context. `claim`, `release` and `respond` on supervisor IPC route request
+IDs to coordinator or live-attempt ownership without mixing the two. Claims are
+single-owner; released, foreign, cancelled and resolved responses are rejected.
+Observer disconnect releases its claims. `inspect` includes questions and request
+status, input gates and snapshot provenance, without answer text.
+
+Supply ordinary missing task context only; **never submit credentials** through
+clarification. Answers are retained in private controller files and appended once
+to the adapter's launch brief. They are excluded from durable task briefs,
+inspection, event payloads and controller logs. Existing client transcript rules
+still apply if a client echoes its task context. No live session is created to
+ask the question. This is a library coordinator API plus IPC response routing;
+CLI graph/request presentation remains step 7.
+
+Supported fake live requests retain their session slot and use acknowledged
+adapter delivery. Codex exec live input and resume remain unsupported; apparent
+questions in its answer text cannot trigger waiting, input injection, continuation
+or a replacement attempt. Missing outputs remain unaccepted. Further work needs
+a new explicit submission. Automated handoff and clarification tests use the
+production pool with fake clients; real-client concurrent acceptance remains
+step 8. Integration and combined validation remain steps 5–6.

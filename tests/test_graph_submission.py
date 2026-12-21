@@ -362,6 +362,8 @@ class GraphTests(unittest.TestCase):
         prepared = prepare_submission(self.spec, self.config, self.store)
         # Recreate the exact v2 boundary while preserving real v1 domain/event payloads.
         self.db.connection.executescript(
+            "DROP TABLE handoff_deliveries; DROP TABLE handoff_snapshots; "
+            "DROP TABLE handoff_failures; DROP TABLE coordinator_requests; "
             "DROP TABLE coordinator_work; DROP TABLE dispatch_reservations; "
             "DROP TABLE task_gates; DROP TABLE coordinators; "
             "DROP TABLE submitted_tasks; DROP TABLE run_submissions; "
@@ -381,6 +383,8 @@ class GraphTests(unittest.TestCase):
 
     def test_failed_forward_migration_rolls_back_without_altering_phase2(self) -> None:
         self.db.connection.executescript(
+            "DROP TABLE handoff_deliveries; DROP TABLE handoff_snapshots; "
+            "DROP TABLE handoff_failures; DROP TABLE coordinator_requests; "
             "DROP TABLE coordinator_work; DROP TABLE dispatch_reservations; "
             "DROP TABLE task_gates; DROP TABLE coordinators; "
             "DROP TABLE submitted_tasks; DROP TABLE run_submissions; "

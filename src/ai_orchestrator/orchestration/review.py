@@ -12,6 +12,7 @@ from ai_orchestrator.domain.validation import relative_path
 from ai_orchestrator.storage.paths import require_private
 
 from .artifacts import verify_file
+from .submission import FINAL_MESSAGE, INPUT_DIRECTORY
 from .workspaces import WorkspaceError, bounded_git, write_private_json
 
 
@@ -117,6 +118,9 @@ def capture_changes(
             "--ignore-submodules=all",
             workspace.base_commit,
             "--",
+            ".",
+            f":(exclude){INPUT_DIRECTORY}",
+            f":(exclude){FINAL_MESSAGE}",
             limit=patch_limit,
             config=tuple(settings),
         )
@@ -132,6 +136,8 @@ def capture_changes(
                 raise WorkspaceError("untracked file inventory exceeds its limit")
             reference = os.fsdecode(raw)
             relative_path(reference, "untracked file")
+            if Path(reference).parts[0] in (INPUT_DIRECTORY, FINAL_MESSAGE):
+                continue
             candidate = workspace.path / reference
             if candidate.is_symlink():
                 inventory.append(

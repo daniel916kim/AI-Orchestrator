@@ -44,6 +44,34 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
                 (str(run_id),),
             )
         ]
+        # Table discovery preserves read-only access to unmigrated Phase 2 history.
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='coordinator_requests'"
+        ).fetchone():
+            result["coordinator_requests"] = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT id,run_id,task_id,question,claim_owner,claimed_at,resolved,"
+                    "created_at,resolved_at "
+                    "FROM coordinator_requests WHERE run_id=? ORDER BY created_at LIMIT 64",
+                    (str(run_id),),
+                )
+            ]
+            result["handoffs"] = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT id,task_id,attempt_id,artifact_id,path,size,sha256 "
+                    "FROM handoff_snapshots WHERE run_id=? ORDER BY rowid LIMIT 256",
+                    (str(run_id),),
+                )
+            ]
+            result["input_gates"] = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM task_gates WHERE run_id=? ORDER BY task_id LIMIT 64",
+                    (str(run_id),),
+                )
+            ]
         result["last_event_id"] = connection.execute(
             "SELECT coalesce(max(id),0) FROM events WHERE run_id=?", (str(run_id),)
         ).fetchone()[0]

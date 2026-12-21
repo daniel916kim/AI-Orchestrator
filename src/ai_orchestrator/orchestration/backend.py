@@ -615,8 +615,23 @@ class _Worker:
                     self.store.db.paths.directory("containers") / str(self.handle.session_id),
                 )
             )
-        self.adapter = self.handle.backend.adapter_factory(self.request)
-        invocation = self.adapter.prepare(self.request)
+        adapter_request = self.request
+        context = ""
+        if self.request.dispatch_id is not None:
+            from .clarification import Clarifications
+            from .coordinator import Coordinator
+
+            row = self.store.db.connection.execute(
+                "SELECT owner_id FROM coordinators WHERE run_id=?", (str(self.handle.owner.run_id),)
+            ).fetchone()
+            coordinator = Coordinator(self.store, self.handle.owner.run_id, UUID(row[0]))
+            context = Clarifications(coordinator).context(self.handle.owner.task_id)
+            adapter_request = replace(
+                self.request,
+                task=replace(self.request.task, brief=self.request.task.brief + context),
+            )
+        self.adapter = self.handle.backend.adapter_factory(adapter_request)
+        invocation = self.adapter.prepare(adapter_request)
         self.prepared = True
         if (
             invocation.cwd.resolve() != self.request.workspace.path.resolve()
@@ -654,7 +669,12 @@ class _Worker:
                 "profile_id": str(self.request.profile.id),
                 "profile_version": self.request.client_version,
                 "executable": str(invocation.executable),
-                "arguments": invocation.arguments,
+                "arguments": tuple(
+                    argument.replace(context, "\n[Private coordinator context omitted]")
+                    if context
+                    else argument
+                    for argument in invocation.arguments
+                ),
                 "cwd": str(invocation.cwd),
                 "rows": invocation.size.rows,
                 "columns": invocation.size.columns,

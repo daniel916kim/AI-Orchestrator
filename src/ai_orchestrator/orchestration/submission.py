@@ -509,6 +509,24 @@ def prepare_submission(
             instruction_files(setup.workspace.path),
             container=profile.container is not None,
         )
+        if dispatch is not None:
+            from .clarification import Clarifications
+            from .coordinator import Coordinator
+            from .handoffs import HandoffError, Handoffs
+
+            coordinator_row = store.db.connection.execute(
+                "SELECT owner_id FROM coordinators WHERE run_id=?", (str(dispatch.run_id),)
+            ).fetchone()
+            coordinator = Coordinator(store, dispatch.run_id, UUID(coordinator_row[0]))
+            try:
+                prompt += "\n\n" + Handoffs(coordinator).materialize(dispatch, setup.workspace.path)
+            except (OSError, ValueError) as error:
+                raise HandoffError(
+                    "Declared input is missing, unsafe, modified or oversized"
+                ) from error
+            context = Clarifications(coordinator).context(dispatch.task_id)
+            if len((prompt + context).encode("utf-8")) > MAX_PROMPT_BYTES:
+                raise SpecificationError("composed graph brief exceeds supported argument framing")
         task = Task(
             owner.task_id,
             run.id,

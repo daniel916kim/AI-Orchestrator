@@ -545,3 +545,229 @@ class PoolTests(IsolatedAsyncioTestCase):
         self.assertEqual(pool.coordinator.inspect()[2].occupied_validations, 0)
         self.assertEqual(pool.coordinator.inspect()[2].occupied_git, 0)
         self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "cancelled")
+
+    async def test_verified_two_producer_handoffs_are_isolated_and_excluded_from_review(
+        self,
+    ) -> None:
+        import json
+
+        mapping = self.mapping(dependent=True)
+        mapping["tasks"][2]["artifact_inputs"] = [
+            {
+                "dependency": key,
+                "artifact": "result.txt",
+                "input_path": f".ai-orchestrator-inputs/{key}.txt",
+            }
+            for key in ("first", "second")
+        ]
+        await self.start(mapping)
+        await self.waiting(2)
+        pool = self.service.pool
+        assert pool is not None
+        tasks = pool.coordinator._tasks()
+        self.assertEqual(len(pool.handles), 2)
+        from ai_orchestrator.orchestration.handoffs import Handoffs
+
+        reservation = self.db.connection.execute(
+            "SELECT id FROM dispatch_reservations WHERE task_id=?", (str(tasks[0].task.id),)
+        ).fetchone()
+        with self.assertRaises(ValueError):
+            Handoffs(pool.coordinator).snapshot(pool.coordinator._dispatch(UUID(reservation[0])))
+        await self.answer(tasks[0].task.id)
+        await self.until(lambda: self.store.tasks.get(tasks[0].task.id).state.value == "succeeded")
+        self.assertEqual(len(pool.handles), 2)
+        await self.answer(tasks[1].task.id)
+        await self.until(lambda: len(pool.handles) == 3)
+        await self.waiting(1)
+        consumer = next(h for h in pool.handles.values() if h.owner.task_id == tasks[2].task.id)
+        for key in ("first", "second"):
+            copy = consumer.request.workspace.path / f".ai-orchestrator-inputs/{key}.txt"
+            self.assertEqual(copy.read_bytes(), b"Result: fixture task\n")
+            copy.write_text("consumer modification")
+        snapshots = self.db.connection.execute("SELECT * FROM handoff_snapshots").fetchall()
+        self.assertEqual(len(snapshots), 2)
+        for row in snapshots:
+            self.assertEqual(
+                self.db.paths.resolve(row["storage_path"]).read_bytes(), b"Result: fixture task\n"
+            )
+        self.assertEqual(
+            self.db.connection.execute("SELECT count(*) FROM handoff_deliveries").fetchone()[0], 2
+        )
+        self.assertIn("producer_attempt", consumer.request.task.brief)
+        await self.answer(tasks[2].task.id)
+        assert self.service.job is not None
+        await asyncio.wait_for(asyncio.shield(self.service.job), 10)
+        report = next(
+            (self.config.state_dir / "validations" / str(consumer.owner.attempt_id)).glob(
+                "*/untracked.json"
+            )
+        )
+        inventory = json.loads(report.read_text())["files"]
+        self.assertFalse(any(i["path"].startswith(".ai-orchestrator") for i in inventory))
+
+    async def test_tampered_snapshot_prevents_consumer_launch(self) -> None:
+        from ai_orchestrator.orchestration.clarification import Clarifications
+
+        mapping = self.mapping(dependent=True)
+        mapping["tasks"][2]["artifact_inputs"] = [
+            {
+                "dependency": "first",
+                "artifact": "result.txt",
+                "input_path": ".ai-orchestrator-inputs/first.txt",
+            }
+        ]
+        await self.start(mapping)
+        pool = self.service.pool
+        assert pool is not None
+        tasks = pool.coordinator._tasks()
+        clarification = Clarifications(pool.coordinator)
+        request = clarification.request(
+            tasks[2].task.id, "Which context? No credentials.", at=datetime.now(UTC)
+        )
+        await self.waiting(2)
+        await self.answer(tasks[0].task.id)
+        await self.answer(tasks[1].task.id)
+        await self.until(
+            lambda: (
+                self.db.connection.execute("SELECT count(*) FROM handoff_snapshots").fetchone()[0]
+                == 2
+            )
+        )
+        row = self.db.connection.execute(
+            "SELECT storage_path FROM handoff_snapshots WHERE task_id=?",
+            (str(tasks[0].task.id),),
+        ).fetchone()
+        self.db.paths.resolve(row[0]).write_text("tampered")
+        owner = uuid4()
+        clarification.claim(request, owner, at=datetime.now(UTC))
+        clarification.respond(request, owner, "context", at=datetime.now(UTC))
+        assert self.service.job is not None
+        await asyncio.wait_for(asyncio.shield(self.service.job), 10)
+        self.assertEqual(len(pool.handles), 2)
+        self.assertEqual(self.store.tasks.get(tasks[2].task.id).state.value, "failed")
+
+    async def test_predispatch_clarification_reclaims_after_disconnect_and_applies_once(
+        self,
+    ) -> None:
+        from ai_orchestrator.orchestration.clarification import Clarifications
+        from ai_orchestrator.storage.history import inspect_run
+
+        seen: dict[UUID, str] = {}
+
+        def adapter(request: Any) -> ServiceAdapter:
+            seen[request.task.id] = request.task.brief
+            return ServiceAdapter("input-wait")
+
+        self.backend.adapter_factory = adapter
+        await self.start(self.mapping(capacity=1))
+        pool = self.service.pool
+        assert pool is not None
+        task = pool.coordinator._tasks()[0].task
+        clarifications = Clarifications(pool.coordinator)
+        request = clarifications.request(
+            task.id, "Choose report context; never send credentials.", at=datetime.now(UTC)
+        )
+        owner, other = uuid4(), uuid4()
+        claims: set[UUID] = set()
+        await self.service._dispatch(
+            str(uuid4()),
+            "claim",
+            {"run_id": str(task.run_id), "request_id": str(request)},
+            owner,
+            claims,
+        )
+        with self.assertRaises(ValueError):
+            clarifications.claim(request, other, at=datetime.now(UTC))
+        self.assertTrue(inspect_run(self.store, task.run_id)["coordinator_requests"])
+        await self.until(lambda: len(pool.handles) == 1)
+        self.assertTrue(all(h.owner.task_id != task.id for h in pool.handles.values()))
+        self.assertIsNone(
+            self.db.connection.execute(
+                "SELECT 1 FROM attempts WHERE task_id=?", (str(task.id),)
+            ).fetchone()
+        )
+        clarifications.release(request, owner, at=datetime.now(UTC))
+        clarifications.claim(request, other, at=datetime.now(UTC))
+        with self.assertRaises(ValueError):
+            clarifications.respond(request, owner, "stale answer", at=datetime.now(UTC))
+        await self.service._dispatch(
+            str(uuid4()),
+            "respond",
+            {
+                "run_id": str(task.run_id),
+                "request_id": str(request),
+                "content": "private task context",
+            },
+            other,
+            set(),
+        )
+        with self.assertRaises(ValueError):
+            clarifications.respond(request, other, "duplicate", at=datetime.now(UTC))
+        await self.waiting(1)
+        running = next(iter(pool.handles.values()))
+        await self.answer(running.owner.task_id)
+        await self.until(lambda: len(pool.handles) == 2)
+        handle = next(h for h in pool.handles.values() if h.owner.task_id == task.id)
+        await self.waiting(1)
+        self.assertEqual(seen[task.id].count("private task context"), 1)
+        self.assertNotIn("private task context", handle.request.task.brief)
+        self.assertNotIn("private task context", str(inspect_run(self.store, task.run_id)))
+        events = self.store.events.list(task.run_id)
+        self.assertNotIn("private task context", str([e.to_dict() for e in events]))
+
+    async def test_snapshot_aggregate_limit_blocks_consumer_and_preserves_producer_acceptance(
+        self,
+    ) -> None:
+        mapping = self.mapping(dependent=True)
+        mapping["tasks"][2]["artifact_inputs"] = [
+            {
+                "dependency": "first",
+                "artifact": "result.txt",
+                "input_path": ".ai-orchestrator-inputs/first.txt",
+            }
+        ]
+        with patch("ai_orchestrator.orchestration.handoffs.MAX_TOTAL_BYTES", 1):
+            await self.start(mapping)
+            await self.waiting(2)
+            pool = self.service.pool
+            assert pool is not None
+            tasks = pool.coordinator._tasks()
+            await self.answer(tasks[0].task.id)
+            await self.answer(tasks[1].task.id)
+            assert self.service.job is not None
+            await asyncio.wait_for(asyncio.shield(self.service.job), 10)
+        self.assertTrue(pool.coordinator._tasks()[0].accepted)
+        self.assertTrue(pool.coordinator._tasks()[1].accepted)
+        self.assertEqual(self.store.tasks.get(tasks[2].task.id).state.value, "blocked")
+        self.assertEqual(len(pool.handles), 2)
+        self.assertEqual(
+            self.db.connection.execute(
+                "SELECT reason FROM task_gates WHERE task_id=?", (str(tasks[2].task.id),)
+            ).fetchone()[0],
+            "handoff_unverifiable",
+        )
+
+    async def test_cancelling_context_wait_never_allocates_a_session(self) -> None:
+        from ai_orchestrator.orchestration.clarification import Clarifications
+
+        await self.start()
+        pool = self.service.pool
+        assert pool is not None
+        clarifications = Clarifications(pool.coordinator)
+        requests = [
+            clarifications.request(
+                item.task.id, "Required context; no credentials.", at=datetime.now(UTC)
+            )
+            for item in pool.coordinator._tasks()
+        ]
+        owner = uuid4()
+        clarifications.claim(requests[0], owner, at=datetime.now(UTC))
+        pool.request_cancel()
+        assert pool.cancellation is not None
+        await pool.cancellation
+        with self.assertRaises(ValueError):
+            clarifications.respond(requests[0], owner, "late context", at=datetime.now(UTC))
+        self.assertFalse(pool.handles)
+        self.assertEqual(
+            self.db.connection.execute("SELECT count(*) FROM attempts").fetchone()[0], 0
+        )

@@ -13,6 +13,7 @@ from ai_orchestrator.storage.repositories import Store
 
 from .backend import PtyExecutionBackend, PtyExecutionHandle
 from .coordinator import Coordinator, Dispatch, OwnershipError
+from .handoffs import HandoffError, Handoffs
 from .submission import PreparedSubmission, RunSpec, prepare_submission
 from .validation import ResultValidator
 
@@ -56,10 +57,16 @@ class RunPool:
                 self.spec.tasks[row["position"]].execution, self.config, store, dispatch=dispatch
             )
 
+    def _snapshot(self, dispatch: Dispatch) -> None:
+        with Database(self.config.state_dir) as db:
+            coordinator = Coordinator(Store(db), dispatch.run_id, self.coordinator.owner_id)
+            Handoffs(coordinator).snapshot(dispatch)
+
     async def _attempt(self, dispatch: Dispatch) -> None:
         handle: PtyExecutionHandle | None = None
         work: UUID | None = None
         preparation_clean = True
+        preparation_reason = "preparation_failed"
         try:
             async with self.git:
                 if self.cancelled:
@@ -71,6 +78,8 @@ class RunPool:
                     prepared = await asyncio.to_thread(self._prepare, dispatch)
                 except Exception as error:
                     preparation_clean = not getattr(error, "cleanup_uncertain", False)
+                    if isinstance(error, HandoffError):
+                        preparation_reason = "handoff_unverifiable"
                     raise
                 finally:
                     self.coordinator.finish_work(
@@ -116,7 +125,30 @@ class RunPool:
                     assert task is not None
                     self.validations.add(task)
                     try:
-                        await self.validator.validate(handle.owner)
+                        report = await self.validator.validate(handle.owner)
+                        if report.accepted and not self.cancelled:
+                            try:
+                                snapshot = asyncio.create_task(
+                                    asyncio.to_thread(self._snapshot, dispatch)
+                                )
+                                try:
+                                    await asyncio.shield(snapshot)
+                                except asyncio.CancelledError:
+                                    await asyncio.gather(snapshot, return_exceptions=True)
+                                    raise
+                            except (OSError, ValueError, TimeoutError):
+                                # Keep accepted producer evidence; only its consumers block.
+                                with self.store.db.transaction():
+                                    self.store.db.connection.execute(
+                                        "INSERT OR IGNORE INTO handoff_failures VALUES (?,?)",
+                                        (str(dispatch.task_id), "snapshot_unverifiable"),
+                                    )
+                                    self.coordinator._event(
+                                        "handoff_snapshot_failed",
+                                        "Artifact snapshot unverifiable",
+                                        now(),
+                                        dispatch.task_id,
+                                    )
                     finally:
                         self.validations.discard(task)
                         # Latest cleanup evidence also fences future dispatches.
@@ -172,7 +204,7 @@ class RunPool:
                     cleanup_confirmed=preparation_clean,
                     failure="cancelled" if self.cancelled else "failed",
                     at=now(),
-                    reason="preparation_cancelled" if self.cancelled else "preparation_failed",
+                    reason="preparation_cancelled" if self.cancelled else preparation_reason,
                 )
 
     def _interrupt(self) -> None:
@@ -186,6 +218,7 @@ class RunPool:
         while True:
             if not self.cancelled and not self.failed:
                 try:
+                    Handoffs(self.coordinator).refresh()
                     dispatches = self.coordinator.reserve_ready(at=now())
                 except OwnershipError:
                     self.failed = True
@@ -194,13 +227,22 @@ class RunPool:
                     self.jobs[dispatch.attempt_id] = asyncio.create_task(self._attempt(dispatch))
             live = [task for task in self.jobs.values() if not task.done()]
             if not live:
+                if not self.cancelled and not self.failed:
+                    Handoffs(self.coordinator).refresh()
                 _, outcome, capacity = self.coordinator.inspect()
                 if outcome.state is not RunState.RUNNING:
                     run = self.store.runs.get(self.coordinator.run_id)
                     if run.state is RunState.RUNNING:
                         self.store.runs.transition(run, outcome.state, at=now())
                 # Integration, unavailable handoffs and ownership uncertainty are durable holds.
-                if not self.coordinator.inspect()[0].dispatch or capacity.cleanup_hold:
+                pending_context = self.store.db.connection.execute(
+                    "SELECT 1 FROM coordinator_requests r JOIN tasks t ON t.id=r.task_id "
+                    "WHERE r.run_id=? AND r.resolved=0 AND t.state IN ('pending','ready')",
+                    (str(self.coordinator.run_id),),
+                ).fetchone()
+                if (not self.coordinator.inspect()[0].dispatch or capacity.cleanup_hold) and (
+                    not pending_context or self.cancelled or self.failed or capacity.cleanup_hold
+                ):
                     await asyncio.gather(*self.jobs.values(), return_exceptions=True)
                     return
             await asyncio.sleep(0.02)

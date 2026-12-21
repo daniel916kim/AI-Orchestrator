@@ -25,6 +25,7 @@ from ai_orchestrator.storage.paths import require_private
 from ai_orchestrator.storage.repositories import Store
 
 from .backend import PtyExecutionBackend, PtyExecutionHandle
+from .clarification import Clarifications
 from .coordinator import Coordinator
 from .ipc import (
     MAX_MESSAGE,
@@ -370,6 +371,30 @@ class Supervisor:
             extra = {"request_id", "content"} if method == "respond" else {"request_id"}
             run_id = self._run(params, extra)
             request_id = identifier(params["request_id"])
+            coordinator_request = self.store.db.connection.execute(
+                "SELECT run_id FROM coordinator_requests WHERE id=?", (str(request_id),)
+            ).fetchone()
+            if coordinator_request is not None:
+                if (
+                    self.pool is None
+                    or coordinator_request[0] != str(run_id)
+                    or self.pool.coordinator.run_id != run_id
+                ):
+                    raise ProtocolError("clarification is not owned by this supervisor")
+                clarification = Clarifications(self.pool.coordinator)
+                if method == "claim":
+                    clarification.claim(request_id, owner, at=_now())
+                    claims.add(request_id)
+                elif method == "release":
+                    clarification.release(request_id, owner, at=_now())
+                    claims.discard(request_id)
+                else:
+                    content = params["content"]
+                    if not isinstance(content, str):
+                        raise ProtocolError("invalid clarification answer")
+                    clarification.respond(request_id, owner, content, at=_now())
+                    claims.discard(request_id)
+                return _reply(identity, result={"acknowledged": True})
             request = self.store.inputs.get(request_id)
             handle = self._owned_handle(run_id, request.owner.attempt_id)
             if request.owner != handle.owner:
@@ -469,6 +494,8 @@ class Supervisor:
         finally:
             for request_id in claims:
                 try:
+                    if self.pool is not None:
+                        Clarifications(self.pool.coordinator).release(request_id, owner, at=_now())
                     self.store.inputs.release(request_id, owner, at=_now())
                 except sqlite3.Error:
                     self.reconciliation_required = True

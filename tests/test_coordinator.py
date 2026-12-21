@@ -32,7 +32,7 @@ from ai_orchestrator.domain.states import (
 )
 from ai_orchestrator.orchestration.coordinator import Coordinator, OwnershipError
 from ai_orchestrator.orchestration.submission import RunSpec, TaskSpec, admit_submission
-from ai_orchestrator.storage.database import Database
+from ai_orchestrator.storage.database import SCHEMA_VERSION, Database
 from ai_orchestrator.storage.repositories import Store
 
 
@@ -286,9 +286,11 @@ class CoordinatorTests(unittest.TestCase):
         tasks = coordinator._tasks()
         # Restore the exact schema-3 boundary with a real accepted graph.
         self.db.connection.executescript(
+            "DROP TABLE handoff_deliveries; DROP TABLE handoff_snapshots; "
+            "DROP TABLE handoff_failures; DROP TABLE coordinator_requests; "
             "DROP TABLE coordinator_work; DROP TABLE dispatch_reservations; "
             "DROP TABLE task_gates; DROP TABLE coordinators; "
-            "DELETE FROM schema_migrations WHERE version=4; PRAGMA user_version=3;"
+            "DELETE FROM schema_migrations WHERE version>=4; PRAGMA user_version=3;"
         )
         with Database(self.config.state_dir, read_only=True) as database:
             self.assertEqual(Store(database).runs.get(coordinator.run_id).state, RunState.PENDING)
@@ -307,7 +309,9 @@ class CoordinatorTests(unittest.TestCase):
             ).fetchone()
         )
         with Database(self.config.state_dir) as database:
-            self.assertEqual(database.connection.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(
+                database.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
+            )
             self.assertEqual(database.connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             store = Store(database)
             self.assertEqual(
@@ -439,3 +443,38 @@ class CoordinatorTests(unittest.TestCase):
         before = self.store.events.list(coordinator.run_id)
         self.assertEqual(coordinator.cancel(at=self.now()), ())
         self.assertEqual(self.store.events.list(coordinator.run_id), before)
+
+    def test_handoff_migration_preserves_v4_ownership_and_rolls_back_failure(self) -> None:
+        coordinator = self.coordinator()
+        self.db.connection.executescript(
+            "DROP TABLE handoff_deliveries; DROP TABLE handoff_snapshots; "
+            "DROP TABLE handoff_failures; DROP TABLE coordinator_requests; "
+            "DELETE FROM schema_migrations WHERE version=5; PRAGMA user_version=4;"
+        )
+        with Database(self.config.state_dir, read_only=True) as database:
+            self.assertEqual(database.connection.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(Store(database).runs.get(coordinator.run_id).id, coordinator.run_id)
+        resource = files("ai_orchestrator.storage").joinpath("migrations/005_handoffs.sql")
+        with patch("ai_orchestrator.storage.database.files") as mocked:
+            mocked.return_value.joinpath.return_value.read_text.return_value = (
+                resource.read_text() + "\nINVALID SQL;\n"
+            )
+            with self.assertRaises(sqlite3.OperationalError):
+                Database(self.config.state_dir)
+        self.assertEqual(self.db.connection.execute("PRAGMA user_version").fetchone()[0], 4)
+        self.assertIsNone(
+            self.db.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='handoff_snapshots'"
+            ).fetchone()
+        )
+        with Database(self.config.state_dir) as database:
+            self.assertEqual(
+                database.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
+            )
+            self.assertEqual(database.connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(
+                database.connection.execute(
+                    "SELECT owner_id FROM coordinators WHERE run_id=?", (str(coordinator.run_id),)
+                ).fetchone()[0],
+                str(coordinator.owner_id),
+            )
