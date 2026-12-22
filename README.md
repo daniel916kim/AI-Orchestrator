@@ -64,5 +64,10 @@ attempt without fallback. See [routing configuration](DEVELOPMENT.md#determinist
 and the [mixed routing example](examples/run-routed.json).
 Phase 4 step 5 adds durable backend inspection requests, exclusive input claims,
 and delivery journaling for verified manual modes. Current Codex exec and Claude
-print profiles still disable live input. CLI inspection controls and real
-mixed-client acceptance remain steps 6–7. See [inspection semantics](DEVELOPMENT.md#durable-inspection-and-manual-control-phase-4-step-5).
+print profiles still disable live input. Step 6 exposes client-labelled history,
+intervention counts, versioned IPC inspection controls and reports. Attachments
+remain read-only by default. Real mixed-client/manual-input acceptance remains
+step 7. See [inspection semantics](DEVELOPMENT.md#durable-inspection-and-manual-control-phase-4-step-5).
+
+See [inspection CLI controls](DEVELOPMENT.md#inspection-cli-ipc-and-reports-phase-4-step-6)
+for exact-request actions and uncertain-delivery semantics.

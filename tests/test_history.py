@@ -57,6 +57,43 @@ class HistoryTests(unittest.TestCase):
 
 
 class GraphHistoryTests(test_integration.IntegrationFixture):
+    def test_inspection_and_delivery_history_is_bounded_with_explicit_omissions(self) -> None:
+        coordinator, dispatches = self.graph()
+        self.accept(coordinator, dispatches[0], {"one.txt": b"one\n"})
+        session = self.db.connection.execute(
+            "SELECT id,attempt_id,task_id FROM sessions WHERE run_id=? LIMIT 1",
+            (str(coordinator.run_id),),
+        ).fetchone()
+        self.assertIsNotNone(session)
+        for _ in range(150):
+            identifier = str(uuid4())
+            self.db.connection.execute(
+                "INSERT INTO inspection_requests "
+                "(id,run_id,task_id,attempt_id,session_id,reason,evidence_cursor,status) "
+                "VALUES (?,?,?,?,?,?,0,'closed')",
+                (
+                    identifier,
+                    str(coordinator.run_id),
+                    session["task_id"],
+                    session["attempt_id"],
+                    session["id"],
+                    "reason" * 1000,
+                ),
+            )
+            self.db.connection.execute(
+                "INSERT INTO input_deliveries VALUES (?,?,?,'uncertain')",
+                (identifier, session["id"], str(uuid4())),
+            )
+        snapshot = inspect_run(coordinator.store, coordinator.run_id)
+        inspections = snapshot["inspection_requests"]
+        deliveries = snapshot["input_deliveries"]
+        omitted = snapshot["omitted"]
+        assert isinstance(inspections, list) and isinstance(deliveries, list)
+        assert isinstance(omitted, dict)
+        self.assertEqual(len(inspections) + omitted["inspection_requests"], 150)
+        self.assertEqual(len(deliveries) + omitted["input_deliveries"], 150)
+        self.assertLessEqual(len(json.dumps(snapshot, ensure_ascii=True).encode()), 240 * 1024)
+
     def test_offline_graph_snapshot_includes_checkpoint_and_digest_bound_report(self) -> None:
         coordinator, dispatches = self.graph()
         self.accept(coordinator, dispatches[0], {"one.txt": b"one\n"})

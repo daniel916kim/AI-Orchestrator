@@ -8,6 +8,55 @@ from .codec import encode
 from .repositories import Store
 
 
+def client_identity(store: Store, attempt_id: UUID) -> dict[str, object]:
+    """Stored profile evidence only; never discover executables while reading history."""
+    attempt = store.attempts.get(attempt_id)
+    profile = store.profiles.get(attempt.profile_id)
+    identity = store.db.connection.execute(
+        "SELECT payload FROM events WHERE attempt_id=? AND kind='diagnostic' "
+        "AND source='engine' AND json_extract(payload,'$.code')='client_identity' "
+        "ORDER BY id LIMIT 1",
+        (str(attempt_id),),
+    ).fetchone()
+    runtime = (
+        json.loads(json.loads(identity[0])["message"])
+        if identity
+        else {
+            "version": None,
+            "manual_input_verified": False,
+            "manual_completion_confirmation": False,
+        }
+    )
+    return {
+        **runtime,
+        "profile": profile.name,
+        "adapter": profile.adapter_kind,
+        "tested_versions": list(profile.tested_versions),
+        "declared_capabilities": json.loads(encode(profile))["record"]["capabilities"],
+    }
+
+
+def interventions(store: Store, run_id: UUID) -> dict[str, int]:
+    tables = {
+        r[0]
+        for r in store.db.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    counts = {}
+    for table, condition in (
+        ("input_requests", "status='pending'"),
+        ("inspection_requests", "status='pending'"),
+        ("coordinator_requests", "resolved=0"),
+    ):
+        counts[table] = (
+            store.db.connection.execute(
+                f"SELECT count(*) FROM {table} WHERE run_id=? AND {condition}", (str(run_id),)
+            ).fetchone()[0]
+            if table in tables
+            else 0
+        )
+    return counts
+
+
 def list_runs(store: Store, after: str = "") -> list[dict[str, object]]:
     """Preserve legacy run records while adding bounded aggregate counts."""
     page: list[dict[str, object]] = []
@@ -25,6 +74,21 @@ def list_runs(store: Store, after: str = "") -> list[dict[str, object]]:
             )
             for table in ("tasks", "sessions")
         }
+        item["pending_interventions"] = interventions(store, UUID(row["id"]))
+        item["clients"] = [
+            {
+                "profile": profile.name,
+                "adapter": profile.adapter_kind,
+                "tested_versions": list(profile.tested_versions),
+            }
+            for profile in (
+                store.profiles.get(UUID(r[0]))
+                for r in store.db.connection.execute(
+                    "SELECT DISTINCT profile_id FROM attempts WHERE run_id=? LIMIT 64",
+                    (row["id"],),
+                )
+            )
+        ]
         size += len(json.dumps(item, ensure_ascii=True).encode())
         if size > 240 * 1024:
             break
@@ -34,7 +98,9 @@ def list_runs(store: Store, after: str = "") -> list[dict[str, object]]:
 
 def _bound_snapshot(result: dict[str, object]) -> None:
     """Leave room for the IPC envelope; explicitly disclose omitted collection tails."""
-    omitted: dict[str, int] = {}
+    existing = result.get("omitted", {})
+    assert isinstance(existing, dict)
+    omitted: dict[str, int] = existing
     result["omitted"] = omitted
     while len(json.dumps(result, ensure_ascii=True).encode()) > 240 * 1024:
         collections = [
@@ -72,6 +138,59 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
             row[0]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
+        result["pending_interventions"] = interventions(store, run_id)
+        result["clients"] = [
+            {
+                "attempt_id": row["id"],
+                "task_id": row["task_id"],
+                "session_id": row["session_id"],
+                **client_identity(store, UUID(row["id"])),
+            }
+            for row in connection.execute(
+                "SELECT a.id,a.task_id,s.id AS session_id FROM attempts a "
+                "LEFT JOIN sessions s ON s.attempt_id=a.id "
+                "WHERE a.run_id=? ORDER BY a.id LIMIT 64",
+                (str(run_id),),
+            )
+        ]
+        if "inspection_requests" in tables:
+            result["inspection_requests"] = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM inspection_requests WHERE run_id=? ORDER BY rowid LIMIT 64",
+                    (str(run_id),),
+                )
+            ]
+            result["input_deliveries"] = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT d.* FROM input_deliveries d JOIN sessions s ON s.id=d.session_id "
+                    "WHERE s.run_id=? ORDER BY d.rowid LIMIT 128",
+                    (str(run_id),),
+                )
+            ]
+        if "inspection_requests" in tables:
+            counts = {
+                "inspection_requests": connection.execute(
+                    "SELECT count(*) FROM inspection_requests WHERE run_id=?", (str(run_id),)
+                ).fetchone()[0],
+                "input_deliveries": connection.execute(
+                    "SELECT count(*) FROM input_deliveries d JOIN sessions s ON s.id=d.session_id "
+                    "WHERE s.run_id=?",
+                    (str(run_id),),
+                ).fetchone()[0],
+            }
+            result["omitted"] = {
+                key: count - len(values)
+                for key, count in counts.items()
+                if isinstance(values := result[key], list) and count > len(values)
+            }
+        result["limitations"] = [
+            "Registered Codex exec and Claude print modes do not support manual input or resume.",
+            "Input writes may have uncertain consumption and must never be replayed.",
+            "Client output may echo sensitive input; replay is escaped, not redacted.",
+            "Operator decisions do not establish artifact, check, or cleanup success.",
+        ]
         if "submitted_tasks" in tables:
             result["graph"] = [
                 dict(row)

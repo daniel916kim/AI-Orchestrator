@@ -12,6 +12,7 @@ from uuid import UUID
 
 from ai_orchestrator.domain.models import CheckResult, CheckStatus
 from ai_orchestrator.domain.states import RunState
+from ai_orchestrator.storage.history import inspect_run
 
 from .bundles import digest
 from .checks import CheckRunner, MacReadOnlyChecks
@@ -389,8 +390,11 @@ class RunValidator:
                 bundle["report_reason"] = "bundle_inventory_unverifiable"
         steps = rows("integration_steps")
         applied = {s["attempt_id"] for s in steps if s["state"] == "applied"}
+        presentation = inspect_run(self.store, coordinator.run_id)
+        limits = presentation.get("limitations", [])
+        assert isinstance(limits, list)
         report = {
-            "schema_version": 1,
+            "schema_version": 2,
             "run_id": self.run_id,
             "history_through_event": history,
             "goal": self.store.runs.get(coordinator.run_id).goal,
@@ -402,6 +406,18 @@ class RunValidator:
             "dispatch_reservations": rows("dispatch_reservations"),
             "worker_ownership": rows("coordinator_work"),
             "tasks": tasks,
+            **{
+                key: presentation.get(key, [])
+                for key in (
+                    "clients",
+                    "client_selections",
+                    "inspection_requests",
+                    "input_deliveries",
+                    "sessions",
+                    "cleanup",
+                    "omitted",
+                )
+            },
             "artifact_snapshots": rows("handoff_snapshots"),
             "artifact_deliveries": [
                 dict(r)
@@ -448,6 +464,7 @@ class RunValidator:
                 )
             ],
             "limitations": [
+                *limits,
                 "All tasks start from the recorded base; "
                 "dependencies provide declared artifacts only.",
                 "Only declared checks are validated; unsupported isolation blocks checks.",

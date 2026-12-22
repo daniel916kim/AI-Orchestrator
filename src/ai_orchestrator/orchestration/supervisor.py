@@ -20,7 +20,7 @@ from ai_orchestrator.config import AppConfig, ConfigurationError, load_config
 from ai_orchestrator.domain.models import Capability
 from ai_orchestrator.execution import ExecutionRequest, UserInput
 from ai_orchestrator.storage.database import Database
-from ai_orchestrator.storage.history import inspect_run, list_runs
+from ai_orchestrator.storage.history import client_identity, inspect_run, list_runs
 from ai_orchestrator.storage.paths import require_private
 from ai_orchestrator.storage.repositories import Store
 
@@ -68,9 +68,11 @@ def _fields(params: dict[str, object], expected: set[str]) -> None:
         raise ProtocolError("unexpected parameters")
 
 
-def _reply(identity: str, *, result: object = None, error: str | None = None) -> dict[str, object]:
+def _reply(
+    identity: str, *, result: object = None, error: str | None = None, version: int = VERSION
+) -> dict[str, object]:
     return {
-        "version": VERSION,
+        "version": version,
         "id": identity,
         **({"error": error} if error is not None else {"result": result}),
     }
@@ -327,6 +329,12 @@ class Supervisor:
                         "WHERE state!='released' GROUP BY state"
                     ).fetchall()
                 ),
+                "waiting_sessions": dict(
+                    self.store.db.connection.execute(
+                        "SELECT state,count(*) FROM attempts WHERE state IN "
+                        "('waiting_for_input','waiting_for_inspection') GROUP BY state"
+                    ).fetchall()
+                ),
                 "live_sessions": self.store.db.connection.execute(
                     "SELECT count(*) FROM sessions WHERE state IN ('starting','running')"
                 ).fetchone()[0],
@@ -382,6 +390,57 @@ class Supervisor:
                     self.job.cancel()
                     await asyncio.gather(self.job, return_exceptions=True)
             result = {"acknowledged": True, "cleanup_confirmed": handle.cleanup_confirmed}
+        elif method in {
+            "inspection_claim",
+            "inspection_release",
+            "inspection_action",
+            "manual_input",
+            "confirm_completion",
+        }:
+            from .inspection import Inspections
+
+            extra = {"request_id"}
+            if method in {"inspection_action", "manual_input", "confirm_completion"}:
+                extra.add("cursor")
+            if method == "inspection_action":
+                extra.add("action")
+            if method == "manual_input":
+                extra.add("content")
+            run_id = self._run(params, extra)
+            request_id = identifier(params["request_id"])
+            inspection = Inspections(self.store).get(request_id)
+            handle = self._owned_handle(run_id, inspection.owner.attempt_id)
+            if inspection.owner != handle.owner or inspection.session_id != handle.session_id:
+                raise ProtocolError("inspection belongs to another session")
+            result = {"accepted": True}
+            if method == "inspection_claim":
+                await handle.claim_inspection(request_id, owner)
+                claims.add(request_id)
+            elif method == "inspection_release":
+                await handle.release_inspection(request_id, owner)
+                claims.discard(request_id)
+            else:
+                cursor = params["cursor"]
+                if type(cursor) is not int or not 0 <= cursor <= 2**63 - 1:
+                    raise ProtocolError("invalid evidence cursor")
+                if method == "manual_input":
+                    content = params["content"]
+                    if not isinstance(content, str):
+                        raise ProtocolError("invalid manual input")
+                    delivery = await handle.submit_manual_input(
+                        UserInput(request_id, handle.owner, owner, content), cursor=cursor
+                    )
+                    result = {"accepted": True, "delivery": delivery}
+                else:
+                    action = params.get("action", "confirm_completion")
+                    if (
+                        not isinstance(action, str)
+                        or action not in {"wait", "continue", "confirm_completion"}
+                        or (method == "inspection_action" and action == "confirm_completion")
+                    ):
+                        raise ProtocolError("unsupported inspection action")
+                    assert isinstance(action, str)
+                    await handle.inspect(request_id, owner, cursor=cursor, action=action)
         elif method in {"claim", "respond", "release"}:
             extra = {"request_id", "content"} if method == "respond" else {"request_id"}
             run_id = self._run(params, extra)
@@ -440,7 +499,7 @@ class Supervisor:
             self.stopping.set()
             result = {"acknowledged": True}
         else:
-            raise ProtocolError("unknown method")
+            return _reply(identity, error="unsupported_operation")
         return _reply(identity, result=result)
 
     async def _subscribe(
@@ -449,12 +508,13 @@ class Supervisor:
         params: dict[str, object],
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
+        version: int = VERSION,
     ) -> None:
         run_id = self._run(params, {"after"})
         cursor = params["after"]
         if type(cursor) is not int or not 0 <= cursor <= 2**63 - 1:
             raise ProtocolError("invalid event cursor")
-        await send(writer, _reply(identity, result={"subscribed": True}))
+        await send(writer, _reply(identity, result={"subscribed": True}, version=version))
         disconnected = asyncio.create_task(reader.read(1))
         try:
             while not disconnected.done() and not self.stopping.is_set():
@@ -462,7 +522,22 @@ class Supervisor:
                 # There is no in-memory replay/live handoff and no subscriber queue.
                 events = self.store.events.list(run_id, after_id=cursor, limit=32)
                 for event in events:
-                    await send(writer, _reply(identity, result={"event": event.to_dict()}))
+                    client = (
+                        client_identity(self.store, event.scope.attempt_id)
+                        if (event.scope.attempt_id is not None)
+                        else None
+                    )
+                    await send(
+                        writer,
+                        _reply(
+                            identity,
+                            result={
+                                "event": event.to_dict(),
+                                "client": client,
+                            },
+                            version=version,
+                        ),
+                    )
                     cursor = event.id
                 if not events:
                     await asyncio.sleep(0.05)
@@ -483,19 +558,39 @@ class Supervisor:
             while not self.stopping.is_set():
                 identity = str(uuid4())
                 message = await receive(reader, idle=True)
+                version = VERSION
                 try:
-                    if (
-                        set(message) != {"version", "id", "method", "params"}
-                        or type(message["version"]) is not int
-                        or message["version"] != VERSION
+                    if set(message) != {"version", "id", "method", "params"} or (
+                        type(message["version"]) is not int
                     ):
-                        raise ProtocolError("unsupported protocol envelope")
+                        raise ProtocolError("invalid protocol envelope")
+                    requested_version = message["version"]
+                    assert isinstance(requested_version, int)
+                    version = requested_version
                     identity = str(identifier(message["id"]))
+                    if version not in {1, 2}:
+                        await send(
+                            writer, _reply(identity, error="unsupported_version", version=version)
+                        )
+                        continue
                     method, params = message["method"], message["params"]
                     if not isinstance(method, str) or not isinstance(params, dict):
                         raise ProtocolError("invalid request")
+                    if (
+                        method
+                        in {
+                            "inspection_claim",
+                            "inspection_release",
+                            "inspection_action",
+                            "manual_input",
+                            "confirm_completion",
+                        }
+                        and message["version"] != 2
+                    ):
+                        await send(writer, _reply(identity, error="unsupported_operation"))
+                        continue
                     if method == "subscribe":
-                        await self._subscribe(identity, params, reader, writer)
+                        await self._subscribe(identity, params, reader, writer, message["version"])
                         break
                     response = await self._dispatch(identity, method, params, owner, claims)
                 except sqlite3.Error:
@@ -503,12 +598,20 @@ class Supervisor:
                     response = _reply(identity, error="storage_unavailable")
                 except (ValueError, KeyError, RuntimeError, PermissionError):
                     response = _reply(identity, error="request_rejected")
+                response["version"] = version
                 await send(writer, response)
         except (OSError, TimeoutError, asyncio.IncompleteReadError, ValueError):
             writer.transport.abort()
         finally:
             for request_id in claims:
                 try:
+                    from .inspection import Inspections
+
+                    try:
+                        Inspections(self.store).release(request_id, owner)
+                        continue
+                    except KeyError:
+                        pass
                     if self.pool is not None:
                         Clarifications(self.pool.coordinator).release(request_id, owner, at=_now())
                     self.store.inputs.release(request_id, owner, at=_now())

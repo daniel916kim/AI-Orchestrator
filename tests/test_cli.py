@@ -20,6 +20,164 @@ from ai_orchestrator.storage.repositories import Store
 
 
 class CliTests(SupervisorFixture):
+    async def inspection(self, run_id: str) -> dict[str, object]:
+        async with asyncio.timeout(10):
+            while True:
+                code, output, errors = await self.cli("run", "inspect", run_id)
+                self.assertEqual(code, 0, errors)
+                requests = json.loads(output)["inspection_requests"]
+                if requests:
+                    return dict(requests[0])
+                await asyncio.sleep(0.02)
+
+    async def test_manual_claim_contention_uncertainty_reconnect_and_cancel(self) -> None:
+        client = await self.launch("manual")
+        run_id = await self.submit()
+        request = await self.inspection(run_id)
+        args = (
+            "run",
+            "attach",
+            run_id,
+            "--inspection-action",
+            "input",
+            "--request",
+            str(request["id"]),
+            "--evidence-cursor",
+            str(request["evidence_cursor"]),
+        )
+        first = await self.process(*args)
+        assert first.stderr is not None and first.stdin is not None
+        async with asyncio.timeout(5):
+            while b"enter one response" not in await first.stderr.readline():
+                pass
+        code, output, errors = await self.cli(*args, content=b"competing-secret\n")
+        self.assertEqual(code, 4, errors)
+        self.assertNotIn("competing-secret", output + errors)
+        first.stdin.write(b"private-manual-secret\n")
+        await first.stdin.drain()
+        async with asyncio.timeout(5):
+            while b"consumption is uncertain" not in await first.stderr.readline():
+                pass
+        first.send_signal(signal.SIGINT)
+        output_bytes, error_bytes = await first.communicate()
+        self.assertNotIn(b"private-manual-secret", output_bytes + error_bytes)
+        async with asyncio.timeout(5):
+            while (await self.inspection(run_id))["owner_id"] is not None:
+                await asyncio.sleep(0.02)
+        snapshot = await self.inspect(client, {"run_id": run_id})
+        self.assertIn('"state": "uncertain"', json.dumps(snapshot["input_deliveries"]))
+        self.assertNotIn("private-manual-secret", json.dumps(snapshot))
+        self.assertEqual((await self.cli(*args, content=b"retry-secret\n"))[0], 4)
+        status = (await client.request("status"))["result"]
+        assert isinstance(status, dict)
+        self.assertEqual(status["occupied_sessions"], 1)
+        self.assertEqual(status["waiting_sessions"], {"waiting_for_inspection": 1})
+        params = {"run_id": run_id, "request_id": request["id"]}
+        self.assertNotIn("error", await client.request("inspection_claim", params, version=2))
+        self.assertNotIn("error", await client.request("cancel", {"run_id": run_id}))
+        self.assertEqual((await self.cli("run", "attach", run_id))[0], 5)
+        self.assertIn(
+            "error",
+            await client.request(
+                "inspection_action",
+                {**params, "cursor": request["evidence_cursor"], "action": "continue"},
+                version=2,
+            ),
+        )
+        self.assertEqual((await self.inspection(run_id))["status"], "closed")
+
+    async def test_inspection_wait_decision_and_selectors_before_input(self) -> None:
+        await self.launch("manual")
+        run_id = await self.submit()
+        request = await self.inspection(run_id)
+        args = (
+            "run",
+            "attach",
+            run_id,
+            "--request",
+            str(request["id"]),
+            "--evidence-cursor",
+            str(request["evidence_cursor"]),
+        )
+        for extra in (("--task", "missing"), ("--evidence-cursor", "0")):
+            code, output, errors = await self.cli(
+                *args, "--inspection-action", "input", *extra, content=b"selector-secret\n"
+            )
+            self.assertEqual(code, 4, errors)
+            self.assertNotIn("selector-secret", output + errors)
+            self.assertNotIn("enter one response", errors)
+        process = await self.process(*args, "--inspection-action", "wait")
+        assert process.stderr is not None
+        async with asyncio.timeout(5):
+            while b"decision recorded" not in await process.stderr.readline():
+                pass
+        process.send_signal(signal.SIGINT)
+        await process.communicate()
+        updated = await self.inspection(run_id)
+        self.assertEqual(updated["decision"], "wait")
+        self.assertEqual(updated["inspected_cursor"], request["evidence_cursor"])
+        self.assertIsNotNone(updated["decision_owner_id"])
+        self.assertEqual(updated["status"], "pending")
+        self.assertEqual((await self.cli("run", "cancel", run_id))[0], 0)
+        self.assertEqual((await self.cli("run", "attach", run_id))[0], 5)
+
+    async def test_mixed_client_inspection_labels_and_occupied_waits(self) -> None:
+        client = await self.launch("mixed-manual")
+        spec = test_supervisor.GraphSupervisorTests.graph(self)  # type: ignore[arg-type]
+        tasks = spec["tasks"]
+        assert isinstance(tasks, list)
+        tasks[1]["client_profile"] = "fixture-claude"
+        path = self.root / "mixed.json"
+        path.write_text(json.dumps(spec))
+        code, output, errors = await self.cli("run", "start", "--spec", str(path))
+        self.assertEqual(code, 0, errors)
+        run_id = output.strip()
+        inspection = await self.inspection(run_id)
+        async with asyncio.timeout(10):
+            while True:
+                snapshot = await self.inspect(client, {"run_id": run_id})
+                if snapshot["input_requests"]:
+                    break
+                await asyncio.sleep(0.02)
+        code, output, errors = await self.cli("run", "list")
+        self.assertEqual(code, 0, errors)
+        listed = json.loads(output)[0]
+        self.assertEqual({c["adapter"] for c in listed["clients"]}, {"codex", "claude"})
+        self.assertEqual(listed["pending_interventions"]["inspection_requests"], 1)
+        self.assertEqual(listed["pending_interventions"]["input_requests"], 1)
+        code, output, errors = await self.cli("run", "attach", run_id, "--no-follow")
+        self.assertEqual(code, 0, errors)
+        self.assertIn('"adapter": "claude"', output)
+        self.assertIn('"adapter": "codex"', output)
+        self.assertIn('"version": "fake-terminal-client-v1"', output)
+        params = {"run_id": run_id, "request_id": inspection["id"]}
+        self.assertNotIn("error", await client.request("inspection_claim", params, version=2))
+        status = (await client.request("status"))["result"]
+        assert isinstance(status, dict)
+        self.assertEqual(status["occupied_sessions"], 2)
+        self.assertEqual(
+            status["waiting_sessions"],
+            {
+                "waiting_for_input": 1,
+                "waiting_for_inspection": 1,
+            },
+        )
+        self.assertEqual((await self.cli("run", "cancel", run_id))[0], 0)
+        self.assertEqual((await self.cli("run", "attach", run_id))[0], 5)
+        await self.shutdown()
+        before = (self.state / "state.sqlite3").read_bytes()
+        code, output, errors = await self.cli("run", "inspect", run_id)
+        self.assertEqual(code, 0, errors)
+        snapshot = json.loads(output)
+        self.assertEqual(snapshot["inspection_requests"][0]["status"], "closed")
+        self.assertEqual(before, (self.state / "state.sqlite3").read_bytes())
+        report = json.loads((self.state / snapshot["run_reports"][0]["path"]).read_text())
+        self.assertEqual(report["schema_version"], 2)
+        self.assertEqual({c["adapter"] for c in report["clients"]}, {"codex", "claude"})
+        self.assertTrue(report["inspection_requests"])
+        self.assertEqual(report["omitted"], {})
+        self.assertTrue(report["cleanup"])
+
     async def test_cancel_cli_during_owned_integration_preserves_accepted_tasks(self) -> None:
         await self.launch("integration-wait")
         spec = test_supervisor.GraphSupervisorTests.graph(self)  # type: ignore[arg-type]
@@ -395,15 +553,17 @@ class CliTests(SupervisorFixture):
     async def test_unsupported_input_never_claims_or_sends_and_failed_run_exit_status(self) -> None:
         client = await self.launch("input-unsupported")
         run_id = await self.submit()
-        await self.pending(client, {"run_id": run_id})
+        request = await self.inspection(run_id)
         code, stdout, stderr = await self.cli(
             "run", "attach", run_id, "--input", content=b"unsupported-secret\n"
         )
         self.assertEqual(code, 4)
         self.assertNotIn("unsupported-secret", stdout + stderr)
-        request = await self.pending(client, {"run_id": run_id})
-        self.assertIsNone(request["input_owner_id"])
-        self.assertEqual(request["status"], "pending")
+        self.assertIsNone(request["owner_id"])
+        self.assertEqual(request["status"], "closed")
+        snapshot = await self.inspect(client, {"run_id": run_id})
+        self.assertEqual(snapshot["input_requests"], [])
+        self.assertEqual(snapshot["input_deliveries"], [])
         await client.request("cancel", {"run_id": run_id})
         code, _, _ = await self.cli("run", "attach", run_id)
         self.assertEqual(code, 5)

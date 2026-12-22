@@ -14,7 +14,7 @@ from .domain.events import Event, OutputRecorded
 from .domain.models import Capability, InputKind
 from .orchestration.ipc import Client, ProtocolError, receive
 from .storage.database import Database
-from .storage.history import inspect_run
+from .storage.history import client_identity, inspect_run
 from .storage.repositories import Store
 from .transport.pty import safe_display
 
@@ -33,12 +33,15 @@ def outcome(snapshot: dict[str, object]) -> str:
 
 def present(event: Event, store: Store) -> None:
     payload = event.payload
-    if isinstance(payload, OutputRecorded):
+    identity = client_identity(store, event.scope.attempt_id) if event.scope.attempt_id else None
+    if identity is not None:
+        label = {key: identity[key] for key in ("profile", "adapter", "version")}
         print(
             f"[task={event.scope.task_id} attempt={event.scope.attempt_id} "
-            f"session={event.scope.session_id}]",
+            f"session={event.scope.session_id} client={json.dumps(label, ensure_ascii=True)}]",
             flush=True,
         )
+    if isinstance(payload, OutputRecorded):
         expected = f"transcripts/{event.scope.session_id}/raw.bin"
         if event.scope.session_id is None or payload.path != expected:
             raise ProtocolError("transcript does not belong to this session")
@@ -177,6 +180,75 @@ async def answer(client: Client, store: Store, run_id: UUID, request_id: UUID) -
             pass  # EOF also releases ownership; an uncertain response must never be resent.
 
 
+async def inspect_action(
+    client: Client,
+    store: Store,
+    run_id: UUID,
+    request_id: UUID,
+    action: str,
+    cursor: int,
+) -> None:
+    from .orchestration.inspection import Inspections
+
+    inspections = Inspections(store)
+    request = inspections.get(request_id)
+    inspections.active(request_id, request.owner, request.session_id)
+    if request.owner.run_id != run_id:
+        raise ProtocolError("inspection belongs to another run")
+    # Reject invalid selectors and cursors before claiming or reading sensitive input.
+    if not request.evidence_cursor <= cursor <= inspections.cursor(request.session_id) or (
+        cursor
+        and not store.db.connection.execute(
+            "SELECT 1 FROM events WHERE id=? AND session_id=?",
+            (cursor, str(request.session_id)),
+        ).fetchone()
+    ):
+        raise ProtocolError("invalid inspected evidence cursor")
+    params: dict[str, object] = {"run_id": str(run_id), "request_id": str(request_id)}
+    response = await client.request("inspection_claim", params, version=2)
+    if "error" in response:
+        raise ProtocolError("inspection claim rejected or unsupported")
+    try:
+        command: dict[str, object] = {**params, "cursor": cursor}
+        if action == "input":
+            if store.db.connection.execute(
+                "SELECT 1 FROM input_deliveries WHERE request_id=?", (str(request_id),)
+            ).fetchone():
+                raise ProtocolError("input was already attempted; never replay")
+            content = await read_response(
+                f"Inspection {request_id}: enter one response (hidden); EOF detaches."
+            )
+            if content is None:
+                raise InputClosed("input closed")
+            command["content"] = content
+            method = "manual_input"
+        elif action == "confirm_completion":
+            method = "confirm_completion"
+        else:
+            method = "inspection_action"
+            command["action"] = action
+        response = await client.request(method, command, version=2)
+        if "error" in response:
+            raise ProtocolError("inspection action rejected; do not replay input")
+        result = response.get("result")
+        if not isinstance(result, dict) or result.get("accepted") is not True:
+            raise ProtocolError("invalid inspection reply; do not replay input")
+        if action == "input" and result.get("delivery") != "uncertain":
+            raise ProtocolError("invalid delivery semantics; do not replay input")
+        print(
+            "Write accepted; client consumption is uncertain. Do not resend."
+            if action == "input"
+            else "Inspection decision recorded; validation is still required.",
+            file=sys.stderr,
+            flush=True,
+        )
+    finally:
+        try:
+            await client.request("inspection_release", params, version=2)
+        except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError):
+            pass
+
+
 def coordinator_request(store: Store, request_id: UUID) -> dict[str, object] | None:
     if not store.db.connection.execute(
         "SELECT 1 FROM sqlite_master WHERE name='coordinator_requests'"
@@ -246,12 +318,25 @@ async def attach(
     control: Client | None,
     task_selector: str | None = None,
     request_id: UUID | None = None,
+    inspection_action: str | None = None,
+    evidence_cursor: int | None = None,
 ) -> int:
     with Database(state_dir, read_only=True) as database:
         store = Store(database)
         snapshot = inspect_run(store, run_id)
         task_id = select_task(store, run_id, task_selector)
-        if request_id is not None and request_id not in pending_requests(store, run_id, task_id):
+        if inspection_action:
+            from .orchestration.inspection import Inspections
+
+            if request_id is None or evidence_cursor is None or control is None:
+                raise ProtocolError("inspection needs a request, cursor and live supervisor")
+            selected = Inspections(store).get(request_id)
+            Inspections(store).active(request_id, selected.owner, selected.session_id)
+            if selected.owner.run_id != run_id or (
+                task_id is not None and selected.owner.task_id != task_id
+            ):
+                raise ProtocolError("inspection belongs to another run/task")
+        elif request_id is not None and request_id not in pending_requests(store, run_id, task_id):
             raise ProtocolError("selected request is not pending for this run/task")
         if allow_input and not snapshot.get("graph"):
             profiles = snapshot["profiles"]
@@ -283,6 +368,13 @@ async def attach(
             raise ProtocolError("subscription rejected")
         waiting: asyncio.Task[dict[str, object]] | None = None
         input_task: asyncio.Task[None] | None = None
+        if inspection_action:
+            assert control is not None and request_id is not None and evidence_cursor is not None
+            input_task = asyncio.create_task(
+                inspect_action(
+                    control, store, run_id, request_id, inspection_action, evidence_cursor
+                )
+            )
         answered: set[UUID] = set()
         try:
             while True:

@@ -143,6 +143,57 @@ class SupervisorFixture(IsolatedAsyncioTestCase):
 
 
 class SupervisorTests(SupervisorFixture):
+    async def test_completion_confirmation_is_separate_from_input_and_validation(self) -> None:
+        client = await self.launch("manual")
+        run = await self.start(client)
+        async with asyncio.timeout(5):
+            while True:
+                snapshot = await self.inspect(client, run)
+                records = snapshot["inspection_requests"]
+                assert isinstance(records, list)
+                if records:
+                    request = records[0]
+                    break
+                await asyncio.sleep(0.02)
+        params = {"run_id": run["run_id"], "request_id": request["id"]}
+        self.assertNotIn("error", await client.request("inspection_claim", params, version=2))
+        action = {**params, "cursor": request["evidence_cursor"]}
+        self.assertIn(
+            "error",
+            await client.request(
+                "inspection_action", {**action, "action": "confirm_completion"}, version=2
+            ),
+        )
+        self.assertIn(
+            "error", await client.request("inspection_action", {**action, "action": []}, version=2)
+        )
+        self.assertIn(
+            "error",
+            await client.request(
+                "inspection_action", {**action, "cursor": True, "action": "wait"}, version=2
+            ),
+        )
+        self.assertNotIn("error", await client.request("confirm_completion", action, version=2))
+        snapshot = await self.inspect(client, run)
+        self.assertEqual(snapshot["input_deliveries"], [])
+        records = snapshot["inspection_requests"]
+        assert isinstance(records, list)
+        self.assertEqual(records[0]["decision"], "confirm_completion")
+        attempts = snapshot["attempts"]
+        assert isinstance(attempts, list)
+        self.assertEqual(attempts[0]["record"]["state"], "running")
+        self.assertIsNone(attempts[0]["record"]["result"])
+        self.assertNotIn("error", await client.request("cancel", {"run_id": run["run_id"]}))
+
+    async def test_versioned_inspection_rejects_legacy_and_unknown_operations(self) -> None:
+        client = await self.launch()
+        self.assertEqual((await client.request("manual_input"))["error"], "unsupported_operation")
+        self.assertEqual((await client.request("nonexistent"))["error"], "unsupported_operation")
+        self.assertEqual(
+            (await client.request("status", version=9))["error"], "unsupported_version"
+        )
+        self.assertNotIn("error", await client.request("status", version=2))
+
     async def test_simultaneous_ensure_single_owner_and_private_endpoint(self) -> None:
         first, second = await asyncio.gather(self.launch(), self.launch())
         a, b = await first.request("status"), await second.request("status")
@@ -240,7 +291,7 @@ class SupervisorTests(SupervisorFixture):
     async def test_invalid_messages_do_not_break_service(self) -> None:
         client = await self.launch()
         for message in (
-            {"version": 2, "id": str(uuid4()), "method": "status", "params": {}},
+            {"version": 99, "id": str(uuid4()), "method": "status", "params": {}},
             {"version": 1, "id": "invalid", "method": "status", "params": {}},
             {"version": 1, "id": str(uuid4()), "method": "status", "params": {"extra": 1}},
         ):

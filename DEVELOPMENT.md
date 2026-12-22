@@ -1477,8 +1477,8 @@ Manual completion confirmation does not stop a live writer or accept artifacts.
 The backend continues observing until exit, requires exit status zero and verified
 cleanup, and preserves client failures and permission denials. Artifact capture,
 project checks and final acceptance still run through independent validation.
-CLI/IPC presentation and attachment wiring for these backend APIs belong to step 6;
-existing attachment remains read-only by default and retains its input gates.
+Step 6 exposes these backend APIs through versioned IPC and attachment controls;
+attachment remains read-only by default and retains its input gates.
 
 Production-backend fixture tests use real local PTYs, without invoking an AI client.
 They cover unknown live prompts, genuine input, competing claims, stale ownership,
@@ -1488,3 +1488,76 @@ manual completion with failed cleanup. Pool tests retain an inspection session's
 slot while an independent producer finishes and its consumer remains blocked.
 Populated version-8 migration, rollback, older history and foreign keys are checked.
 These fixtures establish no real-client manual-input compatibility claim.
+
+
+## Inspection CLI, IPC and reports (Phase 4 step 6)
+
+`run start --spec PATH` retains pinned clients and version-3 capability routing.
+`run list` adds client profile/adapter labels and pending counts for recognized
+input, inspection and coordinator clarification. `run inspect RUN_ID` includes
+stored client identities/versions, declared capabilities, routing evidence,
+inspection reasons/claims/decisions/cursors, input-delivery states and limitations.
+Missing historical runtime versions remain null. Neither offline inspection nor
+saved replay discovers executables or migrates the database.
+
+`run attach RUN_ID` follows escaped output, with profile, adapter, version and
+run/task/attempt/session event scope. `--task KEY_OR_UUID` filters one task;
+`--after EVENT_ID` reconnects using globally ordered committed history.
+`--no-follow` replays saved evidence. Closing an observer detaches and leaves
+execution, pending requests and capacity reservations intact.
+
+Recognized client input still uses `--input --request REQUEST_ID`; responses are
+hidden and acknowledgement requires the adapter's matching client observation.
+Coordinator clarification acknowledgements mean context was saved for dispatch.
+Inspection actions use a distinct flag and must select an exact current request
+and the session evidence cursor the operator inspected:
+
+```sh
+ai-orchestrator run inspect RUN_ID
+ai-orchestrator run attach RUN_ID --request REQUEST_ID --evidence-cursor EVENT_ID --inspection-action wait
+ai-orchestrator run attach RUN_ID --request REQUEST_ID --evidence-cursor EVENT_ID --inspection-action continue
+ai-orchestrator run attach RUN_ID --request REQUEST_ID --evidence-cursor EVENT_ID --inspection-action input
+ai-orchestrator run attach RUN_ID --request REQUEST_ID --evidence-cursor EVENT_ID --inspection-action confirm_completion
+```
+
+These are controls for an adapter-verified manual mode. Current registered Codex
+exec and Claude print modes do not enable them. Unsupported/unknown live output
+retains an unavailable-inspection record and an interrupted result. Configuration
+cannot turn that record into a live terminal or enable continuation.
+
+`wait` records a confirmed wait; `continue` clears ambiguity without establishing
+completion. `input` claims the request before reading one bounded hidden line and
+uses adapter framing. Its reply says client consumption is **uncertain**; the
+once-only delivery journal prevents replay after disconnect or claim transfer.
+`confirm_completion` is a separate operation, conditional on verified mode support;
+it records intent and still requires stopped writers, successful exit, verified
+cleanup, artifacts, checks and review. Selectors and cursors are validated before
+sensitive input is read. No response content enters control events or delivery
+records. Client output can echo sensitive values; escaped replay does not redact it.
+
+IPC v1 recognized-input acknowledgement semantics remain unchanged. Inspection
+controls require IPC v2; older operations/unsupported versions receive fixed
+explicit errors. Connection EOF releases its claims, including resolved inspection
+claims, without cancelling work or transferring an in-flight write. Output and
+cancellation continue while an attachment waits for hidden input.
+
+`supervisor status` reports occupied sessions, counts of input/inspection waits,
+and cleanup holds. `run cancel` uses the existing fences for every owned worker,
+including claimed/waiting sessions. It cannot clear unresolved ownership or cleanup.
+New report JSON uses schema version 2 and includes bounded client/selection,
+session, inspection, delivery and cleanup evidence, with explicit omission counts.
+The database's report-reference envelope remains version 1; existing report files
+are preserved. History/IPC snapshots remain under 240 KiB before their envelope,
+and report files retain the existing 8 MiB limit.
+
+Deterministic subprocess tests use real local PTYs and Unix sockets with trusted
+fixture adapters. They cover distinct client labels, exact request routing,
+competing/stale claims, hidden input, uncertain delivery without replay,
+wait/completion decisions, ordered reconnect, offline reads, controlled-session
+cancellation and retained capacity. These tests establish no new real-client
+compatibility. Step 7's real mixed-client/manual-input gates remain outstanding.
+
+Validation: the full unittest suite passed (399 tests, 7 opt-in checks skipped).
+Focused supervisor and mixed-client CLI reruns passed after final protocol and
+presentation changes. Ruff lint/format, strict mypy for application/tests/scripts,
+dependency consistency and CLI help/version checks passed.

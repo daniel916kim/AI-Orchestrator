@@ -797,6 +797,23 @@ class _Worker:
                 ),
             },
         )
+        self._observe(
+            Diagnostic(
+                "client_identity",
+                json.dumps(
+                    {
+                        "profile": self.request.profile.name,
+                        "adapter": self.request.profile.adapter_kind,
+                        "version": self.request.client_version,
+                        "manual_input_verified": self.manual_mode is not None,
+                        "manual_completion_confirmation": bool(
+                            self.manual_mode and self.manual_mode.completion_confirmation
+                        ),
+                    },
+                    ensure_ascii=True,
+                ),
+            )
+        )
         output = self.store.db.paths.directory("transcripts") / str(self.handle.session_id)
         config = PtyConfig.from_invocation(
             invocation,

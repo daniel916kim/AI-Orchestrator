@@ -1,4 +1,4 @@
-# Supervisor IPC v1
+# Supervisor IPC v1 and v2
 
 The local service belongs to one trusted OS user. Its private directory/socket
 permissions are the access boundary; it is not a remote or multiuser API.
@@ -139,3 +139,53 @@ Accepted tasks may coexist with failed aggregate integration/checks. Inspection
 and offline replay never resolve a conflict, retry work or clear ownership holds.
 A cancellation acknowledgement is followed by independent cleanup evidence for
 every attempt; the two-session production case verified that distinction.
+
+
+## Inspection controls (v2)
+
+Existing v1 methods retain their acknowledgement meanings. V2 supports the same
+methods plus the following controls; select it with `Client.request(..., version=2)`.
+Responses and subscription frames use the requested supported version. A v1
+inspection operation receives `unsupported_operation`; an unknown version receives
+`unsupported_version`. Unknown methods receive `unsupported_operation`. No error
+reflects input content, and no input operation is automatically retried.
+
+Every operation below requires canonical `run_id` and `request_id` UUIDs. The
+supervisor resolves the request's exact task, attempt and session against its owned
+handle. Claims belong to the connection and survive neither release nor EOF.
+
+| Method | Additional exact parameters | Result |
+|---|---|---|
+| `inspection_claim` | None | `{"accepted":true}` after exclusive claim |
+| `inspection_release` | None | `{"accepted":true}`; no cancellation or input replay |
+| `inspection_action` | `cursor` session event ID, `action`: `wait` or `continue` | `{"accepted":true}` after durable decision |
+| `manual_input` | `cursor`, `content` (at most 4096 UTF-8 bytes) | `{"accepted":true,"delivery":"uncertain"}`; no consumption acknowledgement |
+| `confirm_completion` | `cursor` | `{"accepted":true}` for completion intent only |
+
+Decision/input operations require the current claim owner and a cursor belonging
+to the session, between request evidence and latest committed session evidence.
+A stale request, foreign run/session, competing owner, invalid cursor, unsupported
+mode/action or repeated input fails without sending bytes. Completion intent does
+not establish artifact/check/cleanup success. Manual delivery intent is persisted
+before writing; lost replies or disconnects never permit replay.
+
+`inspect` adds `clients`, `client_selections`, `inspection_requests`,
+`input_deliveries`, `pending_interventions` and `limitations` when available.
+`clients` includes task/attempt/session, stored profile/adapter/version, verified
+manual-mode flags and declared capabilities. Historical runtime evidence may be
+unavailable; null versions do not imply verification. Selection evidence separately
+retains effective verified capabilities and routing reasons.
+`list` adds client labels and pending intervention counts. `status` adds
+`waiting_sessions` by attempt state; occupied capacity and cleanup holds retain
+existing semantics. Subscription results add a `client` label beside `event`,
+leaving the version-1 durable event schema unchanged. A supervisor-owned
+`client_identity` diagnostic records the selected runtime identity before spawn.
+
+Inspection/IPC collections are bounded and disclose omitted inspection/delivery
+records, including SQL page limits. New run report JSON uses schema version 2;
+stored report-reference envelopes and preexisting report files retain version 1.
+Response text is absent from inspection/delivery journals and control events.
+Client output may echo values and is retained privately; escaped output is not
+redacted. Offline inspection and read-only replay require no executable discovery,
+service start or schema writes. Current production Codex exec/Claude print modes
+continue to reject manual input and resume.

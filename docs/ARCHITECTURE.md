@@ -442,3 +442,25 @@ changed runtimes fail without a new selection. Start deduplication happens befor
 runtime discovery, so repeated identities return the original durable decision.
 Migration 008 preserves existing submissions and adds selection records. Offline
 history reads those records when present without discovering clients or migrating.
+
+
+## Inspection presentation and control
+
+The backend owns inspection state and input delivery; CLI attachments remain
+observers with optional exclusive, session-bound claims through the supervisor.
+IPC v2 separates inspection decisions, manual writes and completion confirmation
+from v1's acknowledged recognized input. EOF releases claims while once-only
+input delivery intent remains durable. A manual write reports uncertain client
+consumption and cannot be replayed by a reconnecting attachment.
+
+The supervisor continues draining output and cancellation while a CLI reads hidden
+input. Waiting attempts retain capacity and cleanup fences. Operator completion
+intent cannot accept artifacts or override checks, denial, live writers or unknown
+cleanup. Current production adapters do not enable manual control.
+
+Read-only history supplies client/profile/version labels, routing and capabilities,
+inspection/delivery/operator evidence and bounded omission metadata to CLI/IPC and
+schema-2 run reports. Runtime labels come from engine-owned launch evidence;
+historical missing versions remain unknown. Durable event schema v1 is unchanged.
+Offline history requires neither runtime discovery nor schema writes. See
+[IPC schemas](SUPERVISOR_IPC.md#inspection-controls-v2).

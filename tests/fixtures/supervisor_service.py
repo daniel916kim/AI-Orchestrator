@@ -23,7 +23,7 @@ from ai_orchestrator.orchestration.workspaces import write_private_json
 from ai_orchestrator.storage.database import Database
 from ai_orchestrator.storage.repositories import Store
 
-from .backend_adapter import BackendFakeAdapter
+from .backend_adapter import BackendFakeAdapter, ManualFixtureAdapter
 from .fake_adapter import VERSION
 
 
@@ -99,18 +99,36 @@ def main() -> None:
             ),
         ),
     )
+    if scenario == "mixed-manual":
+        first = config.clients[0]
+        config = replace(
+            config,
+            clients=(
+                first,
+                replace(
+                    first,
+                    id=UUID("88bed58d-073e-4ba7-b314-82303bad9c67"),
+                    name="fixture-claude",
+                    adapter_kind="claude",
+                ),
+            ),
+        )
     try:
         with Ownership(state) as ownership, Database(state) as db:
             store = Store(db)
             backend = PtyExecutionBackend(
                 store,
                 options=BackendOptions(grace_seconds=0.1),
-                adapter_factory=lambda request: ServiceAdapter(
-                    "complete"
-                    if scenario in {"complete-unknown", "integration-wait"}
-                    else "input-wait"
-                    if scenario in {"input-unsupported", "coordinator-wait"}
-                    else scenario
+                adapter_factory=lambda request: (
+                    ManualFixtureAdapter(confirmation=True)
+                    if scenario in {"manual", "mixed-manual"} and request.profile.name == "fixture"
+                    else ServiceAdapter(
+                        "complete"
+                        if scenario in {"complete-unknown", "integration-wait"}
+                        else "input-wait"
+                        if scenario in {"input-unsupported", "coordinator-wait", "mixed-manual"}
+                        else scenario
+                    )
                 ),
             )
             service = Supervisor(config, store, backend=backend)
