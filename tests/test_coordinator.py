@@ -286,6 +286,8 @@ class CoordinatorTests(unittest.TestCase):
         tasks = coordinator._tasks()
         # Restore the exact schema-3 boundary with a real accepted graph.
         self.db.connection.executescript(
+            "DROP TABLE run_reports; DROP TABLE combined_check_results; "
+            "DROP TABLE run_validations; "
             "DROP TABLE integration_steps; DROP TABLE integrations; DROP TABLE change_bundles; "
             "DROP TABLE handoff_deliveries; DROP TABLE handoff_snapshots; "
             "DROP TABLE handoff_failures; DROP TABLE coordinator_requests; "
@@ -448,6 +450,8 @@ class CoordinatorTests(unittest.TestCase):
     def test_handoff_migration_preserves_v4_ownership_and_rolls_back_failure(self) -> None:
         coordinator = self.coordinator()
         self.db.connection.executescript(
+            "DROP TABLE run_reports; DROP TABLE combined_check_results; "
+            "DROP TABLE run_validations; "
             "DROP TABLE integration_steps; DROP TABLE integrations; DROP TABLE change_bundles; "
             "DROP TABLE handoff_deliveries; DROP TABLE handoff_snapshots; "
             "DROP TABLE handoff_failures; DROP TABLE coordinator_requests; "

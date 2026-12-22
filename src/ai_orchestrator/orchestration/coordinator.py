@@ -148,6 +148,7 @@ class Coordinator:
                 "SELECT 1 FROM dispatch_reservations WHERE cleanup_uncertain=1 "
                 "UNION ALL SELECT 1 FROM coordinator_work WHERE cleanup_uncertain=1 "
                 "UNION ALL SELECT 1 FROM integrations WHERE state='interrupted' "
+                "UNION ALL SELECT 1 FROM run_validations WHERE state='interrupted' "
                 "UNION ALL SELECT 1 FROM coordinators WHERE ownership_lost=1 LIMIT 1"
             ).fetchone()
         )
@@ -239,6 +240,9 @@ class Coordinator:
                     if state in ("preparing", "running")
                     else StageOutcome(state)
                 )
+            validation = self.db.connection.execute(
+                "SELECT state FROM run_validations WHERE run_id=?", (str(self.run_id),)
+            ).fetchone()
             return (
                 schedule(tasks, capacity, cancelled=cancelled),
                 aggregate(
@@ -247,6 +251,9 @@ class Coordinator:
                     cancelled=cancelled,
                     ownership_lost=bool(row["ownership_lost"]),
                     integration=integration,
+                    combined_checks=StageOutcome(validation[0])
+                    if validation
+                    else StageOutcome.PENDING,
                 ),
                 capacity,
             )

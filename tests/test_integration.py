@@ -38,7 +38,7 @@ from ai_orchestrator.storage.database import Database
 from ai_orchestrator.storage.repositories import Store
 
 
-class IntegrationTests(unittest.TestCase):
+class IntegrationFixture(unittest.TestCase):
     root: Path
     repo: Path
     config: AppConfig
@@ -57,11 +57,14 @@ class IntegrationTests(unittest.TestCase):
             git(self.repo, "diff", "--cached", "--binary"),
         )
 
-    def graph(self, count: int = 2) -> tuple[Coordinator, tuple[Dispatch, ...]]:
+    def graph(
+        self, count: int = 2, checks: list[dict[str, object]] | None = None
+    ) -> tuple[Coordinator, tuple[Dispatch, ...]]:
         spec = RunSpec.from_mapping(
             {
                 "schema_version": 2,
                 "goal": "Integrate edits",
+                "combined_checks": checks or [],
                 "repository": str(self.repo),
                 "base_revision": self.commit,
                 "client_profile": "codex",
@@ -188,6 +191,8 @@ class IntegrationTests(unittest.TestCase):
         Integration(coordinator, threading.Event()).run()
         return Path(self.record()["workspace_path"])
 
+
+class IntegrationTests(IntegrationFixture):
     def test_complete_changes_merge_serially_and_preserve_dirty_source(self) -> None:
         coordinator, dispatches = self.graph()
         # Completion/insertion order must not determine application order.
@@ -435,8 +440,10 @@ class IntegrationTests(unittest.TestCase):
         self.accept(coordinator, dispatches[0], {})
         attempt = self.store.attempts.get(dispatches[0].attempt_id)
         self.db.connection.executescript(
+            "DROP TABLE run_reports; DROP TABLE combined_check_results; "
+            "DROP TABLE run_validations; "
             "DROP TABLE integration_steps; DROP TABLE integrations; DROP TABLE change_bundles; "
-            "DELETE FROM schema_migrations WHERE version=6; PRAGMA user_version=5;"
+            "DELETE FROM schema_migrations WHERE version>=6; PRAGMA user_version=5;"
         )
         with Database(self.config.state_dir, read_only=True) as database:
             self.assertEqual(Store(database).attempts.get(dispatches[0].attempt_id), attempt)

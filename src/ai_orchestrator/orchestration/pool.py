@@ -7,7 +7,7 @@ from uuid import UUID
 
 from ai_orchestrator.config import AppConfig
 from ai_orchestrator.domain.events import CleanupObserved
-from ai_orchestrator.domain.states import AttemptState, RunState
+from ai_orchestrator.domain.states import AttemptState
 from ai_orchestrator.execution import ExecutionRequest
 from ai_orchestrator.storage.database import Database
 from ai_orchestrator.storage.repositories import Store
@@ -16,6 +16,7 @@ from .backend import PtyExecutionBackend, PtyExecutionHandle
 from .coordinator import Coordinator, Dispatch, OwnershipError
 from .handoffs import HandoffError, Handoffs
 from .integration import Integration
+from .run_validation import RunValidator
 from .scheduler import TERMINAL_TASKS
 from .submission import PreparedSubmission, RunSpec, prepare_submission
 from .validation import ResultValidator
@@ -52,6 +53,7 @@ class RunPool:
         self.integration_cancel = threading.Event()
         self.integration_job: asyncio.Task[bool] | None = None
         self.integration_done = asyncio.Event()
+        self.finalization_job: asyncio.Task[None] | None = None
 
     def _integrate(self) -> bool:
         with Database(self.config.state_dir) as db:
@@ -78,6 +80,23 @@ class RunPool:
                     self.coordinator.finish_work(work, cleanup_confirmed=clean, at=now())
                 finally:
                     self.integration_done.set()
+
+    def _finalize_worker(self) -> None:
+        with Database(self.config.state_dir) as db:
+            validator = RunValidator(
+                Coordinator(Store(db), self.coordinator.run_id, self.coordinator.owner_id),
+                self.integration_cancel,
+                self.validator.runner,
+            )
+            try:
+                validator.validate()
+            finally:
+                validator.publish()
+
+    async def _finalize(self) -> None:
+        if self.finalization_job is None:
+            self.finalization_job = asyncio.create_task(asyncio.to_thread(self._finalize_worker))
+        await asyncio.shield(self.finalization_job)
 
     def _prepare(self, dispatch: Dispatch) -> PreparedSubmission:
         with Database(self.config.state_dir) as db:
@@ -259,6 +278,9 @@ class RunPool:
                     self.jobs[dispatch.attempt_id] = asyncio.create_task(self._attempt(dispatch))
             live = [task for task in self.jobs.values() if not task.done()]
             if not live:
+                if self.cancelled and self.cancellation is not None:
+                    await asyncio.shield(self.cancellation)
+                    return
                 if not self.cancelled and not self.failed:
                     Handoffs(self.coordinator).refresh()
                 _, outcome, capacity = self.coordinator.inspect()
@@ -277,10 +299,12 @@ class RunPool:
                 ):
                     await self._integration()
                     _, outcome, capacity = self.coordinator.inspect()
-                if outcome.state is not RunState.RUNNING:
-                    run = self.store.runs.get(self.coordinator.run_id)
-                    if run.state is RunState.RUNNING:
-                        self.store.runs.transition(run, outcome.state, at=now())
+                if (
+                    all(t.task.state in TERMINAL_TASKS for t in self.coordinator._tasks())
+                    or self.failed
+                    or capacity.cleanup_hold
+                ):
+                    await self._finalize()
                 # Integration, unavailable handoffs and ownership uncertainty are durable holds.
                 pending_context = self.store.db.connection.execute(
                     "SELECT 1 FROM coordinator_requests r JOIN tasks t ON t.id=r.task_id "
@@ -333,11 +357,7 @@ class RunPool:
                 self.store.attempts.update(
                     attempt, attempt.transition(AttemptState.CANCELLED), at=now()
                 )
-        _, outcome, _ = self.coordinator.inspect()
-        if outcome.state is RunState.CANCELLED:
-            run = self.store.runs.get(self.coordinator.run_id)
-            if run.state in (RunState.PENDING, RunState.RUNNING):
-                self.store.runs.transition(run, RunState.CANCELLED, at=now())
+        await self._finalize()
 
     async def close(self) -> None:
         self.request_cancel()

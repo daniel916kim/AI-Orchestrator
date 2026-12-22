@@ -1142,11 +1142,62 @@ unmerged index, worktree, conflicting paths and bounded diagnostics. Inspection
 includes integration/step records, bundle references and the unapplied inventory.
 A failed graph can retain a labelled `partial` preview of accepted work; its
 failed tasks remain failed. Integration failure preserves accepted task results.
-Successful integration leaves the run `running` at `combined_checks`: combined
-validation/reporting remains step 6, graph CLI presentation step 7, and real
-concurrent-client acceptance step 8. No new real-client capability is claimed.
+Successful integration advances to the combined checks and report publisher described
+below. Graph CLI presentation remains step 7 and real concurrent-client acceptance
+step 8. No new real-client capability is claimed.
 
 ```sh
 python -m unittest discover -s tests -p test_integration.py -v
 python -m unittest discover -s tests -p test_pool.py -v
 ```
+
+
+## Phase 3 combined validation and run reports (step 6)
+
+`orchestration/run_validation.py` validates graph integration independently of task
+acceptance. `RunPool` joins a bounded worker with its own SQLite connection; the
+supervisor remains responsive and closing an observer cannot stop validation.
+The validator uses the same trusted runner injection as `ResultValidator`, with
+`MacReadOnlyChecks` as the production default. Unsupported isolation, executables
+or working directories block checks; there is no unrestricted fallback or tool
+installation. Each check retains its declared timeout, within a combined budget
+of the run's active-seconds limit capped at one hour.
+
+Migration 007 journals the once-only stage before launching checks, and records
+each authorized definition, integrated commit/tree, status, bounded output
+reference, executable, reason and cleanup evidence. HEAD, branch, index, tracked
+files and untracked/ignored files must agree with the clean integration checkpoint
+before and after checks. A task-level pass never substitutes for a combined pass.
+Zero declared combined checks succeed only after checkpoint verification. Partial,
+conflicted, failed or absent integration skips every combined check with a reason.
+Cancellation skips remaining checks and joins an executing check. An interrupted
+journal, mutation or uncertain cleanup requires inspection; commands are never
+replayed and no repair attempt is launched.
+
+`RunValidator.publish()` writes and verifies a private, digest-bound JSON report at
+`runs/RUN_ID/validation/report.json`, then commits its reference, aggregate state
+and publication event together. A failed write leaves the persisted run unfinished.
+`run_reports` holds the report path and SHA-256; `run_validations` and
+`combined_check_results` retain stage/check evidence. Publishing an existing report
+verifies its bytes without reexecuting checks. Successful completion requires all
+tasks accepted, full integration, passing combined checks and confirmed cleanup.
+Failed checks preserve accepted task artifacts, usage, reviews and bundles.
+
+Reports include graph/dependency outcomes, attempts and observable usage, artifact
+bindings/snapshots/deliveries, validation and cleanup references, integration and
+conflict evidence paths, bundle inventories, unapplied attempts, blocked reasons,
+unresolved request identities, capacity holds and limitations. Response text is
+excluded. Unknown usage/cost remains unknown. Reports are bounded to 8 MiB; the
+inline change inventory is capped at 4096 entries with explicit truncation and
+complete bundle manifest references. A report with `report_is_final=false` is an
+unresolved-ownership snapshot, not evidence that cleanup or the run completed.
+Workspaces and artifacts remain available for review. Completion never merges,
+pushes or deploys.
+
+```sh
+python -m unittest discover -s tests -p test_run_validation.py -v
+python -m unittest discover -s tests -p test_pool.py -v
+```
+
+Graph CLI presentation and offline rendering of these new records remain step 7;
+real concurrent-client acceptance remains step 8.

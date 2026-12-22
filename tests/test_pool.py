@@ -186,8 +186,8 @@ class PoolTests(IsolatedAsyncioTestCase):
         assert self.service.job is not None
         await asyncio.wait_for(asyncio.shield(self.service.job), 10)
         self.assertTrue(all(t.accepted for t in pool.coordinator._tasks()))
-        self.assertEqual(pool.coordinator.inspect()[1].phase, "combined_checks")
-        self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "running")
+        self.assertEqual(pool.coordinator.inspect()[1].phase, "complete")
+        self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "succeeded")
 
     async def test_capacity_one_and_recorded_base_survives_source_advance(self) -> None:
         await self.start(self.mapping(capacity=1))
@@ -788,8 +788,8 @@ class PoolTests(IsolatedAsyncioTestCase):
         root = Path(record["workspace_path"])
         self.assertEqual((root / "edit-0.txt").read_text(), "edit 0\n")
         self.assertEqual((root / "edit-1.txt").read_text(), "edit 1\n")
-        self.assertEqual(pool.coordinator.inspect()[1].phase, "combined_checks")
-        self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "running")
+        self.assertEqual(pool.coordinator.inspect()[1].phase, "complete")
+        self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "succeeded")
         self.assertFalse((self.repo / "edit-0.txt").exists())
 
     async def test_cancel_during_integration_keeps_ipc_responsive_and_joins_git_worker(
@@ -844,3 +844,93 @@ class PoolTests(IsolatedAsyncioTestCase):
         self.assertEqual(pool.coordinator.inspect()[2].occupied_git, 0)
         self.assertTrue(all(task.accepted for task in pool.coordinator._tasks()))
         self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "cancelled")
+
+    async def test_combined_failure_publishes_report_without_losing_task_success(self) -> None:
+        import json
+
+        from test_run_validation import Runner
+
+        from ai_orchestrator.domain.models import CheckStatus
+
+        self.service.validator.runner = Runner(CheckStatus.FAILED)
+        mapping = self.mapping()
+        mapping["combined_checks"] = [{"name": "combined", "argv": ["tool"]}]
+        await self.start(mapping)
+        await self.waiting(2)
+        pool = self.service.pool
+        assert pool is not None
+        for task in pool.coordinator._tasks():
+            await self.answer(task.task.id)
+        assert self.service.job is not None
+        await asyncio.wait_for(asyncio.shield(self.service.job), 15)
+        self.assertTrue(all(t.accepted for t in pool.coordinator._tasks()))
+        self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "failed")
+        row = self.db.connection.execute("SELECT * FROM run_reports").fetchone()
+        report = json.loads(self.db.paths.resolve(row["path"]).read_text())
+        self.assertEqual(report["aggregate"]["phase"], "combined_checks")
+        self.assertEqual(report["combined_checks"][0]["evidence"]["result"]["status"], "failed")
+
+    async def test_combined_cancellation_is_responsive_and_joins_worker_before_report(self) -> None:
+        import json
+        import threading
+
+        from ai_orchestrator.domain.models import CheckResult, CheckStatus
+        from ai_orchestrator.orchestration.checks import CheckExecution
+        from ai_orchestrator.orchestration.submission import CheckSpec
+
+        entered = threading.Event()
+        joined = threading.Event()
+
+        class WaitingRunner:
+            def run(
+                self,
+                check: CheckSpec,
+                workspace: Path,
+                directory: Path,
+                cancel: threading.Event,
+                remaining_seconds: float,
+            ) -> CheckExecution:
+                entered.set()
+                if not cancel.wait(10):
+                    raise RuntimeError("check cancellation barrier expired")
+                joined.set()
+                return CheckExecution(
+                    CheckResult(check.name, CheckStatus.UNKNOWN),
+                    True,
+                    reason="validation_cancelled",
+                )
+
+        self.service.validator.runner = WaitingRunner()
+        mapping = self.mapping()
+        mapping["combined_checks"] = [{"name": "combined", "argv": ["tool"]}]
+        await self.start(mapping)
+        await self.waiting(2)
+        pool = self.service.pool
+        assert pool is not None
+        for task in pool.coordinator._tasks():
+            await self.answer(task.task.id)
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 10))
+            self.assertEqual(pool.coordinator.inspect()[2].occupied_validations, 1)
+            response = await asyncio.wait_for(
+                self.service._dispatch(
+                    str(uuid4()),
+                    "cancel",
+                    {"run_id": str(pool.coordinator.run_id)},
+                    uuid4(),
+                    set(),
+                ),
+                1,
+            )
+            self.assertNotIn("error", response)
+            assert pool.cancellation is not None
+            await asyncio.wait_for(asyncio.shield(pool.cancellation), 10)
+            self.assertTrue(joined.is_set())
+            self.assertEqual(pool.coordinator.inspect()[2].occupied_validations, 0)
+            report_row = self.db.connection.execute("SELECT * FROM run_reports").fetchone()
+            report = json.loads(self.db.paths.resolve(report_row["path"]).read_text())
+            self.assertEqual(report["aggregate"]["state"], "cancelled")
+            self.assertTrue(report["report_is_final"])
+            self.assertTrue(all(t.accepted for t in pool.coordinator._tasks()))
+        finally:
+            pool.integration_cancel.set()

@@ -107,6 +107,7 @@ class Supervisor:
                 "UNION ALL SELECT 1 FROM coordinator_work WHERE released=0 "
                 "UNION ALL SELECT 1 FROM integrations "
                 "WHERE state IN ('preparing','running','interrupted') "
+                "UNION ALL SELECT 1 FROM run_validations WHERE state IN ('running','interrupted') "
                 "UNION ALL SELECT 1 FROM coordinators WHERE ownership_lost=1 LIMIT 1"
             ).fetchone()
         )
