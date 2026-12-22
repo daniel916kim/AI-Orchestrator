@@ -411,6 +411,7 @@ class GraphTests(unittest.TestCase):
             "DROP TABLE coordinator_work; DROP TABLE dispatch_reservations; "
             "DROP TABLE task_gates; DROP TABLE coordinators; "
             "DROP TABLE submitted_tasks; DROP TABLE run_submissions; "
+            "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
             "DROP TABLE client_selections; "
             "DELETE FROM schema_migrations WHERE version>=3; PRAGMA user_version=2;"
         )
@@ -436,6 +437,7 @@ class GraphTests(unittest.TestCase):
             "DROP TABLE coordinator_work; DROP TABLE dispatch_reservations; "
             "DROP TABLE task_gates; DROP TABLE coordinators; "
             "DROP TABLE submitted_tasks; DROP TABLE run_submissions; "
+            "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
             "DROP TABLE client_selections; "
             "DELETE FROM schema_migrations WHERE version>=3; PRAGMA user_version=2;"
         )

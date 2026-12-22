@@ -1423,3 +1423,68 @@ drift, atomic admission, populated migration/rollback, and offline history. A mi
 fixture graph runs two sessions through the production supervisor/backend and
 holds its consumer until both producer results and immutable snapshots are
 accepted. This does not establish real mixed-client or manual-input acceptance.
+
+
+## Durable inspection and manual control (Phase 4 step 5)
+
+The backend distinguishes client-sourced confirmed input from supervisor-owned
+inspection. Unknown prompts and ambiguous live completion create a request bound
+to the exact run, task, attempt and session. Schema migration 009 adds
+`inspection_requests` and `input_deliveries`; migration 008 and earlier files are
+unchanged. Requests retain a reason and committed session evidence cursor. Operator
+decisions retain the inspected cursor and operator ID, including after release.
+Events identify the request and source; response text is never stored in the journal.
+
+`waiting_for_inspection` is a distinct task/attempt state. Starting, running or
+input-waiting attempts may enter it. Explicit inspection may return the attempt
+to running; verified new protocol completion may also resolve it. Cancellation,
+failure, interruption and process exit close pending requests. Terminal attempts
+cannot return to inspection or running, and late output cannot change their outcome.
+An inspection wait retains the session reservation, drains output and permits
+cancellation. Independent tasks and their validation continue; dependents still
+require accepted producer evidence. Ambiguity and silence do not pause active
+time. Only confirmed client waits or an explicit operator `wait` decision pause it.
+
+A trusted adapter can supply `Invocation.manual_input = ManualInputMode(...)`
+only for a verified mode; the selected profile must also support `LIVE_INPUT`.
+This is an adapter contract, not a task/configuration switch. Invocation evidence
+records these gates. Neither registered Codex exec nor Claude print enables this
+mode. Unknown production output therefore retains an unavailable-inspection reason
+and an interrupted/unaccepted result; it never enables live input or continuation.
+
+The concrete `PtyExecutionHandle` control API is:
+
+- `claim_inspection(request_id, operator)` and `release_inspection(...)`: claim
+  one exact current session request; release never cancels execution or replays input.
+- `inspect(request_id, operator, cursor=..., action=...)`: `wait` confirms a supported
+  wait, `continue` resolves uncertainty without establishing completion, and
+  `confirm_completion` records intent only when that tested mode permits it.
+- `submit_manual_input(UserInput(...), cursor=...)`: bounded adapter-framed input
+  through the owner thread. It returns `"uncertain"`, meaning a write was accepted
+  without acknowledged client consumption. This differs from `submit_input`, which
+  still requires a real matching `InputAcknowledged` observation.
+
+All actions require an explicit claim and valid session evidence cursor. There is
+no raw-keystroke or generic-shell interface. Writes commit a once-only delivery
+intent before touching the PTY. Partial writes, missing acknowledgements and owner
+disconnects cannot authorize replay or transfer an in-flight response. An explicit
+inspection decision or fresh verified observation must resolve uncertainty before
+another request can receive input. A released claim may be reclaimed for inspection,
+but its delivery journal still rejects a second write. Missing client acknowledgements
+enter inspection only in supported modes; other modes interrupt conservatively.
+
+Manual completion confirmation does not stop a live writer or accept artifacts.
+The backend continues observing until exit, requires exit status zero and verified
+cleanup, and preserves client failures and permission denials. Artifact capture,
+project checks and final acceptance still run through independent validation.
+CLI/IPC presentation and attachment wiring for these backend APIs belong to step 6;
+existing attachment remains read-only by default and retains its input gates.
+
+Production-backend fixture tests use real local PTYs, without invoking an AI client.
+They cover unknown live prompts, genuine input, competing claims, stale ownership,
+uncertain delivery, disconnect during a write, journal/write faults, explicit time
+pausing, late completion after cancellation, process exit during inspection, and
+manual completion with failed cleanup. Pool tests retain an inspection session's
+slot while an independent producer finishes and its consumer remains blocked.
+Populated version-8 migration, rollback, older history and foreign keys are checked.
+These fixtures establish no real-client manual-input compatibility claim.

@@ -387,12 +387,13 @@ class SelectionTests(unittest.TestCase):
         ddl = ddl.replace("run_submissions", "run_submissions_old")
         self.db.connection.execute("PRAGMA foreign_keys=OFF")
         self.db.connection.executescript(
-            "BEGIN; DROP TABLE client_selections; "
+            "BEGIN; DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
+            "DROP TABLE client_selections; "
             + ddl
             + "INSERT INTO run_submissions_old SELECT * FROM run_submissions; "
             "DROP TABLE run_submissions; "
             "ALTER TABLE run_submissions_old RENAME TO run_submissions; "
-            "DELETE FROM schema_migrations WHERE version=8; PRAGMA user_version=7; COMMIT;"
+            "DELETE FROM schema_migrations WHERE version>=8; PRAGMA user_version=7; COMMIT;"
         )
 
         self.db.connection.execute("PRAGMA foreign_keys=ON")
@@ -419,7 +420,7 @@ class SelectionTests(unittest.TestCase):
         with Database(self.config.state_dir, read_only=True) as db:
             self.assertEqual(Store(db).tasks.get(admitted.tasks[0].id), admitted.tasks[0])
         with Database(self.config.state_dir) as db:
-            self.assertEqual(db.connection.execute("PRAGMA user_version").fetchone()[0], 8)
+            self.assertEqual(db.connection.execute("PRAGMA user_version").fetchone()[0], 9)
             self.assertEqual(db.connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(db.connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
             with self.assertRaises(sqlite3.IntegrityError):

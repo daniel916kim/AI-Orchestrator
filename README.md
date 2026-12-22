@@ -62,4 +62,7 @@ Use an ordered `client_candidates` array or pin a task with `client_profile`.
 Selection evidence is persisted before dispatch; runtime changes fail the selected
 attempt without fallback. See [routing configuration](DEVELOPMENT.md#deterministic-client-assignment-phase-4-step-4)
 and the [mixed routing example](examples/run-routed.json).
-Manual inspection and real mixed-client acceptance remain later Phase 4 steps.
+Phase 4 step 5 adds durable backend inspection requests, exclusive input claims,
+and delivery journaling for verified manual modes. Current Codex exec and Claude
+print profiles still disable live input. CLI inspection controls and real
+mixed-client acceptance remain steps 6–7. See [inspection semantics](DEVELOPMENT.md#durable-inspection-and-manual-control-phase-4-step-5).

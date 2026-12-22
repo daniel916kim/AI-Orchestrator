@@ -197,6 +197,8 @@ def aggregate(
             phase = "ownership_unresolved"
         elif capacity.occupied_validations:
             phase = "validating"
+        elif any(t.task.state is TaskState.WAITING_FOR_INSPECTION for t in tasks):
+            phase = "pending_inspection"
         elif any(t.task.state is TaskState.WAITING_FOR_INPUT for t in tasks) or any(
             r.reason == "clarification_pending" for r in plan.waiting
         ):

@@ -353,6 +353,7 @@ class RunPool:
                 AttemptState.STARTING,
                 AttemptState.RUNNING,
                 AttemptState.WAITING_FOR_INPUT,
+                AttemptState.WAITING_FOR_INSPECTION,
             ):
                 self.store.attempts.update(
                     attempt, attempt.transition(AttemptState.CANCELLED), at=now()

@@ -13,10 +13,11 @@ import test_submission
 from fixtures.fake_adapter import VERSION
 from fixtures.supervisor_service import ServiceAdapter
 
+from ai_orchestrator.adapters.base import ClientAdapter
 from ai_orchestrator.config import AppConfig
 from ai_orchestrator.domain.events import CleanupObserved, EventScope, EventSource, Observation
 from ai_orchestrator.domain.models import Capabilities, Support
-from ai_orchestrator.execution import UserInput
+from ai_orchestrator.execution import ExecutionRequest, UserInput
 from ai_orchestrator.orchestration.backend import BackendOptions, PtyExecutionBackend
 from ai_orchestrator.orchestration.coordinator import Coordinator, OwnershipError
 from ai_orchestrator.orchestration.submission import TaskSpec
@@ -962,3 +963,53 @@ class PoolTests(IsolatedAsyncioTestCase):
             self.assertTrue(all(t.accepted for t in pool.coordinator._tasks()))
         finally:
             pool.integration_cancel.set()
+
+    async def test_inspection_retains_slot_while_independent_worker_finishes(self) -> None:
+        from fixtures.backend_adapter import ManualFixtureAdapter
+
+        created: list[ExecutionRequest] = []
+
+        def adapter(request: ExecutionRequest) -> ClientAdapter:
+            created.append(request)
+            return ManualFixtureAdapter() if len(created) == 1 else ServiceAdapter("complete")
+
+        self.backend.adapter_factory = adapter
+        await self.start(self.mapping(dependent=True))
+        await self.until(
+            lambda: (
+                self.db.connection.execute(
+                    "SELECT count(*) FROM tasks WHERE state='waiting_for_inspection'"
+                ).fetchone()[0]
+                == 1
+            )
+        )
+        await self.until(
+            lambda: (
+                self.db.connection.execute(
+                    "SELECT count(*) FROM tasks WHERE state='succeeded'"
+                ).fetchone()[0]
+                == 1
+            )
+        )
+        pool = self.service.pool
+        assert pool is not None
+        self.assertEqual(pool.coordinator.inspect()[2].occupied_sessions, 1)
+        await self.until(lambda: pool.coordinator.inspect()[1].phase == "pending_inspection")
+        self.assertEqual(pool.coordinator.inspect()[1].phase, "pending_inspection")
+        self.assertEqual(len(pool.handles), 2)
+        self.assertEqual(
+            self.db.connection.execute("SELECT count(*) FROM attempts").fetchone()[0], 2
+        )
+        pool.request_cancel()
+        assert pool.cancellation is not None
+        await pool.cancellation
+        self.assertEqual(pool.coordinator.inspect()[2].occupied_sessions, 0)
+        self.assertEqual(
+            self.db.connection.execute(
+                "SELECT count(*) FROM inspection_requests WHERE status='pending'"
+            ).fetchone()[0],
+            0,
+        )
+        self.assertFalse(
+            any(t.accepted for t in pool.coordinator._tasks() if t.task.id == created[0].task.id)
+        )

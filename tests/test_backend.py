@@ -14,7 +14,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 from uuid import uuid4
 
-from fixtures.backend_adapter import BackendFakeAdapter
+from fixtures.backend_adapter import BackendFakeAdapter, ManualFixtureAdapter
 from fixtures.fake_adapter import VERSION
 
 from ai_orchestrator.adapters.base import ClientAdapter, Invocation
@@ -38,6 +38,7 @@ from ai_orchestrator.domain.events import (
     InputRequested,
     Observation,
     OutputRecorded,
+    Payload,
 )
 from ai_orchestrator.domain.models import (
     Attempt,
@@ -72,6 +73,7 @@ from ai_orchestrator.orchestration.backend import (
     PtyExecutionBackend,
     PtyExecutionHandle,
 )
+from ai_orchestrator.orchestration.inspection import InspectionRequest, Inspections
 from ai_orchestrator.orchestration.submission import TaskSpec
 from ai_orchestrator.orchestration.workspaces import write_private_json
 from ai_orchestrator.storage.database import Database
@@ -304,7 +306,7 @@ class BackendTests(IsolatedAsyncioTestCase):
         )
 
     async def test_running_and_waiting_cancellation_resolves_input_and_reaps_children(self) -> None:
-        for scenario in ("spawned-child", "ignore-first-cancel", "input-wait", "unknown-input"):
+        for scenario in ("spawned-child", "ignore-first-cancel", "input-wait"):
             with self.subTest(scenario=scenario):
                 backend = self.backend(scenario)
                 handle = await backend.start(self.request())
@@ -357,14 +359,10 @@ class BackendTests(IsolatedAsyncioTestCase):
 
     async def test_unknown_prompt_does_not_pause_deadline_and_cannot_receive_input(self) -> None:
         handle = await self.backend("unknown-input").start(self.request(seconds=1))
-        event = await self.wait_event(handle, lambda e: isinstance(e.payload, InputRequested))
-        assert isinstance(event.payload, InputRequested)
-        owner = uuid4()
-        await handle.claim_input(event.payload.request_id, owner)
-        with self.assertRaises(ValueError):
-            await handle.submit_input(
-                UserInput(event.payload.request_id, handle.owner, owner, "no")
-            )
+        await self.wait_code(handle, "inspection_unavailable")
+        self.assertEqual(self.store.inputs.pending(handle.owner.run_id), ())
+        with self.assertRaises((KeyError, ValueError, BackendError)):
+            await handle.claim_input(uuid4(), uuid4())
         result = await self.result(handle)
         self.assertIsNotNone(result.failure)
         self.assertEqual(
@@ -1055,3 +1053,360 @@ class BackendTests(IsolatedAsyncioTestCase):
                 else:
                     self.assertIsNotNone(result.failure)
                 await backend.aclose()
+
+    async def manual(
+        self,
+        *,
+        prompt: str = "ambiguous",
+        after: str = "hang",
+        exit_after: float = 0,
+        confirmation: bool = False,
+    ) -> tuple[PtyExecutionHandle, Inspections, InspectionRequest]:
+        handle = await self.backend(
+            factory=lambda r: ManualFixtureAdapter(
+                prompt=prompt, after=after, exit_after=exit_after, confirmation=confirmation
+            )
+        ).start(self.request())
+        await self.wait_code(handle, "inspection_opened")
+        inspections = Inspections(self.store)
+        request = inspections.current(handle.session_id)
+        assert request is not None
+        return handle, inspections, request
+
+    async def test_inspection_scope_claims_delivery_uncertainty_and_secret(self) -> None:
+        handle, inspections, request = await self.manual(prompt="unknown")
+        self.assertEqual(self.store.inputs.pending(handle.owner.run_id), ())
+        self.assertEqual(
+            self.store.tasks.get(handle.owner.task_id).state, TaskState.WAITING_FOR_INSPECTION
+        )
+        owner = uuid4()
+        with self.assertRaises(BackendError):
+            await handle.inspect(request.id, owner, cursor=request.evidence_cursor, action="wait")
+        await handle.claim_inspection(request.id, owner)
+        with self.assertRaises(ValueError):
+            await handle.claim_inspection(request.id, uuid4())
+        with self.assertRaises(BackendError):
+            await handle.inspect(request.id, owner, cursor=-1, action="continue")
+        with self.assertRaises(ValueError):
+            await handle.submit_manual_input(
+                UserInput(request.id, replace(handle.owner, task_id=uuid4()), owner, "cross-task"),
+                cursor=request.evidence_cursor,
+            )
+        with self.assertRaises(BackendError):
+            await handle.inspect(
+                request.id, owner, cursor=request.evidence_cursor, action="confirm_completion"
+            )
+        response = UserInput(request.id, handle.owner, owner, "private-manual-response")
+        with self.assertRaises(BackendError):
+            await handle.submit_manual_input(
+                replace(response, input_owner_id=uuid4()), cursor=request.evidence_cursor
+            )
+        delivery = await handle.submit_manual_input(response, cursor=request.evidence_cursor)
+        self.assertEqual(delivery, "uncertain")
+        with self.assertRaises(BackendError):
+            await handle.submit_manual_input(response, cursor=request.evidence_cursor)
+        self.assertEqual(
+            self.db.connection.execute(
+                "SELECT state FROM input_deliveries WHERE request_id=?", (str(request.id),)
+            ).fetchone()[0],
+            "uncertain",
+        )
+        await handle.release_inspection(request.id, owner)
+        next_owner = uuid4()
+        await handle.claim_inspection(request.id, next_owner)
+        with self.assertRaises(BackendError):
+            await handle.submit_manual_input(
+                replace(response, input_owner_id=next_owner), cursor=request.evidence_cursor
+            )
+        await handle.cancel("cancel while inspecting")
+        result = await self.result(handle)
+        self.assertIsNotNone(result.failure)
+        self.assertEqual(
+            self.store.attempts.get(handle.owner.attempt_id).state, AttemptState.CANCELLED
+        )
+        self.assertEqual(inspections.get(request.id).status, "closed")
+        self.assertTrue(handle.cleanup_confirmed)
+        for row in self.db.connection.execute("SELECT payload FROM events"):
+            self.assertNotIn(response.content, row[0])
+        for path in (self.db.state_dir / "transcripts").rglob("*"):
+            if path.is_file():
+                self.assertNotIn(response.content.encode(), path.read_bytes())
+
+    async def test_manual_wait_pauses_only_after_explicit_inspection(self) -> None:
+        handle, inspections, request = await self.manual()
+        owner = uuid4()
+        await handle.claim_inspection(request.id, owner)
+        await asyncio.sleep(0.1)
+        await handle.inspect(request.id, owner, cursor=request.evidence_cursor, action="wait")
+        await asyncio.sleep(0.1)
+        await handle.inspect(request.id, owner, cursor=request.evidence_cursor, action="continue")
+        self.assertEqual(inspections.get(request.id).status, "resolved")
+        self.assertEqual(
+            self.store.attempts.get(handle.owner.attempt_id).completion,
+            CompletionState.NOT_OBSERVED,
+        )
+        with self.assertRaises(BackendError):
+            await handle.inspect(request.id, owner, cursor=request.evidence_cursor, action="wait")
+        await handle.cancel("end continued fixture")
+        await self.result(handle)
+        timing = [
+            e.payload
+            for e in self.store.events.list(handle.owner.run_id)
+            if isinstance(e.payload, ExecutionTimingObserved)
+        ]
+        self.assertTrue(any(t.waiting_request_id == request.id for t in timing))
+
+    async def test_process_exit_during_inspection_does_not_accept_or_revive(self) -> None:
+        handle, inspections, request = await self.manual(exit_after=0.2)
+        result = await self.result(handle)
+        self.assertIsNotNone(result.failure)
+        self.assertEqual(inspections.get(request.id).status, "closed")
+        with self.assertRaises(BackendError):
+            await handle.claim_inspection(request.id, uuid4())
+        self.assertEqual(result.artifacts, ())
+        self.assertTrue(handle.cleanup_confirmed)
+
+    async def test_new_protocol_completion_resolves_inspection_but_needs_validation(self) -> None:
+        handle, inspections, request = await self.manual(after="complete")
+        owner = uuid4()
+        await handle.claim_inspection(request.id, owner)
+        await handle.submit_manual_input(
+            UserInput(request.id, handle.owner, owner, "go"), cursor=request.evidence_cursor
+        )
+        result = await self.result(handle)
+        self.assertIsNone(result.failure)
+        self.assertEqual(result.completion, CompletionState.CONFIRMED)
+        self.assertEqual(inspections.get(request.id).status, "resolved")
+        with self.assertRaises(ValueError):
+            result.validate_success(handle.request.task.criteria)
+
+    async def test_manual_completion_intent_requires_clean_exit_and_cleanup(self) -> None:
+        for cleanup_ok in (True, False):
+            with self.subTest(cleanup_ok=cleanup_ok):
+                handle, inspections, request = await self.manual(after="exit", confirmation=True)
+                owner = uuid4()
+                await handle.claim_inspection(request.id, owner)
+                await handle.submit_manual_input(
+                    UserInput(request.id, handle.owner, owner, "go"), cursor=request.evidence_cursor
+                )
+                await handle.inspect(
+                    request.id,
+                    owner,
+                    cursor=inspections.cursor(handle.session_id),
+                    action="confirm_completion",
+                )
+                self.assertFalse(handle._result.done())
+                original = PtyTransport.close
+
+                def close(
+                    transport: PtyTransport,
+                    original: Callable[[PtyTransport], None] = original,
+                    cleanup_ok: bool = cleanup_ok,
+                ) -> None:
+                    original(transport)
+                    if not cleanup_ok:
+                        transport.master = 999999
+
+                with patch.object(PtyTransport, "close", close):
+                    result = await self.result(handle)
+                if cleanup_ok:
+                    self.assertIsNone(result.failure)
+                    self.assertEqual(result.completion, CompletionState.CONFIRMED)
+                else:
+                    self.assertIsNotNone(result.failure)
+                    self.assertFalse(handle.cleanup_confirmed)
+                    self.assertNotEqual(result.completion, CompletionState.CONFIRMED)
+                    with self.assertRaises(BackendBusy):
+                        handle.backend.require_capacity()
+                self.assertEqual(result.artifacts, ())
+
+    async def test_disconnect_during_manual_write_never_transfers_or_replays(self) -> None:
+        handle, inspections, request = await self.manual()
+        owner = uuid4()
+        await handle.claim_inspection(request.id, owner)
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        original = PtyTransport.send
+
+        def held(transport: PtyTransport, data: bytes, *, submission: bool = False) -> None:
+            entered.set()
+            release.wait(3)
+            return original(transport, data, submission=submission)
+
+        with patch.object(PtyTransport, "send", held):
+            delivery = asyncio.create_task(
+                handle.submit_manual_input(
+                    UserInput(request.id, handle.owner, owner, "go"), cursor=request.evidence_cursor
+                )
+            )
+            self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+            delivery.cancel()
+            await asyncio.gather(delivery, return_exceptions=True)
+            await handle.release_inspection(request.id, owner)
+            successor = uuid4()
+            await handle.claim_inspection(request.id, successor)
+            release.set()
+            with self.assertRaises(BackendError):
+                await handle.submit_manual_input(
+                    UserInput(request.id, handle.owner, successor, "go"),
+                    cursor=request.evidence_cursor,
+                )
+        self.assertEqual(
+            self.db.connection.execute(
+                "SELECT count(*) FROM input_deliveries WHERE request_id=?", (str(request.id),)
+            ).fetchone()[0],
+            1,
+        )
+        await handle.cancel("end disconnected fixture")
+        result = await self.result(handle)
+        self.assertIsNotNone(result.failure)
+        self.assertEqual(result.completion, CompletionState.AMBIGUOUS)
+
+    async def test_fault_after_delivery_intent_never_retries_write(self) -> None:
+        handle, inspections, request = await self.manual()
+        owner = uuid4()
+        await handle.claim_inspection(request.id, owner)
+        response = UserInput(request.id, handle.owner, owner, "go")
+        with patch.object(
+            PtyTransport, "send", side_effect=OSError("injected write failure")
+        ) as send:
+            with self.assertRaises(BackendError):
+                await handle.submit_manual_input(response, cursor=request.evidence_cursor)
+            with self.assertRaises(BackendError):
+                await handle.submit_manual_input(response, cursor=request.evidence_cursor)
+            self.assertEqual(send.call_count, 1)
+        await handle.cancel("end fault fixture")
+        await self.result(handle)
+
+    async def test_genuine_prompt_keeps_client_source_and_missing_ack_enters_inspection(
+        self,
+    ) -> None:
+        handle = await self.backend(factory=lambda r: ManualFixtureAdapter(prompt="genuine")).start(
+            self.request()
+        )
+        event = await self.wait_event(handle, lambda e: isinstance(e.payload, InputRequested))
+        self.assertEqual(event.source, EventSource.CLIENT)
+        assert isinstance(event.payload, InputRequested)
+        owner = uuid4()
+        await handle.claim_input(event.payload.request_id, owner)
+        with self.assertRaises(BackendError):
+            await handle.submit_input(
+                UserInput(event.payload.request_id, handle.owner, owner, "go")
+            )
+        await self.wait_code(handle, "inspection_opened")
+        request = Inspections(self.store).current(handle.session_id)
+        self.assertIsNotNone(request)
+        self.assertEqual(
+            self.store.inputs.get(event.payload.request_id).status, InputStatus.DECLINED
+        )
+        self.assertFalse(handle._result.done())
+        await handle.cancel("end genuine prompt fixture")
+        result = await self.result(handle)
+        self.assertIsNotNone(result.failure)
+
+    async def test_fault_before_delivery_commit_sends_nothing(self) -> None:
+        from ai_orchestrator.orchestration.backend import _Worker
+
+        handle, inspections, request = await self.manual()
+        owner = uuid4()
+        await handle.claim_inspection(request.id, owner)
+        original = _Worker._observe
+
+        def observe(worker: _Worker, payload: Payload) -> None:
+            if isinstance(payload, Diagnostic) and payload.code == "manual_delivery_started":
+                raise OSError("injected journal fault")
+            return original(worker, payload)
+
+        with patch.object(_Worker, "_observe", observe), patch.object(PtyTransport, "send") as send:
+            with self.assertRaises(BackendError):
+                await handle.submit_manual_input(
+                    UserInput(request.id, handle.owner, owner, "go"), cursor=request.evidence_cursor
+                )
+            send.assert_not_called()
+        self.assertEqual(
+            self.db.connection.execute("SELECT count(*) FROM input_deliveries").fetchone()[0], 0
+        )
+        await handle.cancel("end journal fault fixture")
+        await self.result(handle)
+
+    async def test_inspection_migration_preserves_v8_history_and_rolls_back_faults(self) -> None:
+        import sqlite3
+
+        request = self.request()
+        self.db.connection.executescript(
+            "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
+            "DELETE FROM schema_migrations WHERE version=9; PRAGMA user_version=8;"
+        )
+        with Database(self.db.state_dir, read_only=True) as old:
+            self.assertEqual(
+                Store(old).attempts.get(request.attempt.owner.attempt_id), request.attempt
+            )
+            self.assertIsNone(
+                old.connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='inspection_requests'"
+                ).fetchone()
+            )
+        migration = Path("src/ai_orchestrator/storage/migrations/009_inspection.sql").read_text()
+        with patch("ai_orchestrator.storage.database.files") as resource:
+            resource.return_value.joinpath.return_value.read_text.return_value = (
+                migration + "BAD SQL;"
+            )
+            with self.assertRaises(sqlite3.OperationalError):
+                Database(self.db.state_dir)
+        self.assertEqual(self.db.connection.execute("PRAGMA user_version").fetchone()[0], 8)
+        self.assertIsNone(
+            self.db.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='inspection_requests'"
+            ).fetchone()
+        )
+        with Database(self.db.state_dir) as upgraded:
+            self.assertEqual(
+                Store(upgraded).attempts.get(request.attempt.owner.attempt_id), request.attempt
+            )
+            self.assertEqual(upgraded.connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(upgraded.connection.execute("PRAGMA user_version").fetchone()[0], 9)
+
+    async def test_manual_confirmation_cannot_override_client_permission_failure(self) -> None:
+        class Denied(ManualFixtureAdapter):
+            def feed(
+                self, data: bytes, *, observed_at: datetime, eof: bool = False
+            ) -> tuple[Observation, ...]:
+                observations = super().feed(data, observed_at=observed_at, eof=eof)
+                if any(
+                    isinstance(o.payload, Diagnostic) and o.payload.code == "fixture_answer"
+                    for o in observations
+                ):
+                    observations += (
+                        self._observation(
+                            ClientFailureObserved(
+                                Failure("permission_denied", "Fixture permission denial.")
+                            ),
+                            observed_at,
+                        ),
+                    )
+                return observations
+
+        handle = await self.backend(
+            factory=lambda r: Denied(after="exit", confirmation=True)
+        ).start(self.request())
+        await self.wait_code(handle, "inspection_opened")
+        inspections = Inspections(self.store)
+        request = inspections.current(handle.session_id)
+        assert request is not None
+        owner = uuid4()
+        await handle.claim_inspection(request.id, owner)
+        await handle.submit_manual_input(
+            UserInput(request.id, handle.owner, owner, "go"), cursor=request.evidence_cursor
+        )
+        await self.wait_code(handle, "fixture_answer")
+        await handle.inspect(
+            request.id,
+            owner,
+            cursor=inspections.cursor(handle.session_id),
+            action="confirm_completion",
+        )
+        result = await self.result(handle)
+        assert result.failure is not None
+        self.assertEqual(result.failure.code, "permission_denied")
+        self.assertNotEqual(result.completion, CompletionState.CONFIRMED)
+        self.assertEqual(result.artifacts, ())

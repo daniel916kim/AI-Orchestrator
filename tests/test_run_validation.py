@@ -212,6 +212,7 @@ class RunValidationTests(test_integration.IntegrationFixture):
         before = self.record()["checkpoint"]
         self.db.connection.executescript(
             "DROP TABLE run_reports; DROP TABLE combined_check_results; DROP TABLE run_validations;"
+            "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
             "DROP TABLE client_selections; "
             "DELETE FROM schema_migrations WHERE version>=7; PRAGMA user_version=6;"
         )
