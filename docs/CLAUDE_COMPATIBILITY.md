@@ -11,7 +11,7 @@ important counterexamples to accepting a result marker or exit status alone.
 death left the tool alive until its own expiry. Required arbitrary-tool cleanup
 therefore fails for this native configuration. The separately verified Step 2
 container profile is recorded below; native execution remains blocked. Production
-adapter selection and result parsing remain Step 3.
+adapter selection and result parsing are implemented in Step 3, documented below.
 
 Live task input remains unsupported in the tested print invocations. A distinct
 interactive startup mode was investigated, but its refusal input had no verified
@@ -285,10 +285,9 @@ history, and no uncertain-cleanup or lost-owner hold is cleared. An unavailable 
 changed engine still fails closed. Native Claude cleanup and other hosts/images
 remain unverified or unsupported as recorded above.
 
-The production Claude adapter, registry selection and client-neutral requirement
-wiring remain Step 3; registering this profile does not enable `run start` with
-Claude through the current Codex-specific dispatch path. Live input/manual
-attachment remains a separate unresolved gate.
+The Step 3 production adapter and registry now select this profile explicitly
+with `adapter_kind = "claude"`. Live input/manual attachment remains a separate
+unresolved gate; mixed-client real CLI acceptance remains Step 7.
 
 Build, login and reproduction instructions are in
 [the container guide](../containers/claude-linux/README.md); see the
@@ -318,3 +317,47 @@ run against the surviving registered Codex image; all 12 container tests passed
 with no skips. Ruff lint/format, strict application/test/script mypy, dependency
 consistency and CLI help/version passed. Logs and `postcrash-validation.json` are
 retained in the private archive. No test-owned containers remained afterward.
+
+## Phase 4 step 3: shared registry and production parser
+
+Configured profiles now specify `adapter_kind = "codex"` or `"claude"`, independently
+of their user-selected names and executable paths. Omitted kinds retain the Codex
+legacy default, including stored profiles. Version-1 task and version-2 graph
+specifications still select profiles explicitly by name. Admission and launch use
+the same bounded registry and adapter-owned preflight; the backend retains its
+prepared-spec digest/criteria, workspace, session and owned runtime version gates.
+
+`TaskRequirements` is the shared requirement boundary; the prior Codex/Claude
+requirement names remain compatibility aliases. Native Claude, extra arguments,
+unregistered images/builds and unsupported policy requirements remain rejected.
+The registered file-only invocation retains Step 2 restrictions.
+
+The incremental Claude parser validates session scope, unique ordered init/result,
+tested version, enabled tools/extensions, message/tool lifecycles, permission
+denials and terminal error evidence. Init alone leaves submission uncertain;
+structured assistant/tool work confirms consumption. Only a valid nonerror result
+followed by EOF confirms completion. The backend separately requires process exit
+and cleanup; artifacts, checks and review remain independent. Final answer text
+stays in the raw/escaped transcript; Claude does not produce or require Codex's
+final-message file. Existing Codex file references and acceptance behavior remain.
+Reported token/cache counters map to shared usage; monetary accounting is unchanged.
+
+Records are limited to 1 MiB, with at most 4096 nonempty records and tracked tools.
+UTF-8 splits, CSI redraw/color sequences, diagnostics and EOF are handled without
+scanning answer text for prompts. Unknown, malformed, duplicate, oversized,
+truncated and contradictory evidence yields bounded uncertainty. Parser failure
+causes existing backend cancellation/cleanup, without accepting early artifacts.
+No live input, continuation, generic terminal bridge or second executor is added.
+
+`tests/fixtures/claude_print_success.jsonl` preserves sanitized selected wire fields
+and event order from the retained Step 1 artifact capture; its provenance is in
+[the fixture guide](../tests/fixtures/README.md). Deterministic mutations and
+controlled PTY/boundary replay test split output, denial, faults, early artifacts,
+and cancellation after an early result. These establish implementation behavior,
+not a new real-client or mixed-workflow acceptance claim. Run:
+
+```sh
+python -m unittest discover -s tests -p test_claude_adapter.py -v
+python -m unittest discover -s tests -p test_backend.py -v
+python -m unittest discover -s tests -p test_graph_submission.py -v
+```

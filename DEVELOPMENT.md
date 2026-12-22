@@ -1335,7 +1335,7 @@ Read/Write/Edit preflight. Its real permission and tool-cleanup acceptance are
 recorded in [Claude compatibility](docs/CLAUDE_COMPATIBILITY.md#phase-4-step-2-verified-linux-container-profile).
 [Build/login instructions](containers/claude-linux/README.md) use an independent
 client-managed credential volume; the [example](examples/claude-container.toml)
-is for profile/probe setup until Step 3 supplies production adapter selection.
+now selects the production adapter explicitly with `adapter_kind = "claude"`.
 No host credentials are copied, no native cleanup guarantee is promoted, and no
 shell, delegation or live input is enabled by the normal profile.
 
@@ -1349,3 +1349,22 @@ and private IPC before starting. Unknown cleanup still fences replacement work.
 python -m unittest discover -s tests -p test_claude_profile.py -v
 python -m unittest discover -s tests -p test_container.py -v
 ```
+
+## Claude production adapter and registry (Phase 4 step 3)
+
+Profiles select protocols with `adapter_kind = "codex"` or `"claude"`; the legacy
+omitted default is Codex. Profile names remain arbitrary labels. The
+[Claude container example](examples/claude-container.toml) supplies the registered
+file-only profile. Version-1 tasks and version-2 graphs select its configured name
+via `client_profile`, using the existing `run start --spec PATH` command.
+
+Admission and backend construction use the bounded adapter registry, with shared
+`TaskRequirements` and adapter-owned preflight/invocations. The backend verifies
+the owned guest version before spawning. Claude completion requires structured
+submission/result evidence, EOF, successful exit and cleanup; independent
+artifacts/checks/review still decide acceptance. Its final answer stays in the
+transcript; Codex retains its final-message file and historical references.
+
+See [parser limits and deterministic validation](docs/CLAUDE_COMPATIBILITY.md#phase-4-step-3-shared-registry-and-production-parser).
+Tests never launch real Claude or read login credentials. Capability-based
+assignment, manual inspection and real mixed-client acceptance remain later steps.

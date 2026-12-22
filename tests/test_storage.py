@@ -143,6 +143,20 @@ class PersistenceTests(StorageFixture):
             old_attempt, old_attempt.transition(AttemptState.STARTING), at=NOW
         )
 
+    def test_profile_kind_roundtrip_and_legacy_codex_defaults(self) -> None:
+        profile = replace(self.profile, adapter_kind="claude")
+        self.assertEqual(codec.decode(ClientProfile, codec.encode(profile)), profile)
+        for omit_container in (False, True):
+            payload = json.loads(codec.encode(self.profile))
+            del payload["record"]["adapter_kind"]
+            if omit_container:
+                del payload["record"]["container"]
+            self.assertEqual(codec.decode(ClientProfile, json.dumps(payload)), self.profile)
+        payload = json.loads(codec.encode(self.profile))
+        payload["record"]["adapter_kind"] = "unknown"
+        with self.assertRaises(ValueError):
+            codec.decode(ClientProfile, json.dumps(payload))
+
     def test_reopen_round_trips_all_records_and_preserves_event_order(self) -> None:
         running = self.running()
         waiting = self.store.inputs.open(self.input_request())

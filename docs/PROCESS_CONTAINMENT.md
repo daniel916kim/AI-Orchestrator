@@ -374,4 +374,6 @@ Unsupported network/read-only policies, extra arguments, new images/builds and
 client-asserted cleanup support are rejected. Client `forced_cleanup` remains
 unknown; cleanup evidence is supplied separately by the owned boundary. Changed
 engines, incomplete removal and lost ownership retain all existing launch holds.
-Production Claude adapter/registry wiring remains Step 3.
+Step 3 now wires this profile through the shared production adapter registry;
+see [the parser and selection contract](CLAUDE_COMPATIBILITY.md#phase-4-step-3-shared-registry-and-production-parser).
+Mixed-client real CLI acceptance remains Step 7.

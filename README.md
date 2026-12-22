@@ -52,3 +52,10 @@ Source branches, index entries and dirty files were preserved. See
 [the exact evidence and opt-in procedure](docs/CLI_ACCEPTANCE.md#phase-3-opt-in-graph-acceptance).
 See [graph CLI usage](DEVELOPMENT.md#phase-3-graph-cli-observation-and-control-step-7).
 Automatic recovery remains future work.
+
+Phase 4 step 3 adds the Claude print adapter behind a shared registry. Profiles
+select `adapter_kind = "codex"` or `"claude"`; existing configurations default to
+Codex. The [Claude profile](examples/claude-container.toml) retains its independently
+verified container/version gates. See [protocol behavior and limits](docs/CLAUDE_COMPATIBILITY.md#phase-4-step-3-shared-registry-and-production-parser).
+Capability routing, manual inspection and real mixed-client acceptance remain
+later Phase 4 steps.

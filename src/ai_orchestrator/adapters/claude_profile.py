@@ -8,10 +8,10 @@ image/version evidence and an owned runtime version check before launch.
 import os
 import platform
 import stat
-from dataclasses import dataclass
 from pathlib import Path
 
 from ai_orchestrator.adapters.base import Invocation
+from ai_orchestrator.adapters.requirements import TaskRequirements
 from ai_orchestrator.config import ConfigurationError
 from ai_orchestrator.domain import validation as v
 from ai_orchestrator.domain.models import (
@@ -43,20 +43,9 @@ VERIFIED_LINUX_IMAGES: dict[str, str] = {
 }
 
 
-@dataclass(frozen=True, slots=True)
-class ClaudeRequirements:
-    """Matches Codex's vocabulary until step 3 introduces shared requirements."""
-
-    needs_write: bool = False
-    live_input: bool = False
-    resume: bool = False
-    forced_cleanup: bool = True
-    repository_only_reads: bool = False
-    deny_network: bool = False
-
-    def __post_init__(self) -> None:
-        for name in self.__dataclass_fields__:
-            v.boolean(getattr(self, name), name)
+# Compatibility alias for the opt-in probe interface.
+ClaudeRequirements = TaskRequirements
+_DEFAULT_REQUIREMENTS = TaskRequirements()
 
 
 def validate_candidate(profile: ClientProfile, requirements: ClaudeRequirements) -> None:
@@ -197,7 +186,7 @@ def candidate_invocation(
 def prepare_invocation(
     profile: ClientProfile,
     *,
-    requirements: ClaudeRequirements = ClaudeRequirements(),
+    requirements: ClaudeRequirements = _DEFAULT_REQUIREMENTS,
     prompt: str,
     cwd: Path,
     size: TerminalSize | None = None,

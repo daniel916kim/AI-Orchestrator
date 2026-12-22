@@ -133,8 +133,11 @@ class ClientProfile:
     approval_policy: ApprovalPolicy = ApprovalPolicy.ON_REQUEST
     arguments: tuple[str, ...] = ()
     container: ContainerSettings | None = None
+    adapter_kind: str = "codex"
 
     def __post_init__(self) -> None:
+        if not isinstance(self.adapter_kind, str) or self.adapter_kind not in {"codex", "claude"}:
+            raise ValueError("unknown adapter kind")
         if self.container is not None and not isinstance(self.container, ContainerSettings):
             raise ValueError("invalid container settings")
         v.identifier(self.id, "profile id")

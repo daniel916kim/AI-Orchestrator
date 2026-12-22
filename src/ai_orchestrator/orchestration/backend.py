@@ -13,8 +13,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from ai_orchestrator.adapters.base import ClientAdapter, validate_adapter_observations
-from ai_orchestrator.adapters.codex import CodexAdapter
-from ai_orchestrator.adapters.codex_linux import LinuxCodexAdapter
+from ai_orchestrator.adapters.registry import create_adapter
 from ai_orchestrator.config import ConfigurationError
 from ai_orchestrator.domain import validation as v
 from ai_orchestrator.domain.events import (
@@ -234,7 +233,7 @@ class PtyExecutionHandle:
         return await asyncio.shield(asyncio.wrap_future(self._result))
 
 
-def _codex_adapter(request: ExecutionRequest) -> ClientAdapter:
+def _registered_adapter(request: ExecutionRequest) -> ClientAdapter:
     metadata = request.workspace.path.parent / "metadata"
     if metadata.is_symlink() or (metadata / "spec.json").is_symlink():
         raise BackendError("prepared task metadata cannot use symlinks")
@@ -250,9 +249,7 @@ def _codex_adapter(request: ExecutionRequest) -> ClientAdapter:
         or tuple(check.name for check in specification.checks) != request.task.criteria.check_names
     ):
         raise BackendError("prepared task specification does not match execution records")
-    if request.profile.container is not None:
-        return LinuxCodexAdapter(specification.requirements)
-    return CodexAdapter(specification.requirements)
+    return create_adapter(request.profile, specification.requirements)
 
 
 class PtyExecutionBackend:
@@ -268,7 +265,7 @@ class PtyExecutionBackend:
         store: Store,
         *,
         options: BackendOptions | None = None,
-        adapter_factory: Callable[[ExecutionRequest], ClientAdapter] = _codex_adapter,
+        adapter_factory: Callable[[ExecutionRequest], ClientAdapter] = _registered_adapter,
         boundary_factory: Callable[[ExecutionRequest, Store], ContainerScope] | None = None,
     ) -> None:
         self.store = store

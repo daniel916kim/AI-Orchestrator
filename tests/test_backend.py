@@ -947,3 +947,111 @@ class BackendTests(IsolatedAsyncioTestCase):
             (request.workspace.path / ".ai-orchestrator-final.txt").write_text("stale")
             with self.assertRaises(ConfigurationError):
                 LinuxCodexAdapter().prepare(request)
+
+    async def test_registered_claude_parser_through_owned_backend(self) -> None:
+        """Controlled boundary/PTY replay tests parsing, not real Docker compatibility."""
+        from ai_orchestrator.adapters.claude_profile import (
+            OBSERVED_CAPABILITIES as CLAUDE_CAPABILITIES,
+        )
+        from ai_orchestrator.adapters.claude_profile import TESTED_VERSION as CLAUDE_VERSION
+        from ai_orchestrator.domain.models import CredentialLayout
+
+        fixture = Path(__file__).parent / "fixtures" / "claude_print_success.jsonl"
+        success = fixture.read_bytes()
+        cases = {
+            "success": (success, False),
+            "oversized": (b"x" * (1024 * 1024 + 1), True),
+            "contradiction": (success + b'{"type":"unknown"}\n', True),
+            "denial": (
+                success.replace(b'"permission_denials": []', b'"permission_denials": [{}]'),
+                False,
+            ),
+            "cancel": (success, True),
+        }
+
+        class Boundary(ContainerScope):
+            exit_code = 0
+
+            def __init__(self, program: Path) -> None:
+                self.program = program
+                self.version = ""
+
+            def verify_version(self, expected: str, workspace: Path) -> None:
+                self.version = expected
+
+            def prepare(self, invocation: Invocation) -> Invocation:
+                return replace(
+                    invocation,
+                    executable=Path(sys.executable).resolve(),
+                    arguments=(str(self.program),),
+                )
+
+            def close(self) -> bool:
+                return True
+
+        for name, (data, stay_alive) in cases.items():
+            with self.subTest(name=name):
+                code = (
+                    "import sys,time; from pathlib import Path; "
+                    "Path('result.txt').write_text('early artifact'); "
+                    f"sys.stdout.buffer.write({data!r}); sys.stdout.buffer.flush(); "
+                    f"time.sleep({30 if stay_alive else 0})"
+                )
+                program = self.root / f"replay-{name}.py"
+                program.write_text(code)
+                profile = replace(
+                    self.profile,
+                    id=uuid4(),
+                    name="custom-label",
+                    adapter_kind="claude",
+                    tested_versions=(CLAUDE_VERSION,),
+                    capabilities=CLAUDE_CAPABILITIES,
+                    container=ContainerSettings(
+                        "sha256:5de777b78d8de0635821bd838fdb5163a5b737ec8423a99f0030de5ea94e3c53",
+                        self.root / "engine.sock",
+                        "/usr/local/bin/claude",
+                        "fixture-login",
+                        credential_layout=CredentialLayout.CLAUDE,
+                    ),
+                )
+                request = self.request(profile=profile, cap=4 * 1024 * 1024)
+                specification = TaskSpec(
+                    self.root, "HEAD", request.task.brief, ("result.txt",), profile.name
+                )
+                metadata = self.db.paths.directory("workspaces/metadata")
+                write_private_json(metadata / "spec.json", specification.to_mapping())
+                scope = Boundary(program)
+
+                def boundary_factory(
+                    request: ExecutionRequest, store: Store, boundary: Boundary = scope
+                ) -> ContainerScope:
+                    return boundary
+
+                backend = PtyExecutionBackend(
+                    self.store, options=self.options, boundary_factory=boundary_factory
+                )
+                self.addAsyncCleanup(backend.aclose)
+                with (
+                    patch("platform.system", return_value="Darwin"),
+                    patch("platform.machine", return_value="arm64"),
+                    patch("platform.mac_ver", return_value=("26.3", (), "")),
+                ):
+                    handle = await backend.start(request)
+                    if name == "cancel":
+                        await self.wait_code(handle, "claude_result_observed")
+                        self.assertFalse(handle._result.done())
+                        await asyncio.wait_for(handle.cancel("fixture cancellation"), 2)
+                    result = await self.result(handle)
+                self.assertEqual(scope.version, CLAUDE_VERSION)
+                self.assertTrue(handle.cleanup_confirmed)
+                self.assertEqual(result.artifacts, ())
+                self.assertNotEqual(
+                    self.store.tasks.get(request.task.id).state, TaskState.SUCCEEDED
+                )
+                if name == "success":
+                    self.assertIsNone(result.failure)
+                    self.assertEqual(result.completion, CompletionState.CONFIRMED)
+                    self.assertEqual(result.submission, SubmissionState.SUBMITTED)
+                else:
+                    self.assertIsNotNone(result.failure)
+                await backend.aclose()

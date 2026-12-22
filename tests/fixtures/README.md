@@ -114,3 +114,21 @@ capture's SHA-256; paths are replaced and unrelated fields omitted. It is not a
 complete transcript. See `docs/CLAUDE_COMPATIBILITY.md` for private evidence and
 capability limits. Synthetic clients and mutated inputs in `test_claude_probe.py`
 exercise probe behavior and do not establish new real-client support.
+
+## Claude production parser fixture
+
+`claude_print_success.jsonl` is a sanitized selected-field replay of the real
+Claude Code 2.1.319 Step 1 `artifact/transcript/raw.bin` capture retained privately
+under `.ai-orchestrator/compatibility/claude-step1-20261222/`. Raw SHA-256:
+`14da9e2f1e18692d5b9a4604e1b51735c7d59e05be7a254f6eaad81b3b2f855e`.
+Event order/types, init tool/version/extension fields, result classification,
+usage and terminal counters come from that capture. Session/event/tool IDs,
+message text, tool inputs/results, and rate-limit details are sanitized examples;
+unneeded fields are omitted. This is not a complete original wire transcript.
+
+`test_claude_adapter.py` mutates this fixture for malformed, oversized, denied,
+contradictory and split streams. `test_backend.py` replays it through a real owned
+PTY with a controlled boundary, writing an early artifact and exercising parser
+fault cleanup/cancellation. These synthetic boundary cases do not certify a real
+container, new version or mixed-client CLI workflow. Raw capture and escaped
+display remain the shared transport's responsibility.

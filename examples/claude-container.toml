@@ -1,9 +1,9 @@
-# Phase 4 step 2: profile/probe configuration. Production CLI adapter selection
-# is implemented in step 3. Replace the socket/volume for your deliberate login;
+# Phase 4 Claude production profile. Replace the socket/volume for your deliberate login;
 # changing the image/version requires new evidence and source registration.
 state_dir = ".ai-orchestrator"
 
 [[clients]]
+adapter_kind = "claude"
 id = "10000000-0000-4000-8000-000000000003"
 name = "claude-linux"
 executable = "docker"

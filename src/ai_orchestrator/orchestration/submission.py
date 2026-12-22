@@ -15,9 +15,9 @@ from uuid import UUID, uuid4
 from ai_orchestrator.adapters.codex_profile import (
     FINAL_MESSAGE_FILENAME,
     MAX_PROMPT_BYTES,
-    CodexRequirements,
-    validate_profile,
 )
+from ai_orchestrator.adapters.registry import validate_profile
+from ai_orchestrator.adapters.requirements import TaskRequirements
 from ai_orchestrator.config import AppConfig, ConfigurationError
 from ai_orchestrator.domain import validation as v
 from ai_orchestrator.domain.models import (
@@ -194,8 +194,8 @@ class TaskSpec:
     client_profile: str
     checks: tuple[CheckSpec, ...] = ()
     limits: LimitOverrides = LimitOverrides()
-    requirements: CodexRequirements = field(
-        default_factory=lambda: CodexRequirements(needs_write=True)
+    requirements: TaskRequirements = field(
+        default_factory=lambda: TaskRequirements(needs_write=True)
     )
     schema_version: int = 1
     artifact_rules: tuple[ArtifactRule, ...] = ()
@@ -224,7 +224,7 @@ class TaskSpec:
         ):
             raise SpecificationError("artifact rules must uniquely reference declared artifacts")
         if not isinstance(self.limits, LimitOverrides) or not isinstance(
-            self.requirements, CodexRequirements
+            self.requirements, TaskRequirements
         ):
             raise SpecificationError("invalid execution requirements or limits")
         if not self.requirements.needs_write:
@@ -296,7 +296,7 @@ class TaskSpec:
                 _text(data["client_profile"]),
                 tuple(CheckSpec.from_mapping(check) for check in checks),
                 LimitOverrides(active, cap),
-                CodexRequirements(needs_write=True, **options),
+                TaskRequirements(needs_write=True, **options),
                 version,
                 tuple(ArtifactRule.from_mapping(rule) for rule in rules),
             )
@@ -449,12 +449,7 @@ def prepare_submission(
         ):
             raise SpecificationError("preparation requires the unchanged admitted reservation")
     profile = config.select_client(spec.client_profile, needs_write=True)
-    if profile.container is None:
-        validate_profile(profile, spec.requirements)
-    else:
-        from ai_orchestrator.adapters.codex_linux import validate_linux_profile
-
-        validate_linux_profile(profile, spec.requirements)
+    validate_profile(profile, spec.requirements)
     try:
         existing = store.profiles.get(profile.id)
     except KeyError:
@@ -699,8 +694,8 @@ class RunSpec:
     combined_checks: tuple[CheckSpec, ...] = ()
     limits: LimitOverrides = LimitOverrides()
     max_sessions: int | None = None
-    requirements: CodexRequirements = field(
-        default_factory=lambda: CodexRequirements(needs_write=True)
+    requirements: TaskRequirements = field(
+        default_factory=lambda: TaskRequirements(needs_write=True)
     )
     schema_version: int = 2
     legacy: TaskSpec | None = None
@@ -743,7 +738,7 @@ class RunSpec:
             raise SpecificationError("base revision cannot be a Git option")
         v.text(self.client_profile, "client profile")
         if not isinstance(self.limits, LimitOverrides) or not isinstance(
-            self.requirements, CodexRequirements
+            self.requirements, TaskRequirements
         ):
             raise SpecificationError("invalid run policy or limits")
         if self.max_sessions is not None:
@@ -1052,12 +1047,7 @@ def admit_submission(
     profiles: dict[UUID, ClientProfile] = {}
     for task in spec.tasks:
         profile = config.select_client(task.execution.client_profile, needs_write=True)
-        if profile.container is None:
-            validate_profile(profile, task.execution.requirements)
-        else:
-            from ai_orchestrator.adapters.codex_linux import validate_linux_profile
-
-            validate_linux_profile(profile, task.execution.requirements)
+        validate_profile(profile, task.execution.requirements)
         profiles[profile.id] = profile
     snapshot = inspect_repository(spec.repository, spec.base_revision)
     now = datetime.now(UTC)
