@@ -2,6 +2,7 @@
 
 import asyncio
 import concurrent.futures
+import json
 import queue
 import threading
 import time
@@ -243,8 +244,14 @@ def _registered_adapter(request: ExecutionRequest) -> ClientAdapter:
         and specification.fingerprint() != request.task.specification_digest
     ):
         raise BackendError("prepared task specification changed after authorization")
+    profile_allowed = (
+        specification.client_profile == request.profile.name
+        if specification.client_profile
+        else not specification.client_candidates
+        or request.profile.name in specification.client_candidates
+    )
     if (
-        specification.client_profile != request.profile.name
+        not profile_allowed
         or specification.artifact_paths != request.task.criteria.artifact_paths
         or tuple(check.name for check in specification.checks) != request.task.criteria.check_names
     ):
@@ -352,6 +359,25 @@ class PtyExecutionBackend:
                     raise BackendError("launch requires a live coordinator reservation")
                 if request.session.id in self._handles:
                     raise BackendBusy("attempt already launched")
+            selection = self.store.db.connection.execute(
+                "SELECT evidence FROM client_selections WHERE task_id=?", (str(request.task.id),)
+            ).fetchone()
+            if graph and selection is None:
+                submission = self.store.db.connection.execute(
+                    "SELECT specification_version FROM run_submissions WHERE run_id=?",
+                    (str(request.task.run_id),),
+                ).fetchone()
+                if submission is not None and submission["specification_version"] == 3:
+                    raise BackendError("version-3 execution requires its durable client selection")
+            if selection is not None:
+                evidence = json.loads(selection["evidence"])
+                if (
+                    evidence["profile_id"] != str(request.profile.id)
+                    or evidence["selected_profile"] != request.profile.name
+                    or evidence["adapter_kind"] != request.profile.adapter_kind
+                    or evidence["tested_version"] != request.client_version
+                ):
+                    raise BackendError("execution differs from the admitted client selection")
             for repository, record in (
                 (self.store.tasks, request.task),
                 (self.store.attempts, request.attempt),

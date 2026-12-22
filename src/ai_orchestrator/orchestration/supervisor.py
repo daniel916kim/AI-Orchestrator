@@ -226,7 +226,7 @@ class Supervisor:
         if len(json.dumps(params["spec"], ensure_ascii=False).encode()) > MAX_SPEC_BYTES:
             raise ProtocolError("specification exceeds size limit")
         graph_spec = RunSpec.from_mapping(params["spec"], base_dir=self.config.base_dir)
-        if graph_spec.schema_version == 2:
+        if graph_spec.schema_version in (2, 3):
             return await self._start_graph(identity, graph_spec)
         assert graph_spec.legacy is not None
         spec = graph_spec.legacy

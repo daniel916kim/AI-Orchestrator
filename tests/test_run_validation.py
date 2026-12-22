@@ -212,7 +212,8 @@ class RunValidationTests(test_integration.IntegrationFixture):
         before = self.record()["checkpoint"]
         self.db.connection.executescript(
             "DROP TABLE run_reports; DROP TABLE combined_check_results; DROP TABLE run_validations;"
-            "DELETE FROM schema_migrations WHERE version=7; PRAGMA user_version=6;"
+            "DROP TABLE client_selections; "
+            "DELETE FROM schema_migrations WHERE version>=7; PRAGMA user_version=6;"
         )
         with Database(self.config.state_dir, read_only=True) as db:
             self.assertEqual(db.connection.execute("PRAGMA user_version").fetchone()[0], 6)

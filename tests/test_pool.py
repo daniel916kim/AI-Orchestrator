@@ -546,6 +546,34 @@ class PoolTests(IsolatedAsyncioTestCase):
         self.assertEqual(pool.coordinator.inspect()[2].occupied_git, 0)
         self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "cancelled")
 
+    async def test_routed_mixed_graph_retains_two_session_and_snapshot_fences(self) -> None:
+        # Synthetic profile/parser gates exercise orchestration, not real support.
+        second = replace(
+            self.config.clients[0], id=uuid4(), name="claude-fixture", adapter_kind="claude"
+        )
+        self.config = replace(self.config, clients=(*self.config.clients, second))
+        self.service.config = self.config
+        original = self.mapping
+
+        def routed(*, capacity: int = 2, dependent: bool = False) -> dict[str, Any]:
+            mapping = original(capacity=capacity, dependent=dependent)
+            mapping["schema_version"] = 3
+            del mapping["client_profile"]
+            mapping["client_candidates"] = ["claude-fixture", "codex"]
+            mapping["tasks"][0]["client_profile"] = "codex"
+            return mapping
+
+        with (
+            patch.object(self, "mapping", side_effect=routed),
+            patch("ai_orchestrator.adapters.selection.verify_version"),
+        ):
+            await self.test_verified_two_producer_handoffs_are_isolated_and_excluded_from_review()
+        pool = self.service.pool
+        assert pool is not None
+        profiles = [handle.request.profile.adapter_kind for handle in pool.handles.values()]
+        self.assertEqual(profiles, ["codex", "claude", "claude"])
+        self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "succeeded")
+
     async def test_verified_two_producer_handoffs_are_isolated_and_excluded_from_review(
         self,
     ) -> None:

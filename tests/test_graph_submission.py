@@ -184,7 +184,7 @@ class GraphTests(unittest.TestCase):
             cases.append(self.mapping() | {"tasks": task_value})
         for field, value in (
             ("schema_version", True),
-            ("schema_version", 3),
+            ("schema_version", 4),
             ("goal", ""),
             ("unknown", True),
             ("limits", {"max_sessions": None}),
@@ -411,6 +411,7 @@ class GraphTests(unittest.TestCase):
             "DROP TABLE coordinator_work; DROP TABLE dispatch_reservations; "
             "DROP TABLE task_gates; DROP TABLE coordinators; "
             "DROP TABLE submitted_tasks; DROP TABLE run_submissions; "
+            "DROP TABLE client_selections; "
             "DELETE FROM schema_migrations WHERE version>=3; PRAGMA user_version=2;"
         )
         with Database(self.config.state_dir, read_only=True) as database:
@@ -435,6 +436,7 @@ class GraphTests(unittest.TestCase):
             "DROP TABLE coordinator_work; DROP TABLE dispatch_reservations; "
             "DROP TABLE task_gates; DROP TABLE coordinators; "
             "DROP TABLE submitted_tasks; DROP TABLE run_submissions; "
+            "DROP TABLE client_selections; "
             "DELETE FROM schema_migrations WHERE version>=3; PRAGMA user_version=2;"
         )
         resource = files("ai_orchestrator.storage").joinpath("migrations/003_graph_admission.sql")

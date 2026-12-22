@@ -105,6 +105,16 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
                 result["combined_checks"] = json.loads(metadata.pop("specification")).get(
                     "combined_checks", []
                 )
+        if "client_selections" in tables:
+            result["client_selections"] = [
+                {"task_id": row["task_id"], **json.loads(row["evidence"])}
+                for row in connection.execute(
+                    "SELECT s.task_id,s.evidence FROM client_selections s "
+                    "JOIN submitted_tasks t ON t.task_id=s.task_id "
+                    "WHERE t.run_id=? ORDER BY t.position LIMIT 64",
+                    (str(run_id),),
+                )
+            ]
         if "coordinators" in tables:
             owner = connection.execute(
                 "SELECT owner_id FROM coordinators WHERE run_id=?", (str(run_id),)

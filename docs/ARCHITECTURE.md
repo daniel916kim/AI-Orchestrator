@@ -421,3 +421,24 @@ Keep terminal mechanics in transport, protocol interpretation in adapters,
 scheduling independent of presentation, and policy in configuration. This makes
 another CLI client or UI a contained change. Native Windows support, distributed
 ownership, and stricter OS isolation require separate architectural work.
+
+
+## Deterministic capability assignment
+
+Version-3 graphs opt into routing by omitting a profile pin and optionally naming
+an ordered `client_candidates` allowlist. `adapters/selection.py` filters resolved
+profiles through registered adapter preflight, required protocol capabilities and
+verified execution-boundary guarantees, then chooses the first eligible profile.
+An explicit profile stays pinned. Capacity remains a dispatch gate and does not
+participate in selection. Version-1 tasks and version-2 graphs keep their existing
+pinned policy and fingerprint normalization.
+
+Admission persists selection evidence with the graph in one transaction, before
+attempts, sessions or workspaces exist. Declared capabilities, effective protocol
+support and containment evidence remain distinct. Preparation reads the selected
+profile from that record and rejects configuration changes; the execution backend
+checks the admitted identity and revalidates runtime version at launch. Missing or
+changed runtimes fail without a new selection. Start deduplication happens before
+runtime discovery, so repeated identities return the original durable decision.
+Migration 008 preserves existing submissions and adds selection records. Offline
+history reads those records when present without discovering clients or migrating.

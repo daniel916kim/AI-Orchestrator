@@ -19,6 +19,7 @@ class TaskRequirements:
     forced_cleanup: bool = True
     repository_only_reads: bool = False
     deny_network: bool = False
+    usage: bool = False
 
     def __post_init__(self) -> None:
         for name in self.__dataclass_fields__:

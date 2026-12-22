@@ -293,6 +293,7 @@ class CoordinatorTests(unittest.TestCase):
             "DROP TABLE handoff_failures; DROP TABLE coordinator_requests; "
             "DROP TABLE coordinator_work; DROP TABLE dispatch_reservations; "
             "DROP TABLE task_gates; DROP TABLE coordinators; "
+            "DROP TABLE client_selections; "
             "DELETE FROM schema_migrations WHERE version>=4; PRAGMA user_version=3;"
         )
         with Database(self.config.state_dir, read_only=True) as database:
@@ -455,6 +456,7 @@ class CoordinatorTests(unittest.TestCase):
             "DROP TABLE integration_steps; DROP TABLE integrations; DROP TABLE change_bundles; "
             "DROP TABLE handoff_deliveries; DROP TABLE handoff_snapshots; "
             "DROP TABLE handoff_failures; DROP TABLE coordinator_requests; "
+            "DROP TABLE client_selections; "
             "DELETE FROM schema_migrations WHERE version>=5; PRAGMA user_version=4;"
         )
         with Database(self.config.state_dir, read_only=True) as database:

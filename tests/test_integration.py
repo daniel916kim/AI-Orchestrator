@@ -443,6 +443,7 @@ class IntegrationTests(IntegrationFixture):
             "DROP TABLE run_reports; DROP TABLE combined_check_results; "
             "DROP TABLE run_validations; "
             "DROP TABLE integration_steps; DROP TABLE integrations; DROP TABLE change_bundles; "
+            "DROP TABLE client_selections; "
             "DELETE FROM schema_migrations WHERE version>=6; PRAGMA user_version=5;"
         )
         with Database(self.config.state_dir, read_only=True) as database:

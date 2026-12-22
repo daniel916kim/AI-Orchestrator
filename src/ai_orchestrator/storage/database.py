@@ -10,7 +10,7 @@ from types import TracebackType
 
 from .paths import DataPaths, private_directory, require_private
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 class UnsupportedSchema(ValueError):
@@ -89,6 +89,12 @@ class Database:
             self.connection.execute("PRAGMA foreign_keys=ON")
             if self.connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
                 raise RuntimeError("SQLite foreign keys could not be enabled")
+            # SQLite parent-table rebuilds require foreign keys disabled before
+            # BEGIN. Check all references under the migration write lock before
+            # committing, then restore enforcement before exposing the connection.
+            migrating = _check_version(self.connection) < SCHEMA_VERSION
+            if migrating:
+                self.connection.execute("PRAGMA foreign_keys=OFF")
             # Serializes competing initializers and rechecks under the write lock.
             with self.transaction():
                 current = _check_version(self.connection)
@@ -109,6 +115,8 @@ class Database:
                             else "migrations/006_integration.sql"
                             if version == 6
                             else "migrations/007_run_validation.sql"
+                            if version == 7
+                            else "migrations/008_client_selection.sql"
                         )
                         .read_text("utf-8")
                     )
@@ -126,6 +134,14 @@ class Database:
                         (version,),
                     )
                     self.connection.execute(f"PRAGMA user_version={version}")
+                if (
+                    migrating
+                    and self.connection.execute("PRAGMA foreign_key_check").fetchone() is not None
+                ):
+                    raise sqlite3.IntegrityError("migration violates foreign key constraints")
+            self.connection.execute("PRAGMA foreign_keys=ON")
+            if self.connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+                raise RuntimeError("SQLite foreign keys could not be restored")
         except BaseException:
             self.connection.close()
             raise

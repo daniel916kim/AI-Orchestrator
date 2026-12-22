@@ -29,7 +29,7 @@ a timed-out start may still execute and must be retried with the original ID.
 | Method | Exact parameters | Result |
 |---|---|---|
 | `status` | `{}` | Service instance/config digest, configured/effective capacity, reservation state counts, live/occupied sessions and cleanup/reconciliation/stopping flags |
-| `start` | `{"spec": TASK_SPEC}` | Version 1: launched `run_id`/`attempt_id`; version 2: durable graph admission |
+| `start` | `{"spec": TASK_SPEC}` | Version 1: launched `run_id`/`attempt_id`; versions 2/3: durable graph admission |
 | `list` | `{"after": ""}` or last run UUID | At most 64 run records with `counts.tasks`/`counts.sessions` by state, additionally bounded by frame size; ordered by UUID |
 | `inspect` | `{"run_id": UUID}` | Run plus bounded task, attempt, session, artifact, and input records |
 | `subscribe` | `{"run_id": UUID, "after": EVENT_ID}` | Subscription acknowledgement, then one committed event per response frame |
@@ -39,11 +39,11 @@ a timed-out start may still execute and must be retried with the original ID.
 | `cancel` | `{"run_id": UUID}` | Cancellation acknowledged separately from cleanup confirmation |
 | `stop` | `{}` | Shutdown requested; cleanup must complete before service exit |
 
-Task/run specs use version 1 or 2, with a 128 KiB encoded limit.
-Version-2 `start` returns `run_id`, `admitted: true`, `launched: false`;
+Task/run specs use versions 1, 2 or 3, with a 128 KiB encoded limit.
+Version-2/3 `start` returns `run_id`, `admitted: true`, `launched: false`;
 this acknowledges admission and does not assert a launch. Tasks within that run
 queue under its session limit (default two). Another nonterminal run returns
-`busy` before workspace allocation. The CLI accepts both specification versions.
+`busy` before workspace allocation. The CLI accepts all three specification versions.
 Resolve repository paths before sending; relative paths use the service's config
 base directory. List/inspect use the existing versioned persisted record format.
 Inspect also includes profiles, latest cleanup events, validation event/report
@@ -53,6 +53,15 @@ readiness and wait reasons, capacity, dispatch reservations, handoff snapshots a
 deliveries, coordinator requests, integration steps/unapplied bundles, combined
 check definitions/evidence and digest-bound report references. Private clarification
 answers and answer paths are excluded; answers remain private launch context.
+Version-3 graphs add optional ordered `client_candidates` and `requirements.usage`.
+Omitting `client_profile` opts into capability selection. Explicit pins remain
+pinned, capacity does not affect routing, and no eligible profile rejects admission
+before workspace/client allocation. Inspect adds bounded `client_selections`,
+including normalized requirements, eligible profiles, the selected profile/adapter/
+version and reason, and separate declared/protocol/containment evidence. Reusing a
+start ID cannot reroute an admitted task. Runtime drift fails the selected attempt.
+Older spec versions continue rejecting these fields. See
+[normalization and inheritance](../DEVELOPMENT.md#deterministic-client-assignment-phase-4-step-4).
 These are additive result fields under IPC envelope version 1; unsupported envelope
 versions and unknown parameters still fail. `capacity` remains the effective limit
 alias: it reports the admitted graph limit when a coordinator is present, otherwise

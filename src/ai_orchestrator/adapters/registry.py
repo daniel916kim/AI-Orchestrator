@@ -5,15 +5,18 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from ai_orchestrator.config import ConfigurationError
-from ai_orchestrator.domain.models import ClientProfile
+from ai_orchestrator.domain.models import Capabilities, Capability, ClientProfile
 
 from .base import ClientAdapter
 from .claude import ClaudeAdapter
+from .claude_profile import OBSERVED_CAPABILITIES as CLAUDE_PROTOCOL
 from .claude_profile import validate_profile as validate_claude
 from .codex import CodexAdapter
 from .codex_linux import LinuxCodexAdapter, validate_linux_profile
 from .codex_profile import FINAL_MESSAGE_FILENAME
+from .codex_profile import OBSERVED_CAPABILITIES as CODEX_PROTOCOL
 from .codex_profile import validate_profile as validate_codex
+from .codex_profile import verify_version as verify_codex_version
 from .requirements import TaskRequirements
 
 
@@ -35,12 +38,18 @@ class AdapterRegistration:
     validate: Callable[[ClientProfile, TaskRequirements], None]
     construct: Callable[[ClientProfile, TaskRequirements], ClientAdapter]
     final_message_filename: str | None
+    protocol_capabilities: Capabilities
+    verify_native_version: Callable[[ClientProfile], str] | None
 
 
 REGISTRY = MappingProxyType(
     {
-        "codex": AdapterRegistration(_validate_codex, _codex, FINAL_MESSAGE_FILENAME),
-        "claude": AdapterRegistration(validate_claude, lambda p, r: ClaudeAdapter(r), None),
+        "codex": AdapterRegistration(
+            _validate_codex, _codex, FINAL_MESSAGE_FILENAME, CODEX_PROTOCOL, verify_codex_version
+        ),
+        "claude": AdapterRegistration(
+            validate_claude, lambda p, r: ClaudeAdapter(r), None, CLAUDE_PROTOCOL, None
+        ),
     }
 )
 
@@ -53,10 +62,21 @@ def registration(profile: ClientProfile) -> AdapterRegistration:
 
 
 def validate_profile(profile: ClientProfile, requirements: TaskRequirements) -> None:
-    registration(profile).validate(profile, requirements)
+    entry = registration(profile)
+    entry.validate(profile, requirements)
+    if requirements.usage:
+        entry.protocol_capabilities.require(Capability.USAGE)
+        profile.capabilities.require(Capability.USAGE)
 
 
 def create_adapter(profile: ClientProfile, requirements: TaskRequirements) -> ClientAdapter:
     entry = registration(profile)
-    entry.validate(profile, requirements)
+    validate_profile(profile, requirements)
     return entry.construct(profile, requirements)
+
+
+def verify_native_version(profile: ClientProfile) -> str:
+    verifier = registration(profile).verify_native_version
+    if profile.container is not None or verifier is None:
+        raise ConfigurationError("profile has no registered native version verifier")
+    return verifier(profile)

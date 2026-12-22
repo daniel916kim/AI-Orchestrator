@@ -1367,4 +1367,59 @@ transcript; Codex retains its final-message file and historical references.
 
 See [parser limits and deterministic validation](docs/CLAUDE_COMPATIBILITY.md#phase-4-step-3-shared-registry-and-production-parser).
 Tests never launch real Claude or read login credentials. Capability-based
-assignment, manual inspection and real mixed-client acceptance remain later steps.
+assignment is implemented below; manual inspection and real mixed-client acceptance
+remain later steps.
+
+
+## Deterministic client assignment (Phase 4 step 4)
+
+`run start --spec PATH` accepts version-3 graphs using the existing IPC envelope.
+Versions 1 and 2 preserve pinned selection, normalization, fingerprints and strict
+unknown-field rejection. Version 3 keeps the version-2 graph/check/artifact model
+and adds these routing controls at run and task level:
+
+- `client_profile`: an explicit pin, which never falls back to another profile.
+- `client_candidates`: an ordered allowlist of configured names for opt-in routing.
+  An omitted or empty array uses configuration order. All named profiles must exist;
+  missing executables or incompatible profiles are filtered before admission.
+- `requirements.usage`: require reliable usage observations when true; defaults to
+  false. Existing completion, input/resume, cleanup, write and network/read policy
+  gates remain enforced. Unknown support cannot satisfy a requirement.
+
+Omit `client_profile` (normalized to an empty string) to select by capabilities.
+Tasks inherit run defaults. A task's candidate policy replaces the inherited
+profile pin unless the task explicitly supplies its own pin. With both a task pin
+and candidates, the pin wins. Candidate ordering is independent of session capacity;
+waiting for capacity cannot change the choice. See [the example](examples/run-routed.json).
+Configure both names using the client entries from
+[the Codex configuration](examples/orchestrator-container.toml) and
+[the Claude configuration](examples/claude-container.toml), with one shared state
+location and each client's existing authentication. Executing these examples is
+an explicit real-client operation; tests only use deterministic fixtures.
+
+Every admitted task has an atomic `client_selections` record with normalized
+requirements, candidate order, eligible names, selected profile ID/name, adapter,
+tested version and selection reason. Configured capability settings are stored
+separately from effective protocol evidence and execution-boundary cleanup
+support. Container containment does not promote a client's `forced_cleanup`
+capability. Schema migration 008 widens the graph envelope and adds this record;
+prior migration files remain unchanged. Populated databases migrate atomically,
+with foreign-key validation before commit and enforcement restored before use.
+
+Version-3 admission resolves executables and checks registered builds/images and
+policy; native version checks run before admission. Container guest/version and
+ownership verification still requires an owned scope and happens at launch.
+Preparation checks the persisted profile identity/settings; the backend checks the
+admitted choice and revalidates the selected runtime. A changed or missing selected
+runtime fails that attempt explicitly, without another selection, retry, or policy
+change. Repeated start IDs return their original result without runtime discovery;
+a changed routing policy or requirement conflicts with the original fingerprint.
+Offline `run inspect` includes bounded `client_selections` evidence without needing
+executables or migrations, including histories created before selection records.
+
+Deterministic tests cover routing order, pins, invalid candidates/policies,
+unknown support, usage requirements, independent containment evidence, version
+drift, atomic admission, populated migration/rollback, and offline history. A mixed
+fixture graph runs two sessions through the production supervisor/backend and
+holds its consumer until both producer results and immutable snapshots are
+accepted. This does not establish real mixed-client or manual-input acceptance.

@@ -57,5 +57,9 @@ Phase 4 step 3 adds the Claude print adapter behind a shared registry. Profiles
 select `adapter_kind = "codex"` or `"claude"`; existing configurations default to
 Codex. The [Claude profile](examples/claude-container.toml) retains its independently
 verified container/version gates. See [protocol behavior and limits](docs/CLAUDE_COMPATIBILITY.md#phase-4-step-3-shared-registry-and-production-parser).
-Capability routing, manual inspection and real mixed-client acceptance remain
-later Phase 4 steps.
+Phase 4 step 4 adds opt-in deterministic capability routing in version-3 graphs.
+Use an ordered `client_candidates` array or pin a task with `client_profile`.
+Selection evidence is persisted before dispatch; runtime changes fail the selected
+attempt without fallback. See [routing configuration](DEVELOPMENT.md#deterministic-client-assignment-phase-4-step-4)
+and the [mixed routing example](examples/run-routed.json).
+Manual inspection and real mixed-client acceptance remain later Phase 4 steps.
