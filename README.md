@@ -45,6 +45,10 @@ version-2 graphs with `run start --spec PATH`. Graph start acknowledges durable
 admission; inspect/attach show subsequent launch and validation progress.
 Use `run attach RUN_ID --task KEY` to filter events, and
 `--input --request REQUEST_UUID` to answer an exact supported request.
-Real concurrent-client acceptance remains Phase 3 step 8.
+Phase 3 real acceptance passed on 2026-12-21 for the registered container image
+on macOS 26.3 arm64: overlapping sessions, live reconnect, verified dependent
+artifacts, combined validation, conflict reporting and two-session cancellation.
+Source branches, index entries and dirty files were preserved. See
+[the exact evidence and opt-in procedure](docs/CLI_ACCEPTANCE.md#phase-3-opt-in-graph-acceptance).
 See [graph CLI usage](DEVELOPMENT.md#phase-3-graph-cli-observation-and-control-step-7).
 Automatic recovery remains future work.

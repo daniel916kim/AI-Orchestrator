@@ -106,3 +106,27 @@ available, and new execution is blocked. Restart never adopts persisted PIDs or
 replaces nonterminal work. Full reconciliation remains future work.
 The [CLI](../DEVELOPMENT.md#run-commands-and-controlled-attachment) exposes these
 operations and uses the same read-only history snapshot for offline inspection.
+
+## Production graph acceptance
+
+The [Phase 3 procedure](CLI_ACCEPTANCE.md#phase-3-opt-in-graph-acceptance) proves
+concurrent real sessions and live replay through this IPC, including identical
+supervisor/attempt/session/container ownership after an observer disconnect.
+Start still acknowledges durable admission. Dependencies wait for accepted results
+and verified snapshots; every attempt starts at the same recorded source commit.
+Only declared artifacts are copied to reserved consumer input paths.
+
+The effective limit includes preparation, running/input-waiting clients,
+cancellation and unconfirmed cleanup. An uncertain cleanup observation blocks all
+fresh launches even when another slot is free. Real acceptance verifies capacity
+two; larger configured limits are not advertised as tested. Coordinator context
+and live responses remain bounded to 4096 UTF-8 bytes with exact request ownership;
+Codex exec live input/resume remain unsupported.
+
+For review, inspect `integrations`, `integration_steps`, `unapplied_bundles`,
+`combined_check_results` and `run_reports`. Report paths are relative to private
+state; integration workspace paths identify separate run-owned repositories.
+Accepted tasks may coexist with failed aggregate integration/checks. Inspection
+and offline replay never resolve a conflict, retry work or clear ownership holds.
+A cancellation acknowledgement is followed by independent cleanup evidence for
+every attempt; the two-session production case verified that distinction.

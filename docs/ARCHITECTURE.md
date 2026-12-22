@@ -26,8 +26,10 @@ The detached supervisor, graph scheduling and reservation-driven pool are implem
 Verified artifact handoffs, complete change bundles and serial integration in a
 private run-owned repository, combined validation and durable reports are
 implemented. Graph CLI submission, inspection, filtered replay and exact request
-selection use the same supervisor and read-only history snapshots. Real concurrent
-client acceptance remains Phase 3 step 8.
+selection use the same supervisor and read-only history snapshots. Phase 3 real
+concurrent/dependent execution, reconnect, combined validation, conflict reporting
+and two-session cancellation passed on 2026-12-21 for the registered container
+image on macOS 26.3 arm64. See [the exact evidence](CLI_ACCEPTANCE.md#verified-phase-3-production-results-2026-12-21).
 The development harness still cancels its client when it closes; background
 execution and reconnect use the supervisor service.
 
@@ -122,7 +124,9 @@ admission, scheduling, concurrent backend ownership, verified handoffs and seria
 integration with durable application intents and verified checkpoints.
 Fake-backed tests cover session isolation, deadlines, cancellation, replay,
 change capture, conflicts, interrupted integration, combined validation and graph
-CLI control. Real concurrent acceptance remains step 8. See
+CLI control. Phase 3 step 8 adds explicit opt-in fixture preparation/production CLI
+execution and retained real acceptance evidence for the registered configuration.
+Higher capacities and other host/image configurations require separate acceptance. See
 [graph CLI scope](../DEVELOPMENT.md#phase-3-graph-cli-observation-and-control-step-7). Exact prepared invocation
 metadata is retained privately before spawn and must be correlated with durable
 launch evidence; preparation does not imply submission or acceptance.

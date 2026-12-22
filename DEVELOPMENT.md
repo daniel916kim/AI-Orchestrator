@@ -1267,3 +1267,51 @@ Automated CLI subprocess tests cover both specification versions, two waiting
 live tasks with a queued dependent, filtered ordered replay/reconnect, exact
 input selection and competing claims, pre-dispatch clarification, cancellation,
 and completed offline history. This adds no real-client concurrency evidence.
+
+## Phase 3 production acceptance and closure (step 8)
+
+Phase 3 passed production acceptance on 2026-12-21 for the registered Linux Codex
+container image/version on macOS 26.3 arm64. The two-producer/one-consumer graph
+proved actual container/session overlap, live detach/reconnect, digest-verified
+artifact inputs, serial integration and combined validation against the final
+checkpoint. Separate conflicting-edit and two-session cancellation cases retained
+accurate task/run outcomes, cleanup and unchanged source snapshots. Exact run IDs,
+failed driver attempts, policies, checks and private evidence locations are in
+[CLI acceptance](docs/CLI_ACCEPTANCE.md#verified-phase-3-production-results-2026-12-21).
+
+`scripts.prepare_graph_acceptance` validates the registered profile and prepares
+three disposable repositories with private graphs/configuration and deliberate
+dirty-source baselines; it launches no client. `scripts.run_graph_acceptance`
+requires `--run-real-clients`, submits through the production CLI with a retained
+request UUID, observes live ownership, records ordered replay and checks durable
+reports/provenance/cleanup. A case cannot be restarted in used state. Its
+`--verify-only` mode audits retained evidence offline into a separate file, leaving
+original results intact. Follow [the full opt-in procedure](docs/CLI_ACCEPTANCE.md#phase-3-opt-in-graph-acceptance).
+Test discovery never submits these model tasks. `tests/test_graph_acceptance.py`
+checks fixture policies, deterministic checks, private evidence, preservation,
+bounded tool identity, explicit opt-in, replay and failure cleanup without clients.
+
+Version-2 graph syntax and commands remain as documented in
+[step 7](#phase-3-graph-cli-observation-and-control-step-7) and
+[the example](examples/run-graph.json). A task's dependency list orders execution;
+only explicit bindings materialize inputs under `.ai-orchestrator-inputs/`.
+Every attempt starts from the recorded commit, excluding dirty source changes.
+Coordinator clarification and supported live responses are limited to 4096 UTF-8
+bytes; actual Codex live input/resume remain unsupported. Preparation reservations,
+starting/running/waiting/cancelling clients and unresolved cleanup consume session
+capacity. Uncertain cleanup fences all new launches. Two sessions are verified;
+higher limits require their own acceptance.
+
+Review the private integration repository/branch, immutable bundles, ordered
+checkpoints and the digest-bound run report. A successful task is separate from
+successful integration and aggregate success. Conflicts preserve the last verified
+checkpoint, unmerged paths and unapplied work. No user-branch merge, retry, push or
+deployment is automatic. Phase 4 starts with a second client adapter and protocol
+resilience; Phase 5 reconciliation/export/cleanup remains future work. Native
+macOS tool cleanup, alternate images/hosts and Linux host checks gain no support
+from this evidence.
+
+Closure validation passed all 333 tests with native checker and controlled
+container cases enabled (no skips), Ruff lint/format, strict mypy for application
+and tests/scripts, dependency consistency and CLI help/version. The private
+acceptance summary and evidence hashes are linked from the acceptance record.
