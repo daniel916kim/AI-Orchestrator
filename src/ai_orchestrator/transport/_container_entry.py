@@ -14,7 +14,12 @@ def main() -> None:
     settings[1] &= ~termios.OPOST
     settings[3] &= ~(termios.ECHO | termios.ECHONL)
     termios.tcsetattr(0, termios.TCSANOW, settings)
-    os.makedirs("/home/agent/.codex", mode=0o700, exist_ok=True)
+    for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+        directory = os.environ.get(name)
+        if directory:
+            if directory not in {"/home/agent/.codex", "/home/agent/.claude"}:
+                raise ValueError("unrecognized client credential directory")
+            os.makedirs(directory, mode=0o700, exist_ok=True)
     os.execv(sys.argv[3], sys.argv[3:])
 
 

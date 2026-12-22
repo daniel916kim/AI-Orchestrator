@@ -122,6 +122,12 @@ def _decode(kind: object, value: object) -> object:
         return kind(value)
     if kind in _VALUE_TYPES and isinstance(kind, type) and is_dataclass(kind):
         if (
+            kind is models.ContainerSettings
+            and isinstance(value, dict)
+            and set(value) == {field.name for field in fields(kind)} - {"credential_layout"}
+        ):
+            value = {**value, "credential_layout": models.CredentialLayout.CODEX.value}
+        if (
             kind is models.ClientProfile
             and isinstance(value, dict)
             and set(value) == {field.name for field in fields(kind)} - {"container"}

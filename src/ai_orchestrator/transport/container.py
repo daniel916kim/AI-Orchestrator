@@ -16,7 +16,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ai_orchestrator.adapters.base import Invocation
-from ai_orchestrator.domain.models import ContainerSettings
+from ai_orchestrator.domain.models import ContainerSettings, CredentialLayout
 from ai_orchestrator.orchestration.workspaces import write_private_json
 from ai_orchestrator.storage.paths import private_directory
 
@@ -79,6 +79,7 @@ class ContainerScope:
                 "engine_id": self.engine_id,
                 "container_id": self.container_id,
                 "image": self.settings.image,
+                "credential_layout": self.settings.credential_layout.value,
                 "exit_code": self.exit_code,
                 "guest_arguments": self.guest_arguments,
                 "command_cleanup_uncertain": self._command_uncertain,
@@ -209,6 +210,12 @@ class ContainerScope:
         helper = Path(__file__).with_name("_container_entry.py").resolve()
         if "," in str(helper):
             raise ContainerError("invalid guest helper mount")
+        tmpfs = {
+            "/tmp": "rw,nosuid,nodev,size=268435456,mode=1777",
+            "/home/agent": (
+                f"rw,nosuid,nodev,size=268435456,mode=0700,uid={os.getuid()},gid={os.getgid()}"
+            ),
+        }
         arguments = [
             "container",
             "create",
@@ -223,6 +230,7 @@ class ContainerScope:
             "--interactive",
             "--tty",
             "--cgroupns=private",
+            "--ipc=private",
             "--cap-drop=ALL",
             "--security-opt",
             "no-new-privileges=true",
@@ -235,15 +243,13 @@ class ContainerScope:
             "--user",
             f"{os.getuid()}:{os.getgid()}",
             "--tmpfs",
-            "/tmp:rw,nosuid,nodev,size=268435456,mode=1777",
+            f"/tmp:{tmpfs['/tmp']}",
             "--tmpfs",
-            f"/home/agent:rw,nosuid,nodev,size=268435456,mode=0700,uid={os.getuid()},gid={os.getgid()}",
+            f"/home/agent:{tmpfs['/home/agent']}",
             "--workdir",
             "/workspace",
             "--env",
             "HOME=/home/agent",
-            "--env",
-            "CODEX_HOME=/home/agent/.codex",
             "--env",
             "TERM=dumb",
             "--env",
@@ -255,6 +261,17 @@ class ContainerScope:
             "--mount",
             f"type=bind,src={helper},dst=/opt/ai-orchestrator-entry.py,readonly",
         ]
+        client_environment = (
+            ("CODEX_HOME=/home/agent/.codex",)
+            if self.settings.credential_layout is CredentialLayout.CODEX
+            else (
+                "CLAUDE_CONFIG_DIR=/home/agent/.claude",
+                "DISABLE_AUTOUPDATER=1",
+                "DISABLE_TELEMETRY=1",
+            )
+        )
+        for entry in client_environment:
+            arguments.extend(("--env", entry))
         if self.settings.nested_sandbox:
             self.seccomp = nested_policy()
             policy_path = self.directory / "nested-seccomp.json"
@@ -273,7 +290,8 @@ class ContainerScope:
             arguments.extend(
                 (
                     "--mount",
-                    f"type=volume,src={self.settings.credential_volume},dst=/home/agent/.codex",
+                    f"type=volume,src={self.settings.credential_volume},"
+                    f"dst={self.settings.credential_layout.directory}",
                 )
             )
         self.guest_arguments = (
@@ -311,6 +329,7 @@ class ContainerScope:
             host["Privileged"]
             or host["PidMode"]
             or host["CgroupnsMode"] != "private"
+            or host["IpcMode"] != "private"
             or not host["ReadonlyRootfs"]
             or host["CapDrop"] != ["ALL"]
             or not host["Init"]
@@ -319,10 +338,27 @@ class ContainerScope:
             or config["User"] != f"{os.getuid()}:{os.getgid()}"
             or host["PidsLimit"] != 256
             or host["Memory"] != 2 * 1024**3
+            or host["NanoCpus"] != 2 * 10**9
             or host["NetworkMode"] != "bridge"
+            or host["Tmpfs"] != tmpfs
+            or config["WorkingDir"] != "/workspace"
+            or config["Entrypoint"] != [self.guest_arguments[0]]
+            or config["Cmd"] != list(self.guest_arguments[1:])
             or len(mounts) != 2 + bool(self.settings.credential_volume)
         ):
             raise ContainerError("engine did not establish the required execution boundary")
+        environment = config.get("Env", [])
+        required_environment = ("HOME=/home/agent", "TERM=dumb", *client_environment)
+        if not isinstance(environment, list) or any(
+            [
+                value
+                for value in environment
+                if isinstance(value, str) and value.partition("=")[0] == entry.partition("=")[0]
+            ]
+            != [entry]
+            for entry in required_environment
+        ):
+            raise ContainerError("engine changed the required client environment")
         if self.seccomp is not None:
             actual = [
                 item.partition("=")[2]
@@ -345,7 +381,8 @@ class ContainerScope:
         if self.settings.credential_volume and (
             len(volumes) != 1
             or volumes[0]["Name"] != self.settings.credential_volume
-            or volumes[0]["Destination"] != "/home/agent/.codex"
+            or volumes[0]["Destination"] != self.settings.credential_layout.directory
+            or volumes[0]["RW"] is not True
         ):
             raise ContainerError("unexpected credential mount")
         self._record("created")

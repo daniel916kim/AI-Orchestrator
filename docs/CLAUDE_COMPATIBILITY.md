@@ -7,11 +7,11 @@ protocol** for Claude Code `2.1.319` on the exact host below. Two independent
 artifact tasks succeeded; denial, cancellation and forced-death cases establish
 important counterexamples to accepting a result marker or exit status alone.
 
-**No production Claude profile is registered or enabled.** Native forced client
+**Step 1 did not register or enable a production Claude profile.** Native forced client
 death left the tool alive until its own expiry. Required arbitrary-tool cleanup
-therefore fails for this native configuration. Step 2 must establish an adequate
-boundary, such as a separately verified Claude container profile, before enabling
-execution. This report does not certify a container image or another host/build.
+therefore fails for this native configuration. The separately verified Step 2
+container profile is recorded below; native execution remains blocked. Production
+adapter selection and result parsing remain Step 3.
 
 Live task input remains unsupported in the tested print invocations. A distinct
 interactive startup mode was investigated, but its refusal input had no verified
@@ -200,3 +200,121 @@ Normal automated discovery never launches Claude:
 ```sh
 python -m unittest discover -s tests -p test_claude_probe.py -v
 ```
+
+## Phase 4 step 2: verified Linux container profile
+
+Step 2 establishes adapter-owned preflight and a separately verified Claude Linux
+boundary. `adapters/claude_profile.py` registers only:
+
+```text
+image:   sha256:5de777b78d8de0635821bd838fdb5163a5b737ec8423a99f0030de5ea94e3c53
+version: 2.1.319 (Claude Code)
+host:    macOS 26.3 arm64
+client:  /usr/local/bin/claude
+python:  /usr/local/bin/python3
+```
+
+The official Linux binary's published manifest SHA-256 was verified as
+`a7e687fd1cb054d651c7588223de3786c99d4c682365e3c3ae1e59ce7f3a591f` before building
+on the cached digest-pinned Python base. Its version and local help were captured
+inside owned scopes. A fresh client-managed Linux login was completed in an
+explicit Claude-only volume. The first metadata check preceded that login and
+correctly failed authentication; a new authenticated check passed, with no model
+task replay. The Docker engine identity was
+`588d4f8c-754f-430f-bdc2-91fdf5ec0dd8`, Linux/cgroup-v2. It is rechecked throughout
+live scope ownership, not adopted from a persisted journal.
+
+The tested file-only invocation preserves the Step 1 common restrictions and
+print framing, but selects `--tools Read,Write,Edit --allowedTools Read,Write,Edit`.
+It has a fixed one-dollar reported API budget. Model-selected shell execution,
+network tools, delegation, extensions, resume and live input are not available.
+Preallowed file operations implement the declared workspace-write policy;
+unrecognized/unapproved actions are denied rather than automatically approved.
+Independent checks still belong to the orchestrator. User-supplied extra flags,
+read-only policy, strict repository-only reads and network-denial requirements
+are rejected because they lack the required tested enforcement in this profile.
+
+The credential layout is explicit (`credential_layout = "claude"`), mounting only
+that named volume at `/home/agent/.claude`, with `CLAUDE_CONFIG_DIR` fixed there.
+The host home, host credentials and Docker socket are never mounted. The CLI can
+read/refresh its own login; file-tool attempts outside `/workspace`, including a
+write into the credential directory, were denied. Root filesystem is read-only;
+private `/tmp` and `/home/agent` tmpfs mounts each have a 256-MiB size limit. The
+scope verifies non-root UID/GID, private PID/cgroup/IPC isolation, capability drop,
+no-new-privileges, init, no restart, bridge networking, 256 PIDs, 2 GiB RAM, two
+CPUs, exact entrypoint/arguments/working directory, required environment and exact
+mount inventory before starting the workload. Claude uses the engine's normal
+syscall filter, not Codex's expanded nested-sandbox policy.
+
+Real authenticated cases all passed:
+
+| Case | Evidence |
+|---|---|
+| Metadata | Exact Linux version, expected local controls, client-managed login and removal of every metadata scope |
+| File task | Actual Read, Edit and Write calls; init advertised exactly those tools; edited seed and new UTF-8 artifact matched independently; nonerror result, guest exit 0 and cleanup |
+| Approval denial | Unapproved Write denied, marker absent, accurate permission denial despite a normally completed turn |
+| Outside read | Read of harmless `/etc/os-release` outside `/workspace` refused by restricted file-tool policy |
+| Credential-directory write | Write of a harmless marker under `/home/agent/.claude` refused; no credentials read into task output |
+| Cancellation | Real bounded tool observed in another group/session; normal scope stop/removal ended its heartbeat in 0.702 seconds; unrelated host process and container survived |
+| Forced client death | Wrapper killed/reaped its live Claude child with -9; tool continued heartbeating afterward; full scope removal stopped it in 0.863 seconds, before its 45-second expiry; both unrelated controls survived |
+
+Cleanup diagnostics replace the file-tool list with only Bash and preallow only
+`python3 probe_tool.py`. This is a trusted acceptance variant, not an advertised
+production shell mode. It gives a real Claude-created tool to the same image,
+mounts, limits, namespaces and ownership path. The tool has a fresh token,
+identity and heartbeat; no saved PID is ever signalled. Forced death uses the
+wrapper's live child Popen. Full scope removal, engine-confirmed absence and
+stopped heartbeat establish boundary cleanup; client exit, attach exit or expiry
+alone cannot do so. Control scopes are cleaned independently afterward.
+
+`ClaudeRequirements`, `validate_profile()` and `prepare_invocation()` reject
+unregistered images/versions, unsupported host/policies, credential-layout or
+guest-path substitutions and capability claims exceeding client evidence before
+spawn. `verify_runtime()` requires the matching live scope and repeats the exact
+guest version probe. The shared execution owner already performs container
+version checks before client launch. The client capability `forced_cleanup`
+remains UNKNOWN: required cleanup comes from the verified execution boundary,
+not user capability declarations. Disabling the requirement cannot admit native
+Claude or an unregistered image.
+
+`ContainerSettings` defaults to the previous Codex credential layout. Older
+persisted version-1 profiles lacking the new field decode as Codex; unknown layout
+values/keys are rejected. Codex preflight rejects a substituted Claude layout.
+No prior SQL migrations were rewritten, no runtime discovery was added to offline
+history, and no uncertain-cleanup or lost-owner hold is cleared. An unavailable or
+changed engine still fails closed. Native Claude cleanup and other hosts/images
+remain unverified or unsupported as recorded above.
+
+The production Claude adapter, registry selection and client-neutral requirement
+wiring remain Step 3; registering this profile does not enable `run start` with
+Claude through the current Codex-specific dispatch path. Live input/manual
+attachment remains a separate unresolved gate.
+
+Build, login and reproduction instructions are in
+[the container guide](../containers/claude-linux/README.md); see the
+[profile example](../examples/claude-container.toml). Run deterministic checks with:
+
+```sh
+python -m unittest discover -s tests -p test_claude_profile.py -v
+python -m unittest discover -s tests -p test_container.py -v
+```
+
+Private build/acceptance evidence is retained under
+`/private/tmp/ao-claude-linux-step2-20261222/` and the Git-ignored private archive
+`.ai-orchestrator/compatibility/claude-step2-20261222/`. Its
+`acceptance-manifest.json` binds raw capture hashes, case outcomes, image/engine
+identity and source snapshots. Probe receipts saying `profile_registered=false`
+mean the diagnostic never writes the reviewed source registry; the registration
+above was added only after reviewing the real evidence. The machine ran out of disk space during the first
+full regression run; that run's errors and log were retained. Only this build's
+own temporary download/context cache was removed. After the subsequent machine
+crash, every retained execution scope was already removed; Docker restarted with
+the same engine/image identity, and metadata/cleanup and regression checks were
+rerun in fresh test state. No old execution was adopted or replayed.
+
+Post-crash validation passed the full 357-test suite with native checks and the
+shared containment fixture enabled. Its two Codex image-specific skips were then
+run against the surviving registered Codex image; all 12 container tests passed
+with no skips. Ruff lint/format, strict application/test/script mypy, dependency
+consistency and CLI help/version passed. Logs and `postcrash-validation.json` are
+retained in the private archive. No test-owned containers remained afterward.

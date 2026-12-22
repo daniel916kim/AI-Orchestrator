@@ -15,6 +15,7 @@ from .domain.models import (
     Capability,
     ClientProfile,
     ContainerSettings,
+    CredentialLayout,
     RunLimits,
     SandboxMode,
     Support,
@@ -246,6 +247,7 @@ def _client(value: object, base: Path) -> ClientSettings:
                 "credential_volume",
                 "python_executable",
                 "nested_sandbox",
+                "credential_layout",
             },
         )
         nested = settings.get("nested_sandbox", False)
@@ -258,6 +260,7 @@ def _client(value: object, base: Path) -> ClientSettings:
             _string(settings["credential_volume"]) if "credential_volume" in settings else None,
             _string(settings.get("python_executable", "/usr/local/bin/python3")),
             nested,
+            CredentialLayout(_string(settings.get("credential_layout", "codex"))),
         )
     return ClientSettings(
         UUID(_string(data["id"])),

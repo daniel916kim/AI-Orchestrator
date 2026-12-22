@@ -12,6 +12,7 @@ from ai_orchestrator.domain.events import EventScope
 from ai_orchestrator.domain.models import (
     ApprovalPolicy,
     ClientProfile,
+    CredentialLayout,
     SandboxMode,
     Support,
     TerminalSize,
@@ -36,6 +37,8 @@ def validate_linux_candidate(profile: ClientProfile, requirements: CodexRequirem
     settings = profile.container
     if settings is None or len(profile.tested_versions) != 1:
         raise ConfigurationError("Linux candidate requires one pinned image and exact version")
+    if settings.credential_layout is not CredentialLayout.CODEX:
+        raise ConfigurationError("Linux Codex requires its own credential layout")
     if not settings.nested_sandbox:
         raise ConfigurationError("Linux Codex requires the reviewed nested-sandbox syscall profile")
     if (settings.client_executable, settings.python_executable) != (

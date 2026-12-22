@@ -1327,3 +1327,25 @@ Claude profile or live-input capability is enabled. Step 2 must establish the
 required execution boundary. Test discovery never launches Claude or reads login
 credentials. Run `python -m unittest discover -s tests -p test_claude_probe.py -v`
 for deterministic probe checks and sanitized selected-field capture replay.
+
+## Claude permission and containment profile (Phase 4 step 2)
+
+Claude now has a separately registered Linux image/version and file-only
+Read/Write/Edit preflight. Its real permission and tool-cleanup acceptance are
+recorded in [Claude compatibility](docs/CLAUDE_COMPATIBILITY.md#phase-4-step-2-verified-linux-container-profile).
+[Build/login instructions](containers/claude-linux/README.md) use an independent
+client-managed credential volume; the [example](examples/claude-container.toml)
+is for profile/probe setup until Step 3 supplies production adapter selection.
+No host credentials are copied, no native cleanup guarantee is promoted, and no
+shell, delegation or live input is enabled by the normal profile.
+
+`credential_layout` is a bounded container setting: `codex` remains the legacy
+default; Claude explicitly selects `claude`. Storage reads old container profiles
+with the Codex default. The shared boundary now also verifies required client
+environment, exact executable arguments/working directory, CPU and tmpfs limits
+and private IPC before starting. Unknown cleanup still fences replacement work.
+
+```sh
+python -m unittest discover -s tests -p test_claude_profile.py -v
+python -m unittest discover -s tests -p test_container.py -v
+```

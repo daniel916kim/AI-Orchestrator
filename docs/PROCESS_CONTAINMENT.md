@@ -349,3 +349,29 @@ remote, source configuration, shared object storage, or host gitdir references.
 The guest can run ordinary Git commands at `/workspace` without mounting source
 Git metadata. Review checks the controller-recorded Git directory identity and
 branch before capturing changes. Native attempts retain linked worktrees.
+
+## Claude Linux profile (Phase 4 step 2)
+
+Claude's native forced-death probe left its tool alive, so native execution stays
+blocked even when callers relax a cleanup requirement. An independently pinned
+Linux Claude image now passed real file operations, denied permissions,
+out-of-workspace file access, normal cancellation and forced client death while
+a tool kept running. Owned container removal stopped that tool before expiry;
+an unrelated host process and container survived. Exact identity and evidence are
+in [Claude compatibility](CLAUDE_COMPATIBILITY.md#phase-4-step-2-verified-linux-container-profile).
+
+The explicit Claude credential layout mounts only its own client-managed volume
+at `/home/agent/.claude`; no Codex credentials/defaults certify Claude. Legacy
+container settings/history retain the Codex layout. Claude uses the ordinary
+engine syscall profile, with the same non-root owner, private namespaces,
+read-only root, fixed mounts/resources and exact live token/container identity.
+The scope verifies credential destination/environment, CPU and tmpfs limits,
+private IPC and the actual entrypoint/arguments/working directory before start.
+
+The supported normal profile exposes only Read, Write and Edit. Real Bash cleanup
+diagnostics are explicitly bounded opt-in variants, not production shell support.
+Unsupported network/read-only policies, extra arguments, new images/builds and
+client-asserted cleanup support are rejected. Client `forced_cleanup` remains
+unknown; cleanup evidence is supplied separately by the owned boundary. Changed
+engines, incomplete removal and lost ownership retain all existing launch holds.
+Production Claude adapter/registry wiring remains Step 3.
