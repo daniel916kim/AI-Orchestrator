@@ -1315,3 +1315,15 @@ Closure validation passed all 333 tests with native checker and controlled
 container cases enabled (no skips), Ruff lint/format, strict mypy for application
 and tests/scripts, dependency consistency and CLI help/version. The private
 acceptance summary and evidence hashes are linked from the acceptance record.
+
+## Claude compatibility probe (Phase 4 step 1)
+
+The opt-in `python -m scripts.probe_claude_compatibility --help` command uses the
+shared PTY, bounded private captures and disposable repositories. Authenticated
+one-shot completion, denial and cancellation observations, reproduction commands
+and evidence identities are in [Claude compatibility](docs/CLAUDE_COMPATIBILITY.md).
+Native forced client death left a bounded tool running until expiry; no production
+Claude profile or live-input capability is enabled. Step 2 must establish the
+required execution boundary. Test discovery never launches Claude or reads login
+credentials. Run `python -m unittest discover -s tests -p test_claude_probe.py -v`
+for deterministic probe checks and sanitized selected-field capture replay.

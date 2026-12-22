@@ -105,3 +105,12 @@ fixture includes a failed tool command followed by normal turn completion.
 `tests/test_codex_adapter.py` feeds them at arbitrary byte boundaries and adds
 synthetic malformed/unknown protocol cases. These checks do not establish new
 client versions, live input, permissions, or cancellation capabilities.
+
+## Claude selected observations
+
+`claude_observations.json` contains selected real init/result fields from the
+2026-12-22 UTC Claude Code 2.1.319 PTY probes. Provenance includes each full raw
+capture's SHA-256; paths are replaced and unrelated fields omitted. It is not a
+complete transcript. See `docs/CLAUDE_COMPATIBILITY.md` for private evidence and
+capability limits. Synthetic clients and mutated inputs in `test_claude_probe.py`
+exercise probe behavior and do not establish new real-client support.

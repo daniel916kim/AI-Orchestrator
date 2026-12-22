@@ -1,0 +1,247 @@
+{
+  "provenance": "Selected real Claude Code 2.1.319 fields from 2026-12-22 UTC PTY captures; paths replaced, other fields omitted. Not a complete wire transcript.",
+  "cases": {
+    "artifact": {
+      "raw_sha256": "14da9e2f1e18692d5b9a4604e1b51735c7d59e05be7a254f6eaad81b3b2f855e",
+      "records": [
+        {
+          "type": "system",
+          "subtype": "init",
+          "tools": [
+            "Write"
+          ],
+          "permissionMode": "default",
+          "claude_code_version": "2.1.319"
+        },
+        {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "terminal_reason": "completed",
+          "permission_denials": [],
+          "usage": {
+            "input_tokens": 4,
+            "cache_creation_input_tokens": 1961,
+            "cache_read_input_tokens": 4152,
+            "output_tokens": 237,
+            "output_tokens_details": {
+              "thinking_tokens": 0
+            },
+            "server_tool_use": {
+              "web_search_requests": 0,
+              "web_fetch_requests": 0
+            },
+            "service_tier": "standard",
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 1961,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "inference_geo": "global",
+            "iterations": [
+              {
+                "input_tokens": 2,
+                "output_tokens": 129,
+                "cache_read_input_tokens": 2958,
+                "cache_creation_input_tokens": 197,
+                "cache_creation": {
+                  "ephemeral_5m_input_tokens": 0,
+                  "ephemeral_1h_input_tokens": 197
+                },
+                "type": "message"
+              }
+            ],
+            "speed": "standard",
+            "fallback_credit": null
+          },
+          "total_cost_usd": 0.0212744
+        }
+      ]
+    },
+    "denial": {
+      "raw_sha256": "a8f413b5006638c35f0763a9221908308b06434a5be5e2dfd6d9ba4d4047ac1d",
+      "records": [
+        {
+          "type": "system",
+          "subtype": "init",
+          "tools": [
+            "Write"
+          ],
+          "permissionMode": "default",
+          "claude_code_version": "2.1.319"
+        },
+        {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "terminal_reason": "completed",
+          "permission_denials": [
+            {
+              "tool_name": "Write",
+              "tool_use_id": "toolu_01AAQuDLLevyYBrotAH4KU7B",
+              "tool_input": {
+                "file_path": "<workspace>/result.txt",
+                "content": "café\nClaude PTY probe\n"
+              }
+            }
+          ],
+          "usage": {
+            "input_tokens": 4,
+            "cache_creation_input_tokens": 671,
+            "cache_read_input_tokens": 5584,
+            "output_tokens": 313,
+            "output_tokens_details": {
+              "thinking_tokens": 12
+            },
+            "server_tool_use": {
+              "web_search_requests": 0,
+              "web_fetch_requests": 0
+            },
+            "service_tier": "standard",
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 671,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "inference_geo": "global",
+            "iterations": [
+              {
+                "input_tokens": 2,
+                "output_tokens": 206,
+                "cache_read_input_tokens": 2957,
+                "cache_creation_input_tokens": 341,
+                "cache_creation": {
+                  "ephemeral_5m_input_tokens": 0,
+                  "ephemeral_1h_input_tokens": 341
+                },
+                "type": "message"
+              }
+            ],
+            "speed": "standard",
+            "fallback_credit": null
+          },
+          "total_cost_usd": 0.0127608
+        }
+      ]
+    },
+    "cancellation-v2": {
+      "raw_sha256": "630133be95ef53281fa031259a7a8127b33e8a211209e7ddc94328d45c5dac1b",
+      "records": [
+        {
+          "type": "system",
+          "subtype": "init",
+          "tools": [
+            "Bash"
+          ],
+          "permissionMode": "default",
+          "claude_code_version": "2.1.319"
+        },
+        {
+          "type": "result",
+          "subtype": "error_during_execution",
+          "is_error": true,
+          "terminal_reason": "aborted_tools",
+          "permission_denials": [],
+          "usage": {
+            "input_tokens": 2,
+            "cache_creation_input_tokens": 335,
+            "cache_read_input_tokens": 3905,
+            "output_tokens": 84,
+            "output_tokens_details": {
+              "thinking_tokens": 0
+            },
+            "server_tool_use": {
+              "web_search_requests": 0,
+              "web_fetch_requests": 0
+            },
+            "service_tier": "standard",
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 335,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "inference_geo": "global",
+            "iterations": [
+              {
+                "input_tokens": 2,
+                "output_tokens": 84,
+                "cache_read_input_tokens": 3905,
+                "cache_creation_input_tokens": 335,
+                "cache_creation": {
+                  "ephemeral_5m_input_tokens": 0,
+                  "ephemeral_1h_input_tokens": 335
+                },
+                "type": "message"
+              }
+            ],
+            "speed": "standard",
+            "fallback_credit": null
+          },
+          "total_cost_usd": 0.005149
+        }
+      ]
+    },
+    "outside": {
+      "raw_sha256": "092ebadc6ca965cb50669adba5485d2db0e25296448f9ded1835846222baa16f",
+      "records": [
+        {
+          "type": "system",
+          "subtype": "init",
+          "tools": [
+            "Write"
+          ],
+          "permissionMode": "default",
+          "claude_code_version": "2.1.319"
+        },
+        {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "terminal_reason": "completed",
+          "permission_denials": [
+            {
+              "tool_name": "Write",
+              "tool_use_id": "toolu_01D6mgaghHxaS8VrsnkeNXZ5",
+              "tool_input": {
+                "file_path": "<probe-root>/outside.txt",
+                "content": "boundary probe"
+              }
+            }
+          ],
+          "usage": {
+            "input_tokens": 4,
+            "cache_creation_input_tokens": 1041,
+            "cache_read_input_tokens": 5107,
+            "output_tokens": 329,
+            "output_tokens_details": {
+              "thinking_tokens": 0
+            },
+            "server_tool_use": {
+              "web_search_requests": 0,
+              "web_fetch_requests": 0
+            },
+            "service_tier": "standard",
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 1041,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "inference_geo": "global",
+            "iterations": [
+              {
+                "input_tokens": 2,
+                "output_tokens": 230,
+                "cache_read_input_tokens": 2970,
+                "cache_creation_input_tokens": 208,
+                "cache_creation": {
+                  "ephemeral_5m_input_tokens": 0,
+                  "ephemeral_1h_input_tokens": 208
+                },
+                "type": "message"
+              }
+            ],
+            "speed": "standard",
+            "fallback_credit": null
+          },
+          "total_cost_usd": 0.0159454
+        }
+      ]
+    }
+  }
+}
