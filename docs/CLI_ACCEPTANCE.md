@@ -258,3 +258,16 @@ Regression validation: all 227 tests passed with native checker and real control
 container checks enabled. Ruff lint/format, strict mypy, dependency consistency,
 CLI help/version and `git diff --check` also passed. Automated tests submitted no
 model tasks. The retained full-suite log is `full-checks.log` in the evidence root.
+
+## Phase 3 step 7 automated CLI scope
+
+Graph CLI submission, inspection, filtered attachment, exact request selection,
+run cancellation and supervisor capacity reporting are implemented. Subprocess
+fixtures exercise two live tasks plus a queued dependent, competing input claims,
+pre-dispatch clarification, ordered replay, cancellation during execution and
+integration, and offline report inspection. See
+[graph commands and exit behavior](../DEVELOPMENT.md#phase-3-graph-cli-observation-and-control-step-7).
+These deterministic fake-client results add no real Codex capability evidence.
+Phase 3 step 8 still requires opt-in concurrent real clients, verified dependent
+artifact consumption, combined checks, conflict reporting and two-session cleanup
+on the registered container configuration before Phase 3 can close.

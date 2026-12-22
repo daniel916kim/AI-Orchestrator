@@ -24,8 +24,10 @@ The shared POSIX PTY transport and owned-process helpers are also implemented;
 the spike console and integrated fixture checks use that same implementation.
 The detached supervisor, graph scheduling and reservation-driven pool are implemented.
 Verified artifact handoffs, complete change bundles and serial integration in a
-private run-owned repository are implemented. Combined validation/reporting and
-graph CLI presentation remain later Phase 3 steps.
+private run-owned repository, combined validation and durable reports are
+implemented. Graph CLI submission, inspection, filtered replay and exact request
+selection use the same supervisor and read-only history snapshots. Real concurrent
+client acceptance remains Phase 3 step 8.
 The development harness still cancels its client when it closes; background
 execution and reconnect use the supervisor service.
 
@@ -115,13 +117,13 @@ historical native evidence and version-specific details.
 Step 8 has a [real acceptance procedure](CLI_ACCEPTANCE.md), private disposable
 fixtures, and a production-CLI rejection audit. Real coding/detach/cancellation
 acceptance passed for the registered Linux container profile on the tested macOS
-host. Phase 2 is complete for that configuration. Phase 3 steps 1–5 add graph
+host. Phase 2 is complete for that configuration. Phase 3 steps 1–7 add graph
 admission, scheduling, concurrent backend ownership, verified handoffs and serial
 integration with durable application intents and verified checkpoints.
 Fake-backed tests cover session isolation, deadlines, cancellation, replay,
-change capture, conflicts and interrupted integration. Combined validation,
-graph CLI presentation and real concurrent acceptance remain later steps. See
-[the integration scope](../DEVELOPMENT.md#phase-3-change-bundles-and-serialized-integration-step-5). Exact prepared invocation
+change capture, conflicts, interrupted integration, combined validation and graph
+CLI control. Real concurrent acceptance remains step 8. See
+[graph CLI scope](../DEVELOPMENT.md#phase-3-graph-cli-observation-and-control-step-7). Exact prepared invocation
 metadata is retained privately before spawn and must be correlated with durable
 launch evidence; preparation does not imply submission or acceptance.
 

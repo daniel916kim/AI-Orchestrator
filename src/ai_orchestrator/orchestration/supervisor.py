@@ -20,7 +20,7 @@ from ai_orchestrator.config import AppConfig, ConfigurationError, load_config
 from ai_orchestrator.domain.models import Capability
 from ai_orchestrator.execution import ExecutionRequest, UserInput
 from ai_orchestrator.storage.database import Database
-from ai_orchestrator.storage.history import inspect_run
+from ai_orchestrator.storage.history import inspect_run, list_runs
 from ai_orchestrator.storage.paths import require_private
 from ai_orchestrator.storage.repositories import Store
 
@@ -315,6 +315,21 @@ class Supervisor:
             result: object = {
                 "instance_id": self.instance_id,
                 "config_digest": configuration_digest(self.config),
+                "configured_capacity": self.config.limits.max_sessions,
+                "effective_capacity": (
+                    self.store.runs.get(self.pool.coordinator.run_id).limits.max_sessions
+                    if self.pool
+                    else 1
+                ),
+                "reservations": dict(
+                    self.store.db.connection.execute(
+                        "SELECT state,count(*) FROM dispatch_reservations "
+                        "WHERE state!='released' GROUP BY state"
+                    ).fetchall()
+                ),
+                "live_sessions": self.store.db.connection.execute(
+                    "SELECT count(*) FROM sessions WHERE state IN ('starting','running')"
+                ).fetchone()[0],
                 "capacity": (
                     self.store.runs.get(self.pool.coordinator.run_id).limits.max_sessions
                     if self.pool
@@ -329,6 +344,12 @@ class Supervisor:
                     self.pool.coordinator.inspect()[2].cleanup_hold
                     if self.pool
                     else self.reconciliation_required
+                    or bool(
+                        self.handle is not None
+                        and self.job is not None
+                        and self.job.done()
+                        and not self.handle.cleanup_confirmed
+                    )
                 ),
                 "active": self.job is not None and not self.job.done(),
                 "reconciliation_required": self.reconciliation_required,
@@ -341,16 +362,7 @@ class Supervisor:
                 raise ProtocolError("invalid list cursor")
             if cursor:
                 identifier(cursor)
-            page: list[object] = []
-            size = 1024
-            for row in self.store.db.connection.execute(
-                "SELECT payload FROM runs WHERE id>? ORDER BY id LIMIT 64", (cursor,)
-            ):
-                size += len(row["payload"].encode()) + 1
-                if size > MAX_MESSAGE:
-                    break
-                page.append(json.loads(row["payload"]))
-            result = page
+            result = list_runs(self.store, cursor)
         elif method == "inspect":
             run_id = self._run(params)
             result = inspect_run(self.store, run_id)

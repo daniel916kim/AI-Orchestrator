@@ -15,10 +15,10 @@ from ai_orchestrator import __version__
 from ai_orchestrator.attachment import InputClosed, attach
 from ai_orchestrator.config import AppConfig, ConfigurationError, load_config
 from ai_orchestrator.orchestration.ipc import Client, ProtocolError, identifier
-from ai_orchestrator.orchestration.submission import SpecificationError, TaskSpec
+from ai_orchestrator.orchestration.submission import RunSpec, SpecificationError
 from ai_orchestrator.orchestration.supervisor import configuration_digest, ensure_running
 from ai_orchestrator.storage.database import Database
-from ai_orchestrator.storage.history import inspect_run
+from ai_orchestrator.storage.history import inspect_run, list_runs
 from ai_orchestrator.storage.repositories import Store
 
 
@@ -63,7 +63,7 @@ def _parser() -> argparse.ArgumentParser:
     run = groups.add_parser("run", help="Submit, inspect, attach to, or cancel a run")
     _selection(run)
     commands = run.add_subparsers(dest="command", required=True)
-    start = commands.add_parser("start", help="Submit one task; print its durable run ID")
+    start = commands.add_parser("start", help="Admit a task or graph; print its durable run ID")
     start.add_argument("--spec", type=Path, required=True)
     start.add_argument("--request-id", type=_uuid, help="Reuse this ID after an uncertain reply")
     listing = commands.add_parser("list", help="List committed history; never start a service")
@@ -75,6 +75,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     attachment.add_argument("run_id", type=_uuid)
     attachment.add_argument("--after", type=_cursor, default=0, help="Replay events after this ID")
+    attachment.add_argument("--task", help="Show one task by exact key or canonical UUID")
+    attachment.add_argument(
+        "--request", type=_uuid, help="Answer this exact request; requires --input"
+    )
     attachment.add_argument(
         "--no-follow", action="store_true", help="Replay saved history and exit"
     )
@@ -139,12 +143,7 @@ def _offline(config: AppConfig, args: argparse.Namespace) -> object:
             if args.command == "inspect":
                 return inspect_run(store, args.run_id)
             cursor = str(args.after) if args.after else ""
-            return [
-                json.loads(row[0])
-                for row in database.connection.execute(
-                    "SELECT payload FROM runs WHERE id>? ORDER BY id LIMIT 64", (cursor,)
-                )
-            ]
+            return list_runs(store, cursor)
     except FileNotFoundError:
         if args.command == "list":
             return []
@@ -172,7 +171,7 @@ async def _execute(args: argparse.Namespace, config: AppConfig, config_path: Pat
         return 0
     if args.group == "run" and args.command == "start":
         try:
-            spec = TaskSpec.load(args.spec)
+            spec = RunSpec.load(args.spec)
         except OSError as error:
             raise SpecificationError("cannot read task specification") from error
         identity = args.request_id or uuid4()
@@ -213,6 +212,8 @@ async def _execute(args: argparse.Namespace, config: AppConfig, config_path: Pat
                 allow_input=args.input,
                 client=stream_client,
                 control=control,
+                task_selector=args.task,
+                request_id=args.request,
             )
         finally:
             for connection in (stream_client, control):
@@ -272,6 +273,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.group == "run" and args.command == "attach" and args.input and args.no_follow:
         parser.error("--input requires follow mode")
+    if args.group == "run" and args.command == "attach" and args.request and not args.input:
+        parser.error("--request requires --input")
     config_path: Path | None = getattr(args, "config", None)
     try:
         try:

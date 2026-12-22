@@ -1199,5 +1199,71 @@ python -m unittest discover -s tests -p test_run_validation.py -v
 python -m unittest discover -s tests -p test_pool.py -v
 ```
 
-Graph CLI presentation and offline rendering of these new records remain step 7;
+Graph CLI presentation and offline rendering are implemented in step 7 below;
 real concurrent-client acceptance remains step 8.
+
+## Phase 3 graph CLI observation and control (step 7)
+
+`run start --spec PATH` accepts both version-1 task files and version-2 graph
+files such as `examples/run-graph.json`. Relative repository paths resolve from
+the specification file. Graph start prints the durable run UUID after admission;
+it does not promise that a client has launched. Reuse `--request-id UUID` after
+an uncertain start reply. Another nonterminal run is rejected as busy before
+workspace allocation, even when its graph has unused session slots.
+
+```sh
+python -m ai_orchestrator run start --spec examples/run-graph.json
+python -m ai_orchestrator run list
+python -m ai_orchestrator run inspect RUN_UUID
+python -m ai_orchestrator run attach RUN_UUID --task TASK_KEY --after 0
+python -m ai_orchestrator run attach RUN_UUID --input --request REQUEST_UUID
+python -m ai_orchestrator run cancel RUN_UUID
+python -m ai_orchestrator supervisor status
+```
+
+List retains the versioned run record and adds task/session counts by state.
+Inspect includes stable task keys/dependencies, declared artifact bindings,
+readiness/wait reasons, reservations, handoff provenance, both kinds of request,
+integration checkpoints/conflicts/unapplied bundles, combined checks and private
+report references. Responses are bounded; `omitted` identifies collection tails
+removed to fit the presentation budget. Clarification answers remain private
+launch context and are excluded from inspection. Reports and transcripts remain private references.
+Offline list/inspect/replay open existing history read-only without migrations,
+service startup or replacement execution. Older Phase 2 history remains readable.
+
+Attach escapes terminal output and labels output spans with task/attempt/session
+UUIDs. `--task` accepts one exact task key or canonical UUID, rejecting foreign
+or ambiguous matches. It filters task events while retaining run-scoped events;
+replay still advances through global committed IDs. `--after` resumes after an
+event ID and `--no-follow` reads saved history only. Closing an observer, EOF
+during input, Ctrl-C, and SIGTERM detach without cancelling the run.
+
+Attachment is read-only unless `--input` is present. `--request UUID` requires
+`--input` and selects exactly one pending coordinator or live request, optionally
+restricted by `--task`. With multiple pending requests in the selected scope,
+input requires an unambiguous selector. A disconnected attachment releases only
+its own claims. Input is bounded to 4096 UTF-8 bytes and terminal echo is hidden;
+responses are never automatically retried. Coordinator acknowledgement means
+context was privately saved for dispatch; live acknowledgement means the supported
+adapter confirmed delivery. Never provide credentials through clarification.
+Codex exec live input remains unsupported.
+
+Status separates configured capacity, effective capacity, reservation counts,
+live processes, occupied slots, and cleanup/reconciliation holds. Waiting and
+cancelling attempts retain their slots through verified cleanup. Cancellation
+acknowledges fencing/cleanup requests separately from completion, including during
+integration and combined checks. Inspect accepted task evidence and aggregate run
+state separately: integration or combined checks can fail after tasks succeed.
+
+Exit codes remain: 0 for acknowledged commands/successful replay, 2 for invalid
+CLI/config/specification, 3 for unavailable service/history, 4 for rejected
+requests (including busy, unsupported input or ambiguous selectors), 5 for
+attachment observing failed/cancelled/interrupted aggregate completion, 130 for
+Ctrl-C and 143 for SIGTERM. Inspect/list return 0 even for failed runs; their JSON
+contains the outcome. No command retries work, resolves conflicts, merges into
+the source branch or clears an ownership hold.
+
+Automated CLI subprocess tests cover both specification versions, two waiting
+live tasks with a queued dependent, filtered ordered replay/reconnect, exact
+input selection and competing claims, pre-dispatch clarification, cancellation,
+and completed offline history. This adds no real-client concurrency evidence.

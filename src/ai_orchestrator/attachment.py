@@ -34,6 +34,11 @@ def outcome(snapshot: dict[str, object]) -> str:
 def present(event: Event, store: Store) -> None:
     payload = event.payload
     if isinstance(payload, OutputRecorded):
+        print(
+            f"[task={event.scope.task_id} attempt={event.scope.attempt_id} "
+            f"session={event.scope.session_id}]",
+            flush=True,
+        )
         expected = f"transcripts/{event.scope.session_id}/raw.bin"
         if event.scope.session_id is None or payload.path != expected:
             raise ProtocolError("transcript does not belong to this session")
@@ -125,20 +130,25 @@ async def read_response(prompt: str) -> str | None:
 
 
 async def answer(client: Client, store: Store, run_id: UUID, request_id: UUID) -> None:
-    request = store.inputs.get(request_id)
-    if (
-        request.owner.run_id != run_id
-        or request.status.value != "pending"
-        or not request.confirmed
-        or request.kind is InputKind.UNKNOWN
-    ):
-        raise ProtocolError("input is not a confirmed current request")
-    attempt = store.attempts.get(request.owner.attempt_id)
-    profile = store.profiles.get(attempt.profile_id)
-    try:
-        profile.capabilities.require(Capability.LIVE_INPUT)
-    except ValueError as error:
-        raise ProtocolError("live input is unsupported") from error
+    clarification = coordinator_request(store, request_id)
+    if clarification is not None:
+        if clarification["run_id"] != str(run_id) or clarification["resolved"]:
+            raise ProtocolError("clarification is not current for this run")
+    else:
+        request = store.inputs.get(request_id)
+        if (
+            request.owner.run_id != run_id
+            or request.status.value != "pending"
+            or not request.confirmed
+            or request.kind is InputKind.UNKNOWN
+        ):
+            raise ProtocolError("input is not a confirmed current request")
+        attempt = store.attempts.get(request.owner.attempt_id)
+        profile = store.profiles.get(attempt.profile_id)
+        try:
+            profile.capabilities.require(Capability.LIVE_INPUT)
+        except ValueError as error:
+            raise ProtocolError("live input is unsupported") from error
     params: dict[str, object] = {"run_id": str(run_id), "request_id": str(request_id)}
     response = await client.request("claim", params)
     if "error" in response:
@@ -152,13 +162,77 @@ async def answer(client: Client, store: Store, run_id: UUID, request_id: UUID) -
         response = await client.request("respond", {**params, "content": content})
         if "error" in response:
             raise ProtocolError("response rejected; delivery may be uncertain; do not resend")
-        print("Input delivery acknowledged.", file=sys.stderr, flush=True)
+        print(
+            "Clarification saved for task dispatch."
+            if clarification
+            else "Input delivery acknowledged.",
+            file=sys.stderr,
+            flush=True,
+        )
     finally:
         # Resolution may already have consumed the claim. Release never sends response bytes.
         try:
             await client.request("release", params)
         except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError):
             pass  # EOF also releases ownership; an uncertain response must never be resent.
+
+
+def coordinator_request(store: Store, request_id: UUID) -> dict[str, object] | None:
+    if not store.db.connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='coordinator_requests'"
+    ).fetchone():
+        return None
+    row = store.db.connection.execute(
+        "SELECT id,run_id,task_id,resolved FROM coordinator_requests WHERE id=?", (str(request_id),)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def select_task(store: Store, run_id: UUID, selector: str | None) -> UUID | None:
+    if selector is None:
+        return None
+    if not selector or len(selector.encode()) > 128:
+        raise ProtocolError("invalid task selector")
+    matches = {
+        UUID(row[0])
+        for row in store.db.connection.execute(
+            "SELECT id FROM tasks WHERE run_id=? AND id=?", (str(run_id), selector)
+        )
+    }
+    if store.db.connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='submitted_tasks'"
+    ).fetchone():
+        matches.update(
+            UUID(row[0])
+            for row in store.db.connection.execute(
+                "SELECT task_id FROM submitted_tasks WHERE run_id=? AND task_key=?",
+                (str(run_id), selector),
+            )
+        )
+    if len(matches) != 1:
+        raise ProtocolError("task selector is missing or ambiguous")
+    return matches.pop()
+
+
+def pending_requests(store: Store, run_id: UUID, task_id: UUID | None) -> list[UUID]:
+    result = [
+        request.id
+        for request in store.inputs.pending(run_id)
+        if task_id is None or request.owner.task_id == task_id
+    ]
+    if store.db.connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='coordinator_requests'"
+    ).fetchone():
+        result.extend(
+            UUID(row["id"])
+            for row in store.db.connection.execute(
+                "SELECT id,task_id FROM coordinator_requests "
+                "WHERE run_id=? AND resolved=0 ORDER BY created_at",
+                (str(run_id),),
+            )
+            if task_id is None or row["task_id"] == str(task_id)
+        )
+    return result
 
 
 async def attach(
@@ -170,11 +244,16 @@ async def attach(
     allow_input: bool,
     client: Client | None,
     control: Client | None,
+    task_selector: str | None = None,
+    request_id: UUID | None = None,
 ) -> int:
     with Database(state_dir, read_only=True) as database:
         store = Store(database)
         snapshot = inspect_run(store, run_id)
-        if allow_input:
+        task_id = select_task(store, run_id, task_selector)
+        if request_id is not None and request_id not in pending_requests(store, run_id, task_id):
+            raise ProtocolError("selected request is not pending for this run/task")
+        if allow_input and not snapshot.get("graph"):
             profiles = snapshot["profiles"]
             assert isinstance(profiles, list)
             if not profiles or any(
@@ -192,7 +271,8 @@ async def attach(
             for event in events:
                 if event.id > high_water:
                     break
-                present(event, store)
+                if task_id is None or event.scope.task_id in (None, task_id):
+                    present(event, store)
                 cursor = event.id
         if not follow or outcome(snapshot) in TERMINAL:
             return 5 if outcome(snapshot) in TERMINAL - {"succeeded"} else 0
@@ -207,14 +287,21 @@ async def attach(
         try:
             while True:
                 if allow_input and input_task is None:
-                    for request in store.inputs.pending(run_id):
-                        if request.id not in answered:
-                            assert control is not None
-                            input_task = asyncio.create_task(
-                                answer(control, store, run_id, request.id)
-                            )
-                            answered.add(request.id)
-                            break
+                    candidates = [
+                        identity
+                        for identity in pending_requests(store, run_id, task_id)
+                        if identity not in answered
+                        and (request_id is None or identity == request_id)
+                    ]
+                    if len(candidates) > 1:
+                        raise ProtocolError(
+                            "multiple requests are pending; select --task or --request"
+                        )
+                    if candidates:
+                        assert control is not None
+                        identity = candidates[0]
+                        input_task = asyncio.create_task(answer(control, store, run_id, identity))
+                        answered.add(identity)
                 if input_task is not None and input_task.done():
                     await input_task
                     input_task = None
@@ -234,7 +321,8 @@ async def attach(
                 event = Event.from_dict(result["event"])
                 if event.scope.run_id != run_id or event.id <= cursor:
                     raise ProtocolError("invalid subscription order or ownership")
-                present(event, store)
+                if task_id is None or event.scope.task_id in (None, task_id):
+                    present(event, store)
                 cursor = event.id
         finally:
             pending = [task for task in (waiting, input_task) if task is not None]
