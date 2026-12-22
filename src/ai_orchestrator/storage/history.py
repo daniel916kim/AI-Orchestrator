@@ -1,10 +1,50 @@
 """Bounded read snapshots shared by IPC inspection and offline presentation."""
 
 import json
+from dataclasses import asdict
 from uuid import UUID
 
 from .codec import encode
 from .repositories import Store
+
+
+def list_runs(store: Store, after: str = "") -> list[dict[str, object]]:
+    """Preserve legacy run records while adding bounded aggregate counts."""
+    page: list[dict[str, object]] = []
+    size = 0
+    for row in store.db.connection.execute(
+        "SELECT id,payload FROM runs WHERE id>? ORDER BY id LIMIT 64", (after,)
+    ):
+        item = json.loads(row["payload"])
+        item["counts"] = {
+            table: dict(
+                store.db.connection.execute(
+                    f"SELECT state,count(*) FROM {table} WHERE run_id=? GROUP BY state",
+                    (row["id"],),
+                ).fetchall()
+            )
+            for table in ("tasks", "sessions")
+        }
+        size += len(json.dumps(item, ensure_ascii=True).encode())
+        if size > 240 * 1024:
+            break
+        page.append(item)
+    return page
+
+
+def _bound_snapshot(result: dict[str, object]) -> None:
+    """Leave room for the IPC envelope; explicitly disclose omitted collection tails."""
+    omitted: dict[str, int] = {}
+    result["omitted"] = omitted
+    while len(json.dumps(result, ensure_ascii=True).encode()) > 240 * 1024:
+        collections = [
+            (key, value) for key, value in result.items() if isinstance(value, list) and value
+        ]
+        if not collections:
+            raise ValueError("history record exceeds presentation limit")
+        key, values = max(collections, key=lambda pair: len(json.dumps(pair[1], ensure_ascii=True)))
+        values.pop()
+        omitted[key] = omitted.get(key, 0) + 1
 
 
 def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
@@ -28,6 +68,70 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
                 "SELECT DISTINCT profile_id FROM attempts WHERE run_id=? LIMIT 64", (str(run_id),)
             )
         ]
+        tables = {
+            row[0]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        if "submitted_tasks" in tables:
+            result["graph"] = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT task_id,task_key,position,topological_position,specification "
+                    "FROM submitted_tasks "
+                    "WHERE run_id=? ORDER BY position LIMIT 64",
+                    (str(run_id),),
+                )
+            ]
+            graph = result["graph"]
+            assert isinstance(graph, list)
+            for task in graph:
+                definition = json.loads(task.pop("specification"))
+                task.update(
+                    {
+                        key: definition.get(key, [])
+                        for key in ("dependencies", "artifact_inputs", "artifact_paths", "checks")
+                    }
+                )
+            submission = connection.execute(
+                "SELECT specification_version,digest,base_commit,repository,source_dirty,"
+                "specification "
+                "FROM run_submissions WHERE run_id=?",
+                (str(run_id),),
+            ).fetchone()
+            result["submission"] = dict(submission) if submission else None
+            if submission:
+                metadata = result["submission"]
+                assert isinstance(metadata, dict)
+                result["combined_checks"] = json.loads(metadata.pop("specification")).get(
+                    "combined_checks", []
+                )
+        if "coordinators" in tables:
+            owner = connection.execute(
+                "SELECT owner_id FROM coordinators WHERE run_id=?", (str(run_id),)
+            ).fetchone()
+            if owner:
+                from ai_orchestrator.orchestration.coordinator import Coordinator
+
+                plan, aggregate, capacity = Coordinator(store, run_id, UUID(owner[0])).inspect()
+                result["scheduling"] = {
+                    "ready": list(map(str, plan.ready)),
+                    "dispatch": list(map(str, plan.dispatch)),
+                    "blocked": [
+                        {"task_id": str(r.task_id), "reason": r.reason} for r in plan.blocked
+                    ],
+                    "waiting": [
+                        {"task_id": str(r.task_id), "reason": r.reason} for r in plan.waiting
+                    ],
+                    "aggregate": asdict(aggregate),
+                    "capacity": asdict(capacity),
+                }
+            result["reservations"] = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM dispatch_reservations WHERE run_id=? ORDER BY rowid LIMIT 64",
+                    (str(run_id),),
+                )
+            ]
         result["cleanup"] = [
             store.events.list(run_id, after_id=row[0] - 1, limit=1)[0].to_dict()
             for row in connection.execute(
@@ -44,9 +148,78 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
                 (str(run_id),),
             )
         ]
+        # Table discovery preserves read-only access to unmigrated Phase 2 history.
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='coordinator_requests'"
+        ).fetchone():
+            result["coordinator_requests"] = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT id,run_id,task_id,question,claim_owner,claimed_at,resolved,"
+                    "created_at,resolved_at "
+                    "FROM coordinator_requests WHERE run_id=? ORDER BY created_at LIMIT 64",
+                    (str(run_id),),
+                )
+            ]
+            result["handoffs"] = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT id,task_id,attempt_id,artifact_id,path,size,sha256 "
+                    "FROM handoff_snapshots WHERE run_id=? ORDER BY rowid LIMIT 256",
+                    (str(run_id),),
+                )
+            ]
+            result["input_gates"] = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM task_gates WHERE run_id=? ORDER BY task_id LIMIT 64",
+                    (str(run_id),),
+                )
+            ]
+            result["handoff_deliveries"] = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT d.* FROM handoff_deliveries d JOIN dispatch_reservations r "
+                    "ON r.id=d.dispatch_id WHERE r.run_id=? ORDER BY d.rowid LIMIT 4096",
+                    (str(run_id),),
+                )
+            ]
+        if "run_validations" in tables:
+            for table in ("run_validations", "combined_check_results", "run_reports"):
+                result[table] = [
+                    dict(row)
+                    for row in connection.execute(
+                        f"SELECT * FROM {table} WHERE run_id=? ORDER BY rowid LIMIT 64",
+                        (str(run_id),),
+                    )
+                ]
+            checks = result["combined_check_results"]
+            assert isinstance(checks, list)
+            for check in checks:
+                for key in ("definition", "evidence"):
+                    check[key] = json.loads(check[key])
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE name='integrations'").fetchone():
+            for table in ("integrations", "integration_steps", "change_bundles"):
+                result[table] = [
+                    dict(row)
+                    for row in connection.execute(
+                        f"SELECT * FROM {table} WHERE run_id=? ORDER BY rowid LIMIT 64",
+                        (str(run_id),),
+                    )
+                ]
+            result["unapplied_bundles"] = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT b.* FROM change_bundles b WHERE b.run_id=? AND NOT EXISTS "
+                    "(SELECT 1 FROM integration_steps s WHERE s.attempt_id=b.attempt_id "
+                    "AND s.state='applied') ORDER BY b.rowid LIMIT 64",
+                    (str(run_id),),
+                )
+            ]
         result["last_event_id"] = connection.execute(
             "SELECT coalesce(max(id),0) FROM events WHERE run_id=?", (str(run_id),)
         ).fetchone()[0]
+        _bound_snapshot(result)
         return result
     finally:
         connection.execute("RELEASE SAVEPOINT history_snapshot")

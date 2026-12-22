@@ -38,4 +38,17 @@ local image/version, explicit Docker socket and client-managed login volume.
 Container attempts use self-contained Git checkouts; native attempts use linked
 worktrees. Native macOS Codex tool cleanup remains UNKNOWN and blocked by the
 default cleanup requirement. Codex exec live input and resume remain unsupported.
-Concurrency, dependency scheduling, integration and automatic recovery are future work.
+Phase 3 graph submission, scheduling, concurrent sessions, verified artifact
+handoffs, serialized integration, combined checks and durable reports are
+implemented with deterministic fake-client tests. Submit version-1 tasks or
+version-2 graphs with `run start --spec PATH`. Graph start acknowledges durable
+admission; inspect/attach show subsequent launch and validation progress.
+Use `run attach RUN_ID --task KEY` to filter events, and
+`--input --request REQUEST_UUID` to answer an exact supported request.
+Phase 3 real acceptance passed on 2026-12-21 for the registered container image
+on macOS 26.3 arm64: overlapping sessions, live reconnect, verified dependent
+artifacts, combined validation, conflict reporting and two-session cancellation.
+Source branches, index entries and dirty files were preserved. See
+[the exact evidence and opt-in procedure](docs/CLI_ACCEPTANCE.md#phase-3-opt-in-graph-acceptance).
+See [graph CLI usage](DEVELOPMENT.md#phase-3-graph-cli-observation-and-control-step-7).
+Automatic recovery remains future work.

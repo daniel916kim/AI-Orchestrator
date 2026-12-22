@@ -22,7 +22,14 @@ Typed domain records, lifecycle/acceptance rules, normalized event schemas,
 execution/adapter protocols, configuration, and SQLite storage are implemented.
 The shared POSIX PTY transport and owned-process helpers are also implemented;
 the spike console and integrated fixture checks use that same implementation.
-The detached supervisor is implemented; dependency scheduling remains future work.
+The detached supervisor, graph scheduling and reservation-driven pool are implemented.
+Verified artifact handoffs, complete change bundles and serial integration in a
+private run-owned repository, combined validation and durable reports are
+implemented. Graph CLI submission, inspection, filtered replay and exact request
+selection use the same supervisor and read-only history snapshots. Phase 3 real
+concurrent/dependent execution, reconnect, combined validation, conflict reporting
+and two-session cancellation passed on 2026-12-21 for the registered container
+image on macOS 26.3 arm64. See [the exact evidence](CLI_ACCEPTANCE.md#verified-phase-3-production-results-2026-12-21).
 The development harness still cancels its client when it closes; background
 execution and reconnect use the supervisor service.
 
@@ -59,8 +66,8 @@ the backend requires process exit while the separate result validator verifies
 artifacts/checks. See [stream interpretation](../DEVELOPMENT.md#codex-exec-stream-adapter).
 
 `orchestration/backend.py` now connects those contracts through one dedicated
-PTY/adapter/SQLite owner thread per execution, with one active execution admitted
-at a time. It persists lifecycle changes before event replay, accounts for active
+PTY/adapter/SQLite owner thread per execution. Version-2 graphs use a bounded
+session pool (default two) within one admitted run; version-1 behavior is retained. It persists lifecycle changes before event replay, accounts for active
 time, handles acknowledged input delivery, and separates cancellation requests
 from verified cleanup. Event consumers replay bounded pages from SQLite without
 per-subscriber output queues. Unknown cleanup or missing finalization evidence
@@ -112,8 +119,15 @@ historical native evidence and version-specific details.
 Step 8 has a [real acceptance procedure](CLI_ACCEPTANCE.md), private disposable
 fixtures, and a production-CLI rejection audit. Real coding/detach/cancellation
 acceptance passed for the registered Linux container profile on the tested macOS
-host. Phase 2 is complete for that configuration; Phase 3 concurrency and
-integration are the next implementation work. Exact prepared invocation
+host. Phase 2 is complete for that configuration. Phase 3 steps 1–7 add graph
+admission, scheduling, concurrent backend ownership, verified handoffs and serial
+integration with durable application intents and verified checkpoints.
+Fake-backed tests cover session isolation, deadlines, cancellation, replay,
+change capture, conflicts, interrupted integration, combined validation and graph
+CLI control. Phase 3 step 8 adds explicit opt-in fixture preparation/production CLI
+execution and retained real acceptance evidence for the registered configuration.
+Higher capacities and other host/image configurations require separate acceptance. See
+[graph CLI scope](../DEVELOPMENT.md#phase-3-graph-cli-observation-and-control-step-7). Exact prepared invocation
 metadata is retained privately before spawn and must be correlated with durable
 launch evidence; preparation does not imply submission or acceptance.
 

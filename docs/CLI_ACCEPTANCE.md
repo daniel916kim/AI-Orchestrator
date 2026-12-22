@@ -1,4 +1,4 @@
-# Phase 2 production-CLI acceptance
+# Production CLI acceptance (Phases 2 and 3)
 
 Phase 2 real acceptance passed on 2026-12-20 for the registered Linux Codex
 container image on the tested macOS host. The results below cover the production
@@ -258,3 +258,173 @@ Regression validation: all 227 tests passed with native checker and real control
 container checks enabled. Ruff lint/format, strict mypy, dependency consistency,
 CLI help/version and `git diff --check` also passed. Automated tests submitted no
 model tasks. The retained full-suite log is `full-checks.log` in the evidence root.
+
+## Phase 3 step 7 automated CLI scope
+
+Graph CLI submission, inspection, filtered attachment, exact request selection,
+run cancellation and supervisor capacity reporting are implemented. Subprocess
+fixtures exercise two live tasks plus a queued dependent, competing input claims,
+pre-dispatch clarification, ordered replay, cancellation during execution and
+integration, and offline report inspection. See
+[graph commands and exit behavior](../DEVELOPMENT.md#phase-3-graph-cli-observation-and-control-step-7).
+These deterministic fake-client results add no real Codex capability evidence.
+Step 8 subsequently proved these real-client gates for the registered configuration;
+see [the Phase 3 results](#verified-phase-3-production-results-2026-12-21).
+
+## Phase 3 opt-in graph acceptance
+
+The fixture preparer and driver exercise the production CLI, supervisor, pool,
+backend, handoffs, integration and check runner. They require the registered
+container profile, an already installed image, an explicit local Docker socket,
+and an existing client-managed login volume. They neither install tools nor copy
+login material. Checks use the supported macOS read-only/no-fork runner; a Linux
+guest does not establish support for a Linux host check runner.
+
+From an activated development environment, choose a fresh, short absolute path
+outside all Git worktrees. The configuration must select the registered container
+profile; [the example](../examples/orchestrator-container.toml) documents its fields.
+Set its `credential_volume` to your existing client login volume when required.
+
+```sh
+umask 077
+python -m scripts.prepare_graph_acceptance \
+  --config /private/path/registered-container.toml \
+  --output-dir /private/tmp/ao-phase3
+python -m scripts.run_graph_acceptance \
+  --case-dir /private/tmp/ao-phase3/concurrent --run-real-clients
+python -m scripts.run_graph_acceptance \
+  --case-dir /private/tmp/ao-phase3/conflict --run-real-clients
+python -m scripts.run_graph_acceptance \
+  --case-dir /private/tmp/ao-phase3/cancellation --run-real-clients
+```
+
+Preparation launches no AI client, creates no supervisor, and reports only
+`prepared_only`, with every case `not_run`. Each case has a fresh source repository,
+state/configuration, graph, request UUID, token and preservation baseline. The
+concurrent and cancellation sources contain deliberate staged, unstaged and
+untracked changes; the conflict source is clean. Every graph requires confirmed
+forced cleanup, two sessions, 180 active seconds per task and a 2 MiB transcript
+cap. Exact artifact contents and ten-second checks are declared before admission.
+
+`--run-real-clients` is required to submit model tasks. The driver refuses existing
+state or a previously started case. Exit 0 means that individual case passed;
+exit 1 means failed or inconclusive evidence. Each case retains
+`phase3_complete: false`: no individual case certifies the whole phase. Retain
+failures and prepare fresh state for another execution. An ambiguous start keeps
+its original request UUID; the driver requests supervisor shutdown rather than
+resubmitting. A refused shutdown/uncertain cleanup remains a blocked gate. Do not
+signal journal PIDs, adopt scopes or clear ownership holds.
+
+The driver performs these observations:
+
+1. Both producers synchronously run a bounded identity/heartbeat tool in a separate
+   process session. It observes two distinct attempts, PTYs, Codex sessions,
+   workspaces and full container IDs, then inspects both containers in one engine
+   response while both are running. Configured capacity and mixed logs are
+   insufficient proof. Tool timestamps remain in the guest clock domain.
+2. During the concurrent case, it closes an owned observer with Ctrl-C, reconnects
+   from its last durable event ID, and verifies unchanged live identities and
+   supervisor instance. Replay IDs must increase and subsequent progress must be
+   observed. The submitting CLI has already exited after durable admission.
+3. Producers make disjoint `left.py`/`right.py` edits and exact `19\n`/`23\n` text
+   outputs. A consumer receives only the two declared copies under
+   `.ai-orchestrator-inputs/`, producing `19 + 23 = 42\ncafé\n`. Acceptance and
+   snapshot events must precede its launch; copied bytes must match snapshot
+   digests. All attempts begin at the recorded source commit, including the
+   consumer. Dependencies never inherit source edits.
+4. Integration applies left, right, then summary serially. Combined checks verify
+   both edits and the Unicode result against the exact final commit/tree. The
+   report and all accepted attempts, artifacts, bundles and checkpoints remain
+   available for review in private state. No merge, push or deployment occurs.
+5. The conflict case accepts two different edits of `shared.txt`, preserves both
+   task results, stops integration on conflict, inventories unapplied bundles and
+   skips combined checks with the reason. Aggregate success is forbidden.
+6. Cancellation waits for both live tool handshakes, cancels the whole graph and
+   requires terminal cancellation within twelve seconds, before tool self-expiry.
+   Per-attempt cleanup must confirm local group absence, closed descriptors and
+   removed tool containers. An unrelated live control must survive. Dedicated
+   supervisors must stop and remove their sockets. Source snapshots compare HEAD,
+   branch, index entries, staged/working diffs and every fixture file's bytes.
+
+Retained `overlap-containers.json`, invocation records, raw/display transcripts,
+CLI captures, final inspection, SQLite events, report hashes and source baselines
+are sensitive evidence outside Git. `--verify-only` audits retained final evidence
+without starting execution and writes a separate `verification.json`; it never
+relabels or replaces an earlier `result.json`. Missing evidence remains a failure.
+The deterministic uncertain-cleanup gate is separately exercised by
+`PoolTests.test_uncertain_cleanup_blocks_ready_task_with_a_free_slot` and
+lost-owner tests in the full suite. Those fixtures establish refusal behavior,
+not additional real Codex capabilities.
+
+## Verified Phase 3 production results, 2026-12-21
+
+Real acceptance passed for the same registered image
+`sha256:7f96df7a00fe7258f919fe345cf880fc52160271ebf0d8c69e9923b56482184f`,
+`codex-cli 0.179.0-alpha.5.1`, macOS 26.3 arm64, Python 3.12.13 and local Docker
+Linux engine 29.9.2 with cgroup v2. Invocation remained 24×80, TERM=dumb,
+workspace-write/on-request, one fresh ephemeral session per attempt and no
+subagents. No required cleanup guarantee or permission policy was lowered.
+
+| Case | Private evidence directory | Durable run ID | Result |
+|---|---|---|---|
+| Concurrent producers, live reconnect, artifact consumer, combined checks | `/private/tmp/ao-p3b-20261221/concurrent/` | `93c9ab23-e070-4b19-b213-5ee5626c0270` | Succeeded |
+| Conflicting edits | `/private/tmp/ao-p3-20261221/conflict/` | `f64ce071-9da8-4f65-99c8-fc448f1068eb` | Both tasks succeeded; integration conflicted; run failed |
+| Two-session cancellation | `/private/tmp/ao-p3-20261221/cancellation/` | `4e221d43-1e07-4719-a1b0-ccb607f696bb` | Cancelled; all cleanup confirmed |
+
+The concurrent graph identity is
+`8e701fc48e2d856c97a495363cfb46f4681d9aa06d48c8f13f6b20b9966a19ca`,
+base `3ca3f6a6b3e593c71b97780fff8e07caca39f33a`. The two live PTYs
+`c844c6ef-9965-4a87-ae01-99c73fdff02a` and
+`025db7ca-a2cb-43e9-8e26-cf611dcb72bf` retained their respective attempts,
+Codex sessions and full container identities across reconnect. Supervisor
+`30b29c09-d9ac-4a40-873d-1e2c3f877bcb` stayed unchanged. Attachment detached
+after event 62 and replayed 63 through 207 with no repeated/out-of-order IDs.
+
+Right acceptance/snapshots were events 100/103–104; left acceptance/snapshots
+were 125/128–129. Consumer dispatch was event 135. Its two copies matched the
+three-byte producer snapshot digests; the final Unicode artifact was nineteen
+bytes. Integration followed specification order even though right finished first:
+`9f114b5994eb66d0150cb68b96270608bbade6f3`,
+`01dbdf01724a949f1e2a3ee76c78a841ac5ca146`, then
+`4b8caeccfeb85f4a238812c9a511cde2b470c6b4`. The combined check passed with
+exit 0 against that last checkpoint and tree
+`a5e478f356d7ad83c73612686fbaf286452a0699`.
+
+Conflict graph identity
+`310ed70add8c250d6e569a465828b1b563e6b3b84b7527d5f9750ea26bef577e`
+and cancellation identity
+`490c2d2ee502e3ec68bd9d84bd05ee94f8df185e1e0b997b4058ba92c134533a`
+used base `c9ad6a4032f074050efe184701609f50aedf1a86`. Conflict preserved the
+left checkpoint `438c43fca0b60190594f6267399dd25541c55a93`, the unmerged
+`shared.txt` evidence and the unapplied right bundle. Both accepted task results
+remain reviewable and the required combined check records `integration_conflicted`.
+Cancellation completed in approximately 0.93 seconds, with almost sixty seconds
+remaining on both tools at observation. Both containers were removed, local
+client/anchor groups reaped and descriptors closed; the unrelated control survived.
+Every source baseline was preserved, including the dirty concurrent/cancellation
+sources. All dedicated supervisors stopped and removed their sockets.
+
+Two acceptance-driver defects were retained accurately. The first concurrent run
+`0b992300-3d77-4b4a-b7c0-bea51547fa94` stopped after a duplicate capture filename;
+it was cancelled/cleaned and remains failed. The conflict driver completed its
+real graph but misresolved a state-relative report path. Its original driver result
+remains failed; a separate offline `verification.json` confirms the retained real
+conflict evidence after correcting the verifier. No model task was resumed or
+rerun for that audit. These were capture/verifier fixes; production code and the
+registered capability matrix were unchanged.
+
+These results close Phase 3 for this configuration. Higher session limits,
+native macOS Codex tool cleanup, live Codex input, resume, alternate images/hosts,
+Linux host checks and automatic reconciliation remain unverified or deferred.
+Phase 4 begins with the second client adapter; Phase 5 recovery/export/cleanup
+work remains open. Evidence under `/private/tmp` is retained only until OS cleanup.
+
+Final regression validation passed all 333 tests with native macOS checker and
+controlled container checks enabled, with no skips or model submissions. This
+includes the deterministic uncertain-cleanup/lost-ownership refusal cases. Ruff
+lint/format, strict mypy for application and application/tests/scripts, dependency
+consistency, CLI help/version and `git diff --check` passed. The retained log is
+`/private/tmp/ao-p3-20261221/final-full-checks.log`; `acceptance-summary.json`
+records scoped closure and `evidence-sha256.json` hashes the retained evidence
+across both roots. A final engine query found no remaining orchestrator-owned
+containers.

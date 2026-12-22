@@ -28,9 +28,9 @@ a timed-out start may still execute and must be retried with the original ID.
 
 | Method | Exact parameters | Result |
 |---|---|---|
-| `status` | `{}` | Service instance/config digest, effective capacity 1, active/reconciliation/stopping flags |
-| `start` | `{"spec": TASK_SPEC}` | Durable `run_id` and `attempt_id`; no queue |
-| `list` | `{"after": ""}` or last run UUID | At most 64 run records, additionally bounded by frame size; ordered by UUID |
+| `status` | `{}` | Service instance/config digest, configured/effective capacity, reservation state counts, live/occupied sessions and cleanup/reconciliation/stopping flags |
+| `start` | `{"spec": TASK_SPEC}` | Version 1: launched `run_id`/`attempt_id`; version 2: durable graph admission |
+| `list` | `{"after": ""}` or last run UUID | At most 64 run records with `counts.tasks`/`counts.sessions` by state, additionally bounded by frame size; ordered by UUID |
 | `inspect` | `{"run_id": UUID}` | Run plus bounded task, attempt, session, artifact, and input records |
 | `subscribe` | `{"run_id": UUID, "after": EVENT_ID}` | Subscription acknowledgement, then one committed event per response frame |
 | `claim` | `{"run_id": UUID, "request_id": UUID}` | Acknowledgement; input owner belongs to this connection |
@@ -39,16 +39,36 @@ a timed-out start may still execute and must be retried with the original ID.
 | `cancel` | `{"run_id": UUID}` | Cancellation acknowledged separately from cleanup confirmation |
 | `stop` | `{}` | Shutdown requested; cleanup must complete before service exit |
 
-Task specs use the existing versioned task schema, with a 128 KiB encoded limit.
+Task/run specs use version 1 or 2, with a 128 KiB encoded limit.
+Version-2 `start` returns `run_id`, `admitted: true`, `launched: false`;
+this acknowledges admission and does not assert a launch. Tasks within that run
+queue under its session limit (default two). Another nonterminal run returns
+`busy` before workspace allocation. The CLI accepts both specification versions.
 Resolve repository paths before sending; relative paths use the service's config
 base directory. List/inspect use the existing versioned persisted record format.
 Inspect also includes profiles, latest cleanup events, validation event/report
 references, and `last_event_id` from the same committed snapshot.
+Graph inspection adds stable task keys, declared dependencies/bindings/checks,
+readiness and wait reasons, capacity, dispatch reservations, handoff snapshots and
+deliveries, coordinator requests, integration steps/unapplied bundles, combined
+check definitions/evidence and digest-bound report references. Private clarification
+answers and answer paths are excluded; answers remain private launch context.
+These are additive result fields under IPC envelope version 1; unsupported envelope
+versions and unknown parameters still fail. `capacity` remains the effective limit
+alias: it reports the admitted graph limit when a coordinator is present, otherwise
+the legacy single-session limit.
+`configured_capacity` reports the configuration default. `occupied_sessions` includes
+preparation reservations and cleanup waits; `live_sessions` counts persisted starting
+or running processes, including clients whose attempts are waiting for input.
 For list pagination, supply the last returned `record.id` as `after`; an empty
-page ends pagination. Inspect collections currently cap at 64 records; Phase 2
-accepts one task/attempt per run. Raw transcripts and reports remain private file
+page ends pagination. Inspect collections currently cap at 64 records; graph admission bounds tasks
+to that limit and dispatch creates at most one attempt per task. Raw transcripts and reports remain private file
 references. Output events identify committed transcript offsets, not terminal
 commands to execute. Consumers must escape displayed terminal content.
+List/inspect presentation budgets are 240 KiB, leaving room for the IPC envelope.
+If inspection needs further reduction, `omitted` records how many trailing entries
+were removed from each collection. Saved reports/transcripts remain available by
+private reference; offline inspection uses the same bounds without migrations.
 
 Subscribe cursors are nonnegative integers (zero replays all). Frames carry
 `result.event` in the existing event schema. Every subsequent query selects
@@ -68,6 +88,15 @@ input capability and current ownership of the run/attempt. Another connection
 cannot respond or release them. EOF releases a pending claim after any in-flight
 delivery has resolved; uncertain delivery is never resent. Unknown requests and
 unsupported Codex exec input cannot write to the PTY.
+The same exact `run_id`/`request_id` selectors route coordinator clarification:
+these requests have task ownership without an attempt, and acknowledgement means
+private context was saved for dispatch. Live acknowledgement still means confirmed
+adapter delivery. EOF releases only claims held by that connection. The CLI uses
+`--task KEY_OR_UUID` for local event/input filtering and `--request UUID` to select
+one pending request. Foreign, stale, mismatched and ambiguous selectors fail before
+reading a response. With multiple pending requests, unselected `--input` is rejected.
+Task-filtered attachments still consume the globally ordered stream and retain
+run-scoped events, so terminal state and cancellation remain visible.
 
 Cancellation/stop acknowledgement does not imply verified cleanup or task success.
 Observe persisted lifecycle, cleanup, and validation events. A graceful stop
@@ -77,3 +106,27 @@ available, and new execution is blocked. Restart never adopts persisted PIDs or
 replaces nonterminal work. Full reconciliation remains future work.
 The [CLI](../DEVELOPMENT.md#run-commands-and-controlled-attachment) exposes these
 operations and uses the same read-only history snapshot for offline inspection.
+
+## Production graph acceptance
+
+The [Phase 3 procedure](CLI_ACCEPTANCE.md#phase-3-opt-in-graph-acceptance) proves
+concurrent real sessions and live replay through this IPC, including identical
+supervisor/attempt/session/container ownership after an observer disconnect.
+Start still acknowledges durable admission. Dependencies wait for accepted results
+and verified snapshots; every attempt starts at the same recorded source commit.
+Only declared artifacts are copied to reserved consumer input paths.
+
+The effective limit includes preparation, running/input-waiting clients,
+cancellation and unconfirmed cleanup. An uncertain cleanup observation blocks all
+fresh launches even when another slot is free. Real acceptance verifies capacity
+two; larger configured limits are not advertised as tested. Coordinator context
+and live responses remain bounded to 4096 UTF-8 bytes with exact request ownership;
+Codex exec live input/resume remain unsupported.
+
+For review, inspect `integrations`, `integration_steps`, `unapplied_bundles`,
+`combined_check_results` and `run_reports`. Report paths are relative to private
+state; integration workspace paths identify separate run-owned repositories.
+Accepted tasks may coexist with failed aggregate integration/checks. Inspection
+and offline replay never resolve a conflict, retry work or clear ownership holds.
+A cancellation acknowledgement is followed by independent cleanup evidence for
+every attempt; the two-session production case verified that distinction.

@@ -32,6 +32,7 @@ class ExecutionRequest:
     client_version: str
     required_capabilities: tuple[Capability, ...] = (Capability.COMPLETION,)
     continuation_id: str | None = None
+    dispatch_id: UUID | None = None
 
     def __post_init__(self) -> None:
         for value, kind in (
@@ -55,12 +56,14 @@ class ExecutionRequest:
         ):
             raise ValueError("execution records have mismatched ownership or criteria")
         if (
-            self.task.state is not TaskState.READY
+            self.task.state is not (TaskState.RUNNING if self.dispatch_id else TaskState.READY)
             or self.attempt.state is not AttemptState.PENDING
             or self.attempt.submission is not SubmissionState.NOT_SUBMITTED
             or self.session.state is not ProcessState.CREATED
         ):
             raise ValueError("start requires a ready task and fresh attempt/session")
+        if self.dispatch_id is not None:
+            v.identifier(self.dispatch_id, "dispatch id")
         self.profile.require_version(self.client_version)
         v.unique_tuple(self.required_capabilities, Capability, "required_capabilities")
         self.profile.capabilities.require(*self.required_capabilities)

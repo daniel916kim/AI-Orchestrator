@@ -319,6 +319,25 @@ class TaskRepository(Records[Task]):
                     EventScope(task.run_id, task.id), Diagnostic("task_created", "Task created"), at
                 )
 
+    def bind_brief(self, previous: Task, brief: str, *, at: datetime) -> Task:
+        """Bind controller context once, before allocating the reserved attempt."""
+        with self.db.transaction():
+            if (
+                previous.state is not TaskState.RUNNING
+                or self.db.connection.execute(
+                    "SELECT 1 FROM attempts WHERE task_id=?", (str(previous.id),)
+                ).fetchone()
+            ):
+                raise ValueError("brief binding requires a reserved task without attempts")
+            current = replace(previous, brief=brief)
+            self._replace(previous, current)
+            self._event(
+                EventScope(current.run_id, current.id),
+                Diagnostic("task_brief_bound", "Controller brief prepared"),
+                at,
+            )
+            return current
+
     def transition(self, previous: Task, target: TaskState, *, at: datetime) -> Task:
         return self._save(previous, previous.transition(target), at)
 

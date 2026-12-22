@@ -869,3 +869,449 @@ python -m pip wheel --no-deps --wheel-dir dist .
 The build backend and its dependencies are installed into a temporary isolated
 environment automatically. Keep `.venv/`, `dist/`, and generated runtime files
 out of Git. No `.env` file or provider API credentials are needed.
+
+## Phase 3 graph admission (step 1)
+
+`orchestration.submission.RunSpec` reads version-2 graph specifications; see
+[the graph example](examples/run-graph.json). This step provides a library admission
+boundary. The production CLI/supervisor still use the version-1 execution path;
+graph execution, handoffs and integration are subsequent steps. Loading
+or admitting a graph does not launch clients or checks, deliver files, or prepare
+workspaces. An admitted graph remains pending until explicitly driven through the library coordinator.
+
+A version-2 document declares `goal`, `repository`, `base_revision`,
+`client_profile`, and an ordered `tasks` array. Optional `requirements` and `limits`
+supply execution defaults; limits also accept `max_sessions`. Optional
+`combined_checks` use the same named check format as task checks. Each task has a
+local `key`, `brief`, and nonempty `artifact_paths`; it may declare `dependencies`,
+`artifact_inputs`, `artifact_rules`, `checks`, and overrides for `client_profile`,
+`requirements`, and the active-time/transcript limits. Missing task override fields
+inherit run defaults. The existing capability gates apply to every effective task
+profile, including the default forced-cleanup requirement.
+
+Every task starts at the same recorded run commit. `source_mode` may only be
+`run_base` (also its default). Dependencies impose ordering and supply explicitly
+bound artifacts; they never inherit predecessor source edits. A binding contains
+`dependency` (a declared local task key), `artifact` (an exact declared producer
+output path), and `input_path` (a distinct file below `.ai-orchestrator-inputs/`).
+Outputs cannot occupy that reserved input area. Paths cannot overlap, including
+case-folded matches and ancestor/descendant collisions. Existing Git/application
+reserved paths remain forbidden. References to other runs, unknown fields,
+undeclared outputs, duplicate edges/keys, missing dependencies and cycles fail
+validation.
+
+Version-2 limits are 64 tasks, 256 dependency edges, 64 artifacts/checks/inputs per task,
+64 combined checks, 64 ASCII characters per task key, 32 KiB per string and
+128 KiB for both the incoming and normalized document. Bounds apply to file and
+mapping input. JSON files must be regular, nonsymlink UTF-8 files without duplicate
+keys. Version-1 documents retain their existing parser and execution behavior;
+`RunSpec` can also represent them as a single `task` node with their original
+normalized mapping and fingerprint.
+
+For programmatic admission, call
+`admit_submission(spec, config, store, request_id=uuid)` under the service's
+admission/cleanup fence. It validates profiles and resolves the requested base
+once, then commits the run, pending tasks, dependency edges, effective task specs,
+specification order, topological order, resolved source commit and start response
+in one transaction. It returns `AdmittedSubmission`, with no attempt/session/
+workspace allocation. A repeated UUID with the same normalized spec returns the
+stored run without resolving a moving ref again; changed content is rejected.
+Another nonterminal run or unfinished start reservation blocks admission. An
+admission response explicitly records `admitted: true` and `launched: false`.
+
+Forward migration 003 adds versioned `run_submissions` and ordered
+`submitted_tasks`, reusing existing domain records, `task_dependencies` and
+`start_requests`. Migrations 001/002 and existing serialized domain/events remain
+unchanged. Read-only history accepts Phase 2 databases without migrating them;
+writable opening migrates transactionally. Dispatch reservations and later
+handoff/integration/request records belong to the steps introducing those actions.
+
+Run the graph admission tests with:
+
+```sh
+python -m unittest discover -s tests -p test_graph_submission.py -v
+```
+
+## Phase 3 scheduling policy and reservations (step 2)
+
+`orchestration.scheduler` is a pure policy module: `schedule` takes immutable
+`TaskSnapshot` values in the admitted graph's stable topological order and a
+`Capacity`, then returns ready/selected tasks and explicit wait/block reasons.
+Dependencies require a matching accepted `Attempt`, task success and confirmed
+cleanup. Handoff availability and pre-dispatch clarification are independent
+readiness gates. Client turns, process exit and early artifacts cannot establish
+acceptance. Failed/cancelled/interrupted/blocked predecessors block descendants;
+independent branches remain eligible. There are no automatic retries.
+
+`aggregate` derives a run state and phase separately from task outcomes. It
+requires all tasks accepted, integration succeeded, combined checks passed and
+confirmed cleanup for success. Empty queues can mean pending evidence, input,
+validation or blocked dependencies. Cancellation and interrupted ownership remain
+visible alongside cleanup holds. Integration/check stage evidence is supplied by
+the caller; durable integration and final report publication arrive in steps 5–6.
+
+`orchestration.coordinator.Coordinator(store, run_id, owner_id)` drives an admitted
+graph without executing processes. Call `initialize(at=...)` once with a live
+supervisor owner UUID, then `reserve_ready(at=...)`. Each returned `Dispatch` has
+unique dispatch/attempt/session/workspace IDs committed with task state and events
+before it is returned. Preparation must use those IDs outside the transaction.
+Repeated wakeups return only new reservations, including after a lost reply.
+Reservation history is evidence, never a launch queue to replay after a crash.
+A different owner is refused; `lose_ownership` permanently fences fresh work
+pending future reconciliation support. Public mutation calls reject outer
+transactions so callers cannot publish uncommitted reservations.
+
+The run's session limit defaults to two through graph admission. Preparation,
+validation and Git work have separate bounds (defaults two, one and one).
+`prepared` releases preparation capacity while preserving the session slot;
+`observe_session` records a live wait or cleanup stage. Confirmed input waits use
+the existing `ActiveClock` to pause active time and retain their session slot.
+`finish` records preparation/execution failure and cleanup; only verified cleanup
+releases a slot. It does not accept task results. Validation continues to use the
+existing attempt/task acceptance repositories. `reserve_work`/`finish_work` bound
+validation and Git workers, including uncertain worker cleanup. Any uncertain
+cleanup or interrupted ownership blocks all new work across the supervisor;
+Phase 2 cleanup evidence remains part of this fence.
+
+`set_gates` is a trusted coordinator evidence hook for undispatched tasks. Tasks
+with declared artifact inputs start with handoffs unavailable. Actual immutable
+handoff snapshots and clarification routing arrive in step 4. `cancel` durably
+fences dispatch and cancels task states before returning live reservations for
+the caller to cancel; acknowledgement does not assert process or worker cleanup.
+Late preparation/session callbacks cannot revive cancelled work. Existing owned
+handles remain the caller's responsibility until cleanup is verified.
+
+Migration 004 adds versioned coordinator ownership and unique per-task dispatch
+reservations, input gates, and bounded worker leases. It preserves earlier
+migrations and history. The original step-2 library boundary launches no clients;
+step 3 below connects it to the production supervisor/backend. No real concurrent-client
+capability is claimed by these library tests.
+
+```sh
+python -m unittest discover -s tests -p test_scheduler.py -v
+python -m unittest discover -s tests -p test_coordinator.py -v
+```
+
+
+## Phase 3 backend and supervisor pool (step 3)
+
+`Supervisor` accepts version-2 `RunSpec` values through the existing bounded IPC
+`start` method. It returns the durable admission response (`run_id`,
+`admitted: true`, `launched: false`), independently of workspace preparation or
+client launch. One nonterminal run is admitted at a time, including a graph
+waiting for handoff or integration evidence. Version-1 launch acknowledgements
+and completion behavior remain unchanged. CLI graph parsing/presentation is
+still scheduled for step 7; use the library/IPC boundary for this increment.
+
+`orchestration.pool.RunPool` consumes only newly committed reservations. Each
+attempt has a unique session, workspace, branch, transcript and container scope.
+All workspaces use the admitted full source commit, even if the source branch
+moves before another task dispatches. Dependency edits are never inherited.
+Private controller metadata binds the focused brief before attempt creation.
+Every preparation repeats the registered profile/policy checks.
+
+The backend keeps attempt-keyed execution handles, with one thread-local SQLite
+connection, adapter and transport per live execution. A graph launch requires
+its dispatch identity and current coordinator owner. Existing unowned sessions,
+unconfirmed cleanup and unfinished validation outside owned work block launch.
+Per-task active-time and transcript overrides remain independent. Confirmed live
+input waits pause their owner's active clock while retaining capacity.
+
+The pool uses the admitted session limit (default two), two preparation
+reservations, one Git worker and one validation worker. Preparation and validation
+Git operations serialize; blocking Git/check operations execute outside the
+service event loop and write transactions. Validation accepts only its task and
+attempt while graph run finalization stays with the coordinator. Output remains
+bounded per session and subscriber; event cursors replay globally ordered,
+committed observations with attempt/session provenance.
+
+Whole-run cancellation commits the dispatch fence before acknowledging IPC,
+then cancels every owned client and validation worker. Preparation is joined and
+its late result cannot launch. Shutdown waits for all owned work and refuses
+unconfirmed cleanup. Restart observes unresolved runs, reservations and work
+leases as reconciliation holds; it never replays a saved launch or adopts a PID.
+Live input selection uses the request's exact attempt owner.
+
+Artifact-bound consumers remain unavailable until step 4 supplies verified
+handoffs. All accepted tasks leave a graph in `running` at the `integration`
+stage until steps 5–6 provide integration and combined validation. A settled
+failed/interrupted/cancelled graph can finalize after confirmed cleanup.
+The new deterministic fake-client tests establish pool behavior, not new Codex
+or host compatibility. Real concurrent container acceptance remains step 8.
+
+```sh
+python -m unittest discover -s tests -p test_pool.py -v
+python -m unittest discover -s tests -p test_supervisor.py -v
+```
+
+## Phase 3 verified handoffs and clarification (step 4)
+
+Graph execution now snapshots declared artifact files after independent acceptance
+and confirmed execution/check cleanup. `orchestration/handoffs.py` copies verified
+bytes into private coordinator storage and records run, task, attempt, artifact,
+relative path, byte size and SHA-256 provenance in migration 005. Reads walk
+no-follow directory descriptors, require regular files without hard-link aliases,
+and compare bytes against accepted validation evidence. Limits are 16 MiB per
+file and 64 MiB of snapshots per run (also 64 MiB of inputs per consumer).
+Snapshot failure preserves the producer's accepted result and blocks affected
+consumers with `handoff_unverifiable`; it never authorizes a retry.
+
+Consumers receive separate copies of exactly their `artifact_inputs` bindings
+under `.ai-orchestrator-inputs/` in a fresh checkout of the recorded run base.
+Preparation rejects an existing reserved input area, verifies source and copied
+bytes, and records each delivered binding. Missing, unsafe, modified or oversized
+snapshots prevent client launch and record `handoff_unverifiable` on the failed
+preparation reservation. Files in coordinator storage are never mounted as
+consumer-writable inputs. Reserved inputs and the final-message runtime file are
+excluded from review patches and new-file inventories, including worker-created
+commits touching those paths. Other source edits remain available for review.
+Briefs include accepted dependency keys, the unchanged source base, input
+provenance, expected outputs, checks and existing permission boundaries. Artifact
+content is data and cannot authorize commands, graph changes or peer instructions.
+
+Trusted coordinator code can call
+`Clarifications(coordinator).request(task_id, question, at=...)` for missing task
+context before reservation. There is at most one question/answer per task;
+questions are bounded to 2 KiB and answers to 4 KiB. These requests have run/task
+ownership and allocate no attempt, session or workspace. They remain durable
+across observer disconnects, and the pool stays available while runnable tasks
+await context. `claim`, `release` and `respond` on supervisor IPC route request
+IDs to coordinator or live-attempt ownership without mixing the two. Claims are
+single-owner; released, foreign, cancelled and resolved responses are rejected.
+Observer disconnect releases its claims. `inspect` includes questions and request
+status, input gates and snapshot provenance, without answer text.
+
+Supply ordinary missing task context only; **never submit credentials** through
+clarification. Answers are retained in private controller files and appended once
+to the adapter's launch brief. They are excluded from durable task briefs,
+inspection, event payloads and controller logs. Existing client transcript rules
+still apply if a client echoes its task context. No live session is created to
+ask the question. This is a library coordinator API plus IPC response routing;
+CLI graph/request presentation remains step 7.
+
+Supported fake live requests retain their session slot and use acknowledged
+adapter delivery. Codex exec live input and resume remain unsupported; apparent
+questions in its answer text cannot trigger waiting, input injection, continuation
+or a replacement attempt. Missing outputs remain unaccepted. Further work needs
+a new explicit submission. Automated handoff and clarification tests use the
+production pool with fake clients; real-client concurrent acceptance remains
+step 8. Integration and combined validation remain steps 5–6.
+
+## Phase 3 change bundles and serialized integration (step 5)
+
+Graph validation now captures an immutable `bundle.patch` and `bundle.json`
+before accepting an attempt. The private manifest records the resolved run base,
+completeness, patch size/digest, and changed-file paths, old/new Git object IDs,
+modes, sizes and content digests. `change_bundles` binds the manifest digest to
+the accepted attempt in the same acceptance transaction. Legacy single-task
+review behavior remains available.
+
+Capture uses a temporary private Git index initialized from the recorded base;
+worker commits and the worker index cannot choose the export base. Patches
+include tracked edits, deletions, executable modes, binary contents, and new
+files (including ignored files). Reserved inputs and the final-message runtime
+file are excluded. Changed symlinks, submodules, hard-linked files, special files,
+unsafe paths and incomplete captures prevent acceptance. Git filter programs are
+disabled; attribute transformations that change exported bytes are rejected.
+Default capture bounds are 16 MiB per file, 8 MiB total changed-file content and
+patch output, 4,096 changed files, and 100,000 inspected filesystem entries.
+Bundle files are private and read-only; integration rechecks their digests.
+
+After task outcomes settle and cleanup is confirmed, `RunPool` uses its existing
+Git lock/reservation to run `Integration` off the event loop. The integration
+workspace is a separate private Git repository under
+`runs/RUN_ID/integration/workspace`, with a unique
+`ai-orchestrator/integration/RUN_ID/UUID` branch. It fetches only the recorded
+source commit and never modifies the user's branch, index or working files.
+Accepted bundles apply in stable topological/specification order using
+`git apply --3way --index`. Each accepted application produces an orchestrator
+commit with explicit local identity; hooks, signing and inherited system/global
+Git configuration are disabled. Integration does not commit worker workspaces.
+
+Migration 006 records setup intent and every application intent before Git
+writes. Each applied step records its source attempt, manifest digest, previous
+checkpoint and verified resulting commit. An unfinished intent or a write without
+a verified database checkpoint is never replayed. Interrupted integration holds
+new execution for inspection, including after supervisor restart.
+Cancellation fences new operations, joins the current bounded Git operation,
+and retains evidence. Operations have a 30-second maximum and integration has a
+five-minute budget; evidence reads have separate five-second bounds.
+
+Conflicts stop later applications and retain the last verified checkpoint,
+unmerged index, worktree, conflicting paths and bounded diagnostics. Inspection
+includes integration/step records, bundle references and the unapplied inventory.
+A failed graph can retain a labelled `partial` preview of accepted work; its
+failed tasks remain failed. Integration failure preserves accepted task results.
+Successful integration advances to the combined checks and report publisher described
+below. Graph CLI presentation remains step 7 and real concurrent-client acceptance
+step 8. No new real-client capability is claimed.
+
+```sh
+python -m unittest discover -s tests -p test_integration.py -v
+python -m unittest discover -s tests -p test_pool.py -v
+```
+
+
+## Phase 3 combined validation and run reports (step 6)
+
+`orchestration/run_validation.py` validates graph integration independently of task
+acceptance. `RunPool` joins a bounded worker with its own SQLite connection; the
+supervisor remains responsive and closing an observer cannot stop validation.
+The validator uses the same trusted runner injection as `ResultValidator`, with
+`MacReadOnlyChecks` as the production default. Unsupported isolation, executables
+or working directories block checks; there is no unrestricted fallback or tool
+installation. Each check retains its declared timeout, within a combined budget
+of the run's active-seconds limit capped at one hour.
+
+Migration 007 journals the once-only stage before launching checks, and records
+each authorized definition, integrated commit/tree, status, bounded output
+reference, executable, reason and cleanup evidence. HEAD, branch, index, tracked
+files and untracked/ignored files must agree with the clean integration checkpoint
+before and after checks. A task-level pass never substitutes for a combined pass.
+Zero declared combined checks succeed only after checkpoint verification. Partial,
+conflicted, failed or absent integration skips every combined check with a reason.
+Cancellation skips remaining checks and joins an executing check. An interrupted
+journal, mutation or uncertain cleanup requires inspection; commands are never
+replayed and no repair attempt is launched.
+
+`RunValidator.publish()` writes and verifies a private, digest-bound JSON report at
+`runs/RUN_ID/validation/report.json`, then commits its reference, aggregate state
+and publication event together. A failed write leaves the persisted run unfinished.
+`run_reports` holds the report path and SHA-256; `run_validations` and
+`combined_check_results` retain stage/check evidence. Publishing an existing report
+verifies its bytes without reexecuting checks. Successful completion requires all
+tasks accepted, full integration, passing combined checks and confirmed cleanup.
+Failed checks preserve accepted task artifacts, usage, reviews and bundles.
+
+Reports include graph/dependency outcomes, attempts and observable usage, artifact
+bindings/snapshots/deliveries, validation and cleanup references, integration and
+conflict evidence paths, bundle inventories, unapplied attempts, blocked reasons,
+unresolved request identities, capacity holds and limitations. Response text is
+excluded. Unknown usage/cost remains unknown. Reports are bounded to 8 MiB; the
+inline change inventory is capped at 4096 entries with explicit truncation and
+complete bundle manifest references. A report with `report_is_final=false` is an
+unresolved-ownership snapshot, not evidence that cleanup or the run completed.
+Workspaces and artifacts remain available for review. Completion never merges,
+pushes or deploys.
+
+```sh
+python -m unittest discover -s tests -p test_run_validation.py -v
+python -m unittest discover -s tests -p test_pool.py -v
+```
+
+Graph CLI presentation and offline rendering are implemented in step 7 below;
+real concurrent-client acceptance remains step 8.
+
+## Phase 3 graph CLI observation and control (step 7)
+
+`run start --spec PATH` accepts both version-1 task files and version-2 graph
+files such as `examples/run-graph.json`. Relative repository paths resolve from
+the specification file. Graph start prints the durable run UUID after admission;
+it does not promise that a client has launched. Reuse `--request-id UUID` after
+an uncertain start reply. Another nonterminal run is rejected as busy before
+workspace allocation, even when its graph has unused session slots.
+
+```sh
+python -m ai_orchestrator run start --spec examples/run-graph.json
+python -m ai_orchestrator run list
+python -m ai_orchestrator run inspect RUN_UUID
+python -m ai_orchestrator run attach RUN_UUID --task TASK_KEY --after 0
+python -m ai_orchestrator run attach RUN_UUID --input --request REQUEST_UUID
+python -m ai_orchestrator run cancel RUN_UUID
+python -m ai_orchestrator supervisor status
+```
+
+List retains the versioned run record and adds task/session counts by state.
+Inspect includes stable task keys/dependencies, declared artifact bindings,
+readiness/wait reasons, reservations, handoff provenance, both kinds of request,
+integration checkpoints/conflicts/unapplied bundles, combined checks and private
+report references. Responses are bounded; `omitted` identifies collection tails
+removed to fit the presentation budget. Clarification answers remain private
+launch context and are excluded from inspection. Reports and transcripts remain private references.
+Offline list/inspect/replay open existing history read-only without migrations,
+service startup or replacement execution. Older Phase 2 history remains readable.
+
+Attach escapes terminal output and labels output spans with task/attempt/session
+UUIDs. `--task` accepts one exact task key or canonical UUID, rejecting foreign
+or ambiguous matches. It filters task events while retaining run-scoped events;
+replay still advances through global committed IDs. `--after` resumes after an
+event ID and `--no-follow` reads saved history only. Closing an observer, EOF
+during input, Ctrl-C, and SIGTERM detach without cancelling the run.
+
+Attachment is read-only unless `--input` is present. `--request UUID` requires
+`--input` and selects exactly one pending coordinator or live request, optionally
+restricted by `--task`. With multiple pending requests in the selected scope,
+input requires an unambiguous selector. A disconnected attachment releases only
+its own claims. Input is bounded to 4096 UTF-8 bytes and terminal echo is hidden;
+responses are never automatically retried. Coordinator acknowledgement means
+context was privately saved for dispatch; live acknowledgement means the supported
+adapter confirmed delivery. Never provide credentials through clarification.
+Codex exec live input remains unsupported.
+
+Status separates configured capacity, effective capacity, reservation counts,
+live processes, occupied slots, and cleanup/reconciliation holds. Waiting and
+cancelling attempts retain their slots through verified cleanup. Cancellation
+acknowledges fencing/cleanup requests separately from completion, including during
+integration and combined checks. Inspect accepted task evidence and aggregate run
+state separately: integration or combined checks can fail after tasks succeed.
+
+Exit codes remain: 0 for acknowledged commands/successful replay, 2 for invalid
+CLI/config/specification, 3 for unavailable service/history, 4 for rejected
+requests (including busy, unsupported input or ambiguous selectors), 5 for
+attachment observing failed/cancelled/interrupted aggregate completion, 130 for
+Ctrl-C and 143 for SIGTERM. Inspect/list return 0 even for failed runs; their JSON
+contains the outcome. No command retries work, resolves conflicts, merges into
+the source branch or clears an ownership hold.
+
+Automated CLI subprocess tests cover both specification versions, two waiting
+live tasks with a queued dependent, filtered ordered replay/reconnect, exact
+input selection and competing claims, pre-dispatch clarification, cancellation,
+and completed offline history. This adds no real-client concurrency evidence.
+
+## Phase 3 production acceptance and closure (step 8)
+
+Phase 3 passed production acceptance on 2026-12-21 for the registered Linux Codex
+container image/version on macOS 26.3 arm64. The two-producer/one-consumer graph
+proved actual container/session overlap, live detach/reconnect, digest-verified
+artifact inputs, serial integration and combined validation against the final
+checkpoint. Separate conflicting-edit and two-session cancellation cases retained
+accurate task/run outcomes, cleanup and unchanged source snapshots. Exact run IDs,
+failed driver attempts, policies, checks and private evidence locations are in
+[CLI acceptance](docs/CLI_ACCEPTANCE.md#verified-phase-3-production-results-2026-12-21).
+
+`scripts.prepare_graph_acceptance` validates the registered profile and prepares
+three disposable repositories with private graphs/configuration and deliberate
+dirty-source baselines; it launches no client. `scripts.run_graph_acceptance`
+requires `--run-real-clients`, submits through the production CLI with a retained
+request UUID, observes live ownership, records ordered replay and checks durable
+reports/provenance/cleanup. A case cannot be restarted in used state. Its
+`--verify-only` mode audits retained evidence offline into a separate file, leaving
+original results intact. Follow [the full opt-in procedure](docs/CLI_ACCEPTANCE.md#phase-3-opt-in-graph-acceptance).
+Test discovery never submits these model tasks. `tests/test_graph_acceptance.py`
+checks fixture policies, deterministic checks, private evidence, preservation,
+bounded tool identity, explicit opt-in, replay and failure cleanup without clients.
+
+Version-2 graph syntax and commands remain as documented in
+[step 7](#phase-3-graph-cli-observation-and-control-step-7) and
+[the example](examples/run-graph.json). A task's dependency list orders execution;
+only explicit bindings materialize inputs under `.ai-orchestrator-inputs/`.
+Every attempt starts from the recorded commit, excluding dirty source changes.
+Coordinator clarification and supported live responses are limited to 4096 UTF-8
+bytes; actual Codex live input/resume remain unsupported. Preparation reservations,
+starting/running/waiting/cancelling clients and unresolved cleanup consume session
+capacity. Uncertain cleanup fences all new launches. Two sessions are verified;
+higher limits require their own acceptance.
+
+Review the private integration repository/branch, immutable bundles, ordered
+checkpoints and the digest-bound run report. A successful task is separate from
+successful integration and aggregate success. Conflicts preserve the last verified
+checkpoint, unmerged paths and unapplied work. No user-branch merge, retry, push or
+deployment is automatic. Phase 4 starts with a second client adapter and protocol
+resilience; Phase 5 reconciliation/export/cleanup remains future work. Native
+macOS tool cleanup, alternate images/hosts and Linux host checks gain no support
+from this evidence.
+
+Closure validation passed all 333 tests with native checker and controlled
+container cases enabled (no skips), Ruff lint/format, strict mypy for application
+and tests/scripts, dependency consistency and CLI help/version. The private
+acceptance summary and evidence hashes are linked from the acceptance record.

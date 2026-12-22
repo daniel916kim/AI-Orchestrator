@@ -1,0 +1,44 @@
+{
+  "schema_version": 2,
+  "goal": "Produce two independent reports and summarize their declared artifacts",
+  "repository": "..",
+  "base_revision": "HEAD",
+  "client_profile": "codex-linux",
+  "limits": {
+    "max_sessions": 2,
+    "active_seconds_per_task": 1800
+  },
+  "tasks": [
+    {
+      "key": "architecture",
+      "brief": "Read the committed source and write an architecture report to architecture.txt.",
+      "artifact_paths": ["architecture.txt"]
+    },
+    {
+      "key": "tests",
+      "brief": "Read the committed tests and describe their coverage in coverage.txt.",
+      "artifact_paths": ["coverage.txt"]
+    },
+    {
+      "key": "summary",
+      "brief": "Read the two bound input reports and write a summary to summary.txt. Source files remain at the original run base.",
+      "dependencies": ["architecture", "tests"],
+      "source_mode": "run_base",
+      "artifact_inputs": [
+        {
+          "dependency": "architecture",
+          "artifact": "architecture.txt",
+          "input_path": ".ai-orchestrator-inputs/architecture.txt"
+        },
+        {
+          "dependency": "tests",
+          "artifact": "coverage.txt",
+          "input_path": ".ai-orchestrator-inputs/coverage.txt"
+        }
+      ],
+      "artifact_paths": ["summary.txt"],
+      "checks": []
+    }
+  ],
+  "combined_checks": []
+}

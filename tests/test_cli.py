@@ -10,6 +10,7 @@ import termios
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
+import test_supervisor
 from test_supervisor import SupervisorFixture
 
 from ai_orchestrator.domain.events import Diagnostic, EventScope, EventSource, Observation
@@ -19,6 +20,200 @@ from ai_orchestrator.storage.repositories import Store
 
 
 class CliTests(SupervisorFixture):
+    async def test_cancel_cli_during_owned_integration_preserves_accepted_tasks(self) -> None:
+        await self.launch("integration-wait")
+        spec = test_supervisor.GraphSupervisorTests.graph(self)  # type: ignore[arg-type]
+        spec["tasks"] = spec["tasks"][:2]  # type: ignore[index]
+        path = self.root / "graph.json"
+        path.write_text(json.dumps(spec))
+        code, stdout, stderr = await self.cli("run", "start", "--spec", str(path))
+        self.assertEqual(code, 0, stderr)
+        run_id = stdout.strip()
+        async with asyncio.timeout(10):
+            while not (self.state / "integration-ready.json").exists():
+                await asyncio.sleep(0.02)
+        code, output, stderr = await self.cli("run", "cancel", run_id)
+        self.assertEqual(code, 0, stderr)
+        self.assertTrue(json.loads(output)["acknowledged"])
+        self.assertFalse(json.loads(output)["cleanup_confirmed"])
+        self.assertEqual((await self.cli("run", "attach", run_id))[0], 5)
+        code, output, _ = await self.cli("run", "inspect", run_id)
+        self.assertEqual(code, 0)
+        snapshot = json.loads(output)
+        self.assertTrue(all(task["record"]["state"] == "succeeded" for task in snapshot["tasks"]))
+        self.assertEqual(snapshot["integrations"][0]["state"], "cancelled")
+        self.assertEqual(snapshot["scheduling"]["capacity"]["occupied_git"], 0)
+
+    async def test_coordinator_request_before_launch_hidden_answer_and_task_selection(self) -> None:
+        client = await self.launch("coordinator-wait")
+        spec = test_supervisor.GraphSupervisorTests.graph(self)  # type: ignore[arg-type]
+        path = self.root / "graph.json"
+        path.write_text(json.dumps(spec))
+        code, stdout, stderr = await self.cli("run", "start", "--spec", str(path))
+        self.assertEqual(code, 0, stderr)
+        run_id = stdout.strip()
+        snapshot = await self.inspect(client, {"run_id": run_id})
+        self.assertEqual(snapshot["attempts"], [])
+        requests = snapshot["coordinator_requests"]
+        graph = snapshot["graph"]
+        assert isinstance(requests, list) and isinstance(graph, list)
+        request = next(r for r in requests if r["task_id"] == graph[0]["task_id"])
+        self.assertEqual(
+            (
+                await self.cli(
+                    "run",
+                    "attach",
+                    run_id,
+                    "--task",
+                    "b",
+                    "--input",
+                    "--request",
+                    request["id"],
+                    content=b"wrong-task\n",
+                )
+            )[0],
+            4,
+        )
+        process = await self.process(
+            "run", "attach", run_id, "--task", "a", "--input", "--request", request["id"]
+        )
+        assert process.stderr is not None and process.stdin is not None
+        async with asyncio.timeout(5):
+            while b"enter one response" not in await process.stderr.readline():
+                pass
+        secret = b"private-task-context"
+        process.stdin.write(secret + b"\n")
+        await process.stdin.drain()
+        async with asyncio.timeout(5):
+            while True:
+                updated = await self.inspect(client, {"run_id": run_id})
+                rows = updated["coordinator_requests"]
+                assert isinstance(rows, list)
+                if next(r for r in rows if r["id"] == request["id"])["resolved"]:
+                    break
+                await asyncio.sleep(0.02)
+        process.send_signal(signal.SIGINT)
+        output, errors = await process.communicate()
+        self.assertNotIn(secret, output + errors)
+        self.assertNotIn(secret.decode(), json.dumps(updated))
+        self.assertTrue(all(not r["resolved"] for r in rows if r["id"] != request["id"]))
+        self.assertEqual((await self.cli("run", "cancel", run_id))[0], 0)
+        self.assertEqual((await self.cli("run", "attach", run_id))[0], 5)
+
+    async def submit_graph(self) -> tuple[str, dict[str, object]]:
+        client = await self.launch()
+        path = self.root / "graph.json"
+        spec = test_supervisor.GraphSupervisorTests.graph(self)  # type: ignore[arg-type]
+        spec["combined_checks"] = [{"name": "combined", "argv": ["tool", "--verify"]}]
+        path.write_text(json.dumps(spec))
+        code, stdout, stderr = await self.cli("run", "start", "--spec", str(path))
+        self.assertEqual(code, 0, stderr)
+        run_id = str(UUID(stdout.strip()))
+        async with asyncio.timeout(10):
+            while True:
+                snapshot = await self.inspect(client, {"run_id": run_id})
+                requests = snapshot["input_requests"]
+                assert isinstance(requests, list)
+                if len(requests) == 2:
+                    return run_id, snapshot
+                await asyncio.sleep(0.02)
+
+    async def test_graph_start_inspect_filter_reconnect_and_cancel_offline(self) -> None:
+        run_id, snapshot = await self.submit_graph()
+        code, output, _ = await self.cli("run", "list")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output)[0]["counts"]["tasks"]["waiting_for_input"], 2)
+        code, output, _ = await self.cli("supervisor", "status")
+        self.assertEqual(code, 0)
+        status = json.loads(output)
+        self.assertEqual(status["effective_capacity"], 2)
+        self.assertEqual(status["live_sessions"], 2)
+        code, output, _ = await self.cli("run", "inspect", run_id)
+        self.assertEqual(code, 0)
+        inspected = json.loads(output)
+        self.assertEqual(len(inspected["graph"]), 3)
+        self.assertEqual(inspected["combined_checks"][0]["name"], "combined")
+        self.assertEqual(inspected["scheduling"]["waiting"][0]["reason"], "dependency_not_accepted")
+        selected = inspected["graph"][0]["task_id"]
+        code, output, stderr = await self.cli("run", "attach", run_id, "--task", "a", "--no-follow")
+        self.assertEqual(code, 0, stderr)
+        lines = output.splitlines()
+        events = [json.loads(line) for line in lines if line.startswith("{") and '"scope":' in line]
+        self.assertTrue(events)
+        self.assertTrue(all(event["scope"]["task_id"] in (None, selected) for event in events))
+        cursor = events[-1]["id"]
+        code, output, stderr = await self.cli(
+            "run", "attach", run_id, "--task", "a", "--after", str(cursor), "--no-follow"
+        )
+        self.assertEqual(code, 0, stderr)
+        for line in output.splitlines():
+            if line.startswith("{") and '"scope":' in line:
+                self.assertGreater(json.loads(line)["id"], cursor)
+        self.assertEqual(
+            (await self.cli("run", "attach", run_id, "--task", "missing", "--no-follow"))[0], 4
+        )
+        self.assertEqual((await self.cli("run", "cancel", run_id))[0], 0)
+        self.assertEqual((await self.cli("run", "attach", run_id))[0], 5)
+        await self.shutdown()
+        before = (self.state / "state.sqlite3").read_bytes()
+        code, output, stderr = await self.cli("run", "inspect", run_id)
+        self.assertEqual(code, 0, stderr)
+        self.assertTrue(json.loads(output)["run_reports"])
+        self.assertEqual(before, (self.state / "state.sqlite3").read_bytes())
+
+    async def test_graph_input_requires_unambiguous_selection_and_disconnect_is_local(self) -> None:
+        run_id, snapshot = await self.submit_graph()
+        code, output, stderr = await self.cli(
+            "run", "attach", run_id, "--input", content=b"never-send\n"
+        )
+        self.assertEqual(code, 4, stderr)
+        self.assertNotIn("never-send", output + stderr)
+        requests = snapshot["input_requests"]
+        assert isinstance(requests, list)
+        first_id = requests[0]["record"]["id"]
+        second_id = requests[1]["record"]["id"]
+        first = await self.process("run", "attach", run_id, "--input", "--request", first_id)
+        assert first.stderr is not None
+        async with asyncio.timeout(5):
+            while b"enter one response" not in await first.stderr.readline():
+                pass
+        second = await self.process("run", "attach", run_id, "--input", "--request", second_id)
+        assert second.stderr is not None
+        async with asyncio.timeout(5):
+            while b"enter one response" not in await second.stderr.readline():
+                pass
+        first.send_signal(signal.SIGINT)
+        await first.communicate()
+        async with asyncio.timeout(5):
+            while True:
+                code, output, _ = await self.cli("run", "inspect", run_id)
+                self.assertEqual(code, 0)
+                pending = {
+                    r["record"]["id"]: r["record"] for r in json.loads(output)["input_requests"]
+                }
+                if pending[first_id]["input_owner_id"] is None:
+                    break
+                await asyncio.sleep(0.02)
+        self.assertIsNotNone(pending[second_id]["input_owner_id"])
+        self.assertEqual(
+            (
+                await self.cli(
+                    "run",
+                    "attach",
+                    run_id,
+                    "--input",
+                    "--request",
+                    second_id,
+                    content=b"not-sent\n",
+                )
+            )[0],
+            4,
+        )
+        second.send_signal(signal.SIGINT)
+        await second.communicate()
+        self.assertEqual((await self.cli("run", "cancel", run_id))[0], 0)
+        self.assertEqual((await self.cli("run", "attach", run_id))[0], 5)
+
     async def process(
         self, *arguments: str, stdin_fd: int | None = None
     ) -> asyncio.subprocess.Process:

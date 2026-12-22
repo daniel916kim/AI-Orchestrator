@@ -30,7 +30,7 @@ from ai_orchestrator.orchestration.ipc import (
 from ai_orchestrator.orchestration.submission import TaskSpec
 from ai_orchestrator.orchestration.supervisor import ensure_running
 from ai_orchestrator.orchestration.workspaces import git
-from ai_orchestrator.storage.database import Database, _initial_migration
+from ai_orchestrator.storage.database import SCHEMA_VERSION, Database, _initial_migration
 from ai_orchestrator.storage.repositories import Store
 
 
@@ -329,9 +329,12 @@ class SupervisorTests(SupervisorFixture):
         connection.close()
         path.chmod(0o600)
         with Database(self.state) as db:
-            self.assertEqual(db.connection.execute("PRAGMA user_version").fetchone()[0], 2)
             self.assertEqual(
-                db.connection.execute("SELECT count(*) FROM schema_migrations").fetchone()[0], 2
+                db.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
+            )
+            self.assertEqual(
+                db.connection.execute("SELECT count(*) FROM schema_migrations").fetchone()[0],
+                SCHEMA_VERSION,
             )
             db.connection.execute("SELECT * FROM start_requests")
 
@@ -514,3 +517,81 @@ asyncio.run(main())
             cursor = seen[-1]
         self.assertEqual(set(seen), expected)
         self.assertEqual(len(seen), len(expected))
+
+
+class GraphSupervisorTests(SupervisorFixture):
+    def graph(self) -> dict[str, object]:
+        return {
+            "schema_version": 2,
+            "goal": "Pool IPC fixture",
+            "repository": str(self.source),
+            "base_revision": "HEAD",
+            "client_profile": "fixture",
+            "tasks": [
+                {"key": "a", "brief": "fixture task", "artifact_paths": ["result.txt"]},
+                {"key": "b", "brief": "fixture task", "artifact_paths": ["result.txt"]},
+                {
+                    "key": "c",
+                    "brief": "fixture task",
+                    "artifact_paths": ["result.txt"],
+                    "dependencies": ["a", "b"],
+                },
+            ],
+        }
+
+    async def test_graph_ipc_overlap_reconnect_input_selection_and_cancel(self) -> None:
+        client = await self.launch()
+        identity = uuid4()
+        started = await client.request("start", {"spec": self.graph()}, request_id=identity)
+        self.assertNotIn("error", started)
+        self.assertEqual(
+            started, await client.request("start", {"spec": self.graph()}, request_id=identity)
+        )
+        run = started["result"]
+        assert isinstance(run, dict)
+        self.assertTrue(run["admitted"])
+        async with asyncio.timeout(10):
+            while True:
+                inspected = await self.inspect(client, run)
+                requests = inspected["input_requests"]
+                assert isinstance(requests, list)
+                if len(requests) == 2:
+                    break
+                await asyncio.sleep(0.02)
+        status = await client.request("status")
+        self.assertEqual(status["result"]["capacity"], 2)  # type: ignore[index]
+        self.assertEqual(status["result"]["occupied_sessions"], 2)  # type: ignore[index]
+        self.assertEqual(len(inspected["attempts"]), 2)  # type: ignore[arg-type]
+        self.assertEqual(len(inspected["tasks"]), 3)  # type: ignore[arg-type]
+        subscription = await self.connect()
+        await subscription.request("subscribe", {"run_id": run["run_id"], "after": 0})
+        cursor = (await receive(subscription.reader))["result"]["event"]["id"]  # type: ignore[index]
+        await subscription.close()
+        observer = await self.connect()
+        await observer.request("subscribe", {"run_id": run["run_id"], "after": cursor})
+        replay = (await receive(observer.reader))["result"]["event"]  # type: ignore[index]
+        self.assertGreater(replay["id"], cursor)
+        first, second = requests
+        first_params = {"run_id": run["run_id"], "request_id": first["record"]["id"]}
+        second_params = {"run_id": run["run_id"], "request_id": second["record"]["id"]}
+        self.assertNotIn("error", await client.request("claim", first_params))
+        self.assertIn("error", await client.request("respond", {**second_params, "content": "x"}))
+        self.assertNotIn("error", await client.request("cancel", {"run_id": run["run_id"]}))
+        async with asyncio.timeout(10):
+            while True:
+                inspected = await self.inspect(client, run)
+                record = inspected["run"]
+                assert isinstance(record, dict)
+                if record["record"]["state"] == "cancelled":
+                    break
+                await asyncio.sleep(0.02)
+        with Database(self.state) as db:
+            self.assertEqual(
+                db.connection.execute(
+                    "SELECT count(*) FROM dispatch_reservations WHERE state!='released'"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                db.connection.execute("SELECT count(*) FROM attempts").fetchone()[0], 2
+            )

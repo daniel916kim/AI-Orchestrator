@@ -176,7 +176,21 @@ class ResultValidator:
                     raise ValidationError(
                         "validation already started; explicit reconciliation is required"
                     )
-                if (
+                graph = database.connection.execute(
+                    "SELECT owner_id,cancelled,ownership_lost FROM coordinators WHERE run_id=?",
+                    (str(owner.run_id),),
+                ).fetchone()
+                if graph is not None:
+                    if graph["cancelled"] or graph["ownership_lost"]:
+                        raise ValidationError("graph validation is fenced")
+                    if not database.connection.execute(
+                        "SELECT 1 FROM coordinator_work w JOIN dispatch_reservations d "
+                        "ON d.id=w.dispatch_id WHERE d.attempt_id=? AND w.kind='validation' "
+                        "AND w.released=0",
+                        (str(owner.attempt_id),),
+                    ).fetchone():
+                        raise ValidationError("graph validation requires a worker reservation")
+                elif (
                     database.connection.execute(
                         "SELECT 1 FROM sessions WHERE state IN ('running','starting') LIMIT 1"
                     ).fetchone()
@@ -256,6 +270,11 @@ class ResultValidator:
                 ):
                     raise ValueError("specification changed after authorization")
                 specification = loaded
+                if graph is not None:
+                    effective = loaded.limits.apply(run.limits)
+                    deadline = started + max(
+                        0, effective.active_seconds_per_task - (prior_seconds or 0)
+                    )
             except (OSError, ValueError):
                 eligible = False
                 failure = failure or Failure(
@@ -445,6 +464,7 @@ class ResultValidator:
                     file_limit=self.options.max_file_bytes,
                     count_limit=self.options.max_inventory_files,
                     portable=store.profiles.get(attempt.profile_id).container is not None,
+                    complete_bundle=graph is not None,
                 )
                 if not review.get("complete"):
                     failure = failure or Failure(
@@ -522,25 +542,68 @@ class ResultValidator:
                 current = store.attempts.get(owner.attempt_id)
                 if current != attempt:
                     raise ValidationError("attempt changed while validation was running")
+                current_task = store.tasks.get(owner.task_id)
+                graph_cancelled = owner_lost = False
+                if graph is not None:
+                    latest = database.connection.execute(
+                        "SELECT owner_id,cancelled,ownership_lost FROM coordinators WHERE run_id=?",
+                        (str(owner.run_id),),
+                    ).fetchone()
+                    graph_cancelled = bool(latest["cancelled"])
+                    owner_lost = bool(
+                        latest["ownership_lost"] or latest["owner_id"] != graph["owner_id"]
+                    )
+                    if current_task != task and current_task.state is not TaskState.CANCELLED:
+                        raise ValidationError("task changed while validation was running")
+                    if graph_cancelled or owner_lost:
+                        task = current_task
+                        accepted = False
+                        result = replace(
+                            result,
+                            failure=Failure(
+                                "validation_owner_lost" if owner_lost else "validation_cancelled",
+                                "Coordinator fence rejected late validation acceptance.",
+                                owner_lost,
+                            ),
+                        )
                 if accepted:
+                    if graph is not None:
+                        from .bundles import digest
+
+                        manifest = directory / "bundle.json"
+                        database.connection.execute(
+                            "INSERT INTO change_bundles VALUES (?,?,?,?,?)",
+                            (
+                                str(owner.attempt_id),
+                                str(owner.run_id),
+                                manifest.relative_to(database.paths.root).as_posix(),
+                                digest(manifest.read_bytes()),
+                                workspace.base_commit,
+                            ),
+                        )
                     store.attempts.update(
                         attempt, attempt.accept_result(result), at=datetime.now(UTC)
                     )
                     store.tasks.accept(task, owner.attempt_id, at=datetime.now(UTC))
-                    store.runs.transition(run, RunState.SUCCEEDED, at=datetime.now(UTC))
+                    if graph is None:
+                        store.runs.transition(run, RunState.SUCCEEDED, at=datetime.now(UTC))
                 else:
                     state = current.state
                     if state is AttemptState.RUNNING:
                         state = (
                             AttemptState.CANCELLED
-                            if cancel.is_set()
+                            if cancel.is_set() or graph_cancelled
                             else AttemptState.INTERRUPTED
-                            if cleanup_uncertain
+                            if cleanup_uncertain or owner_lost
                             else AttemptState.FAILED
                         )
                         current = current.transition(state)
-                        store.tasks.transition(task, TaskState(state.value), at=datetime.now(UTC))
-                        store.runs.transition(run, RunState(state.value), at=datetime.now(UTC))
+                        if task.state is not TaskState.CANCELLED:
+                            store.tasks.transition(
+                                task, TaskState(state.value), at=datetime.now(UTC)
+                            )
+                        if graph is None:
+                            store.runs.transition(run, RunState(state.value), at=datetime.now(UTC))
                     store.attempts.update(
                         attempt, replace(current, result=result), at=datetime.now(UTC)
                     )

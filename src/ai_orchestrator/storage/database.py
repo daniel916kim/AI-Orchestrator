@@ -10,7 +10,7 @@ from types import TracebackType
 
 from .paths import DataPaths, private_directory, require_private
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 7
 
 
 class UnsupportedSchema(ValueError):
@@ -97,7 +97,19 @@ class Database:
                         _initial_migration()
                         if version == 1
                         else files("ai_orchestrator.storage")
-                        .joinpath("migrations/002_supervisor.sql")
+                        .joinpath(
+                            "migrations/002_supervisor.sql"
+                            if version == 2
+                            else "migrations/003_graph_admission.sql"
+                            if version == 3
+                            else "migrations/004_dispatch_policy.sql"
+                            if version == 4
+                            else "migrations/005_handoffs.sql"
+                            if version == 5
+                            else "migrations/006_integration.sql"
+                            if version == 6
+                            else "migrations/007_run_validation.sql"
+                        )
                         .read_text("utf-8")
                     )
                     statement = ""
