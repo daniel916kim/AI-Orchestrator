@@ -1561,3 +1561,39 @@ Validation: the full unittest suite passed (399 tests, 7 opt-in checks skipped).
 Focused supervisor and mixed-client CLI reruns passed after final protocol and
 presentation changes. Ruff lint/format, strict mypy for application/tests/scripts,
 dependency consistency and CLI help/version checks passed.
+
+## Mixed-client acceptance (Phase 4 step 7)
+
+`scripts.prepare_mixed_acceptance` prepares four private disposable cases without
+launching clients, inspecting an engine or reading credentials. Supply one TOML
+configuration with the `[[clients]]` entries from
+[`orchestrator-container.toml`](examples/orchestrator-container.toml) and
+[`claude-container.toml`](examples/claude-container.toml), one top-level `state_dir`,
+the same local engine/socket, and your existing separate client login volumes.
+Profile names may differ; pass `--codex NAME --claude NAME` to the preparer.
+Both profiles must pass their own registered host/image/version/policy gates.
+No installation, image pull, login or model task runs during preparation/discovery.
+
+See [the opt-in commands](docs/CLI_ACCEPTANCE.md#phase-4-opt-in-mixed-client-acceptance).
+The mixed driver reuses the production graph CLI driver and validation path. It
+adds actual mixed-container overlap observations and verifies stored routing,
+launched versions, producer/artifact/input bindings and workspace bases. Claude
+uses only its registered Read/Edit/Write mode; the fixture does not grant Bash
+to create an observation window. A client finishing before overlap or reconnect
+is observed makes the case inconclusive, never successful by inference.
+
+Each result keeps `phase4_complete: false`, including a passing individual case.
+Manual attachment is `blocked`: neither registered mode can demonstrate the real
+approval/wait/input gate. Forced Claude tool cleanup is a separate explicit
+diagnostic, never inferred from this file-only production graph. Deterministic
+inspection/unknown-prompt fixtures remain separately labelled in the backend,
+supervisor and CLI suites. They cannot replace missing real-input evidence.
+The new offline verifier reads retained evidence without loading configuration,
+discovering executables, migrating state or launching a supervisor. It writes a
+separate verification record and leaves original failures intact.
+
+Step 7 validation: 407 automated tests ran successfully, with 44 opt-in checks
+skipped; all eight new acceptance-driver tests passed. Ruff lint/format, strict
+mypy for application and application/tests/scripts, dependency consistency,
+application and acceptance-script CLI help, version and diff checks passed.
+Real client acceptance, native sandbox and container opt-in checks were not run.

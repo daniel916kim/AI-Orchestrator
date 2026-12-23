@@ -428,3 +428,105 @@ consistency, CLI help/version and `git diff --check` passed. The retained log is
 records scoped closure and `evidence-sha256.json` hashes the retained evidence
 across both roots. A final engine query found no remaining orchestrator-owned
 containers.
+
+## Phase 4 opt-in mixed-client acceptance
+
+The step 7 harness is implemented; **new real mixed-client results are not yet
+recorded**. Phase 4 remains incomplete. Neither registered Codex exec nor Claude
+print mode supports live input, so genuine approval, reconnect during a supported
+wait, and controlled manual attachment are blocked required gates. The driver
+records that limitation even when an individual graph case passes. Deterministic
+backend/supervisor/CLI inspection tests cannot close it.
+
+Prepare a configuration containing both independently registered profiles, as
+described in [development setup](../DEVELOPMENT.md#mixed-client-acceptance-phase-4-step-7).
+Use the tested macOS host, already installed immutable images, one explicit local
+engine/socket and existing separate client-managed login volumes. No installation,
+authentication or client execution is implicit in preparation. Choose a fresh,
+short absolute evidence path outside Git with an existing parent:
+
+```sh
+umask 077
+python -m scripts.prepare_mixed_acceptance \
+  --config /private/path/mixed.toml --output-dir /private/tmp/ao-p4
+python -m scripts.run_mixed_acceptance \
+  --case-dir /private/tmp/ao-p4/concurrent --run-real-clients
+python -m scripts.run_mixed_acceptance \
+  --case-dir /private/tmp/ao-p4/routing --run-real-clients
+python -m scripts.run_mixed_acceptance \
+  --case-dir /private/tmp/ao-p4/conflict --run-real-clients
+python -m scripts.run_mixed_acceptance \
+  --case-dir /private/tmp/ao-p4/cancellation --run-real-clients
+```
+
+`concurrent` pins the left producer to Codex and right producer to Claude, with
+disjoint edits, exact `19\n`/`23\n` artifacts and independent checks. The dependent
+Codex consumer receives only declared immutable inputs and creates the Unicode
+summary. `routing` repeats that graph with task-level ordered candidate lists,
+alternating first preference so both adapters execute. The verifier requires both
+candidates eligible, the first selected, matching launched profile/adapter/version
+and recorded reasons; it does not infer routing from output labels.
+
+Both cases require submitted live client sessions, distinct attempts/workspaces/
+containers, matching image and owner labels, and one engine response showing both
+containers running. Engine identity/version and host details are retained. The
+observer detaches and reconnects with increasing event IDs while the same live
+identities continue. Claude uses Read/Edit/Write only, with no policy widening or
+shell probe. If it finishes too early for overlap/reconnect observation, the case
+is inconclusive and fails; capacity settings alone never prove overlap. Codex's
+bounded probe supplies an observation window without granting Claude new tools.
+
+Producer acceptance and snapshot events must precede consumer launch. The driver
+verifies exact producer/artifact/input bindings, snapshot/copied bytes, recorded
+workspace bases, serialized integration order and combined checks at the final
+integrated checkpoint. `conflict` instead accepts both different `shared.txt`
+edits, retains both task results, reports conflicted integration/unapplied bundles
+and skipped combined checks. `cancellation` observes both live clients before
+cancelling and requires terminal state within twelve seconds with confirmed
+per-attempt cleanup and removed containers. Claude's file-only graph establishes
+container cleanup, not survival/removal of a shell-created tool. An unrelated
+host control must survive, dedicated supervisors stop, and branch/HEAD/index/
+diff/file snapshots must match. Concurrent, routing and cancellation sources
+include staged, unstaged and untracked operator changes.
+
+Run Claude's separate bounded real-tool diagnostics explicitly with fresh private
+directories. These use the previously documented diagnostic Bash variant, not a
+new production shell profile:
+
+```sh
+python -m scripts.probe_container_claude --config /private/path/mixed.toml \
+  --case cancellation --output-dir /private/tmp/ao-p4-claude-cancel --run-real
+python -m scripts.probe_container_claude --config /private/path/mixed.toml \
+  --case forced --output-dir /private/tmp/ao-p4-claude-forced --run-real
+```
+
+Retain real client/tool identities, forced live-child death, continuing heartbeat
+before scope removal, bounded cleanup and surviving unrelated host/container
+controls. These observations must pass separately; graph cancellation does not
+stand in for forced-client-death evidence.
+
+Every case has fresh state, request identity and private captures; a previously
+attempted case is refused. Failures retain evidence and request production-owned
+cancellation/shutdown. No saved PID is signalling authority and unresolved cleanup
+holds cannot be cleared by the driver. Exit 0 means only that individual case
+passed; `phase4_complete` stays false, manual attachment stays blocked and the
+separate forced-cleanup diagnostic stays `not_run` in graph results. Do not
+relabel failures or automatically retry inconclusive work.
+
+Audit retained evidence without configuration/executable discovery or service
+startup using a separate record:
+
+```sh
+python -m scripts.run_mixed_acceptance \
+  --case-dir /private/tmp/ao-p4/concurrent --verify-only
+```
+
+Keep raw transcripts, SQLite state, engine/container records, exact invocations,
+source baselines, routing, handoffs, integration/check reports and results outside
+Git. Output can contain sensitive account information. Missing required evidence
+is failure, and an offline audit never overwrites the original result. Before
+Phase 4 closure, retain passing evidence for all four graphs, both Claude cleanup
+diagnostics and a newly verified real manual mode with explicit operator input,
+single ownership, same-session wait reconnect, capacity retention, independent
+progress and cancellation. Phase 5 recovery and broader platform support remain
+deferred. No Codex compatibility claim changes with this harness.

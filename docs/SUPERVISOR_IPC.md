@@ -189,3 +189,10 @@ Client output may echo values and is retained privately; escaped output is not
 redacted. Offline inspection and read-only replay require no executable discovery,
 service start or schema writes. Current production Codex exec/Claude print modes
 continue to reject manual input and resume.
+
+Phase 4 step 7's mixed acceptance driver uses these existing production methods
+for start, inspect, subscribe, cancel and supervisor shutdown; it adds no control
+operation or acknowledgement semantics. Real manual-input acceptance remains
+blocked until an independently verified mode supplies it. Fixture inspection
+claims and uncertain-delivery tests do not enable current Codex/Claude input.
+See [the opt-in evidence procedure](CLI_ACCEPTANCE.md#phase-4-opt-in-mixed-client-acceptance).

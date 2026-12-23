@@ -464,3 +464,21 @@ schema-2 run reports. Runtime labels come from engine-owned launch evidence;
 historical missing versions remain unknown. Durable event schema v1 is unchanged.
 Offline history requires neither runtime discovery nor schema writes. See
 [IPC schemas](SUPERVISOR_IPC.md#inspection-controls-v2).
+
+## Mixed-client acceptance boundary
+
+Phase 4 step 7's opt-in mixed fixtures use the same production CLI driver,
+supervisor, registry, PTY backend, snapshot/integration and independent checks.
+Pinned and ordered-candidate cases verify actual launched identities against
+durable selection evidence. Overlap requires two submitted client sessions and
+one engine response showing distinct running containers with their own image,
+owner label and workspace mount. This observation does not grant Claude shell
+tools or establish manual-input support. Reconnect requires unchanged live
+attempt/session/client/workspace/container identities.
+
+Conflicts retain accepted task evidence; cancellation retains cleanup fences.
+Source snapshots cover branch/HEAD, index, diffs and tracked/untracked bytes,
+including dirty sources. Retained evidence is private and opt-in execution is
+separate from test discovery. Missing real manual-input and mixed execution
+evidence leave Phase 4 open; Phase 5 recovery remains deferred. See
+[acceptance gates](CLI_ACCEPTANCE.md#phase-4-opt-in-mixed-client-acceptance).

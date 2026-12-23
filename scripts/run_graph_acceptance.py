@@ -42,10 +42,14 @@ def replay_ids(path: Path) -> list[int]:
 
 
 class Acceptance:
+    cases: tuple[str, ...] = CASES
+    phase_key = "phase3_complete"
+    concurrent_cases: tuple[str, ...] = ("concurrent",)
+
     def __init__(self, directory: Path, *, verify_only: bool = False) -> None:
         self.directory = directory
         self.case = read(directory / "case.json")
-        require(self.case["case"] in CASES, "unknown acceptance case")
+        require(self.case["case"] in self.cases, "unknown acceptance case")
         if not verify_only:
             require(not (directory / "started.json").exists(), "case already attempted")
             require(not (directory / "result.json").exists(), "case already attempted")
@@ -57,15 +61,19 @@ class Acceptance:
             "--config",
             str(directory / "config.toml"),
         ]
-        self.profile = load_config(directory / "config.toml").select_client(
-            read(directory / "graph.json")["client_profile"], needs_write=True
+        self.profile = (
+            None
+            if verify_only
+            else load_config(directory / "config.toml").select_client(
+                read(directory / "graph.json")["client_profile"], needs_write=True
+            )
         )
         self.run_id = ""
         self.sequence = 0
         self.attachments: list[subprocess.Popen[bytes]] = []
         self.report: dict[str, Any] = {
             **self.case,
-            "phase3_complete": False,
+            self.phase_key: False,
             "real_acceptance_run": True,
             "status": "failed",
             "started_monotonic": time.monotonic(),
@@ -144,6 +152,7 @@ class Acceptance:
     def containers(
         self, live: list[dict[str, Any]], label: str = "overlap"
     ) -> list[dict[str, Any]]:
+        assert self.profile is not None
         settings = self.profile.container
         assert settings is not None
         ids = [item["scope"]["container_id"] for item in live]
@@ -235,11 +244,13 @@ class Acceptance:
 
     def verify_final(self, final: Any) -> None:
         case = self.case["case"]
-        expected = {"concurrent": "succeeded", "conflict": "failed", "cancellation": "cancelled"}[
-            case
-        ]
+        expected = (
+            "succeeded"
+            if case in self.concurrent_cases
+            else {"conflict": "failed", "cancellation": "cancelled"}[case]
+        )
         require(final["run"]["record"]["state"] == expected, "wrong aggregate outcome")
-        count = 3 if case == "concurrent" else 2
+        count = 3 if case in self.concurrent_cases else 2
         require(len(final["attempts"]) == count, "unexpected attempt count")
         require(len(final["cleanup"]) == count, "missing per-attempt cleanup")
         for event in final["cleanup"]:
@@ -385,7 +396,7 @@ class Acceptance:
             == read(self.directory / "source-before.json"),
             "source changed",
         )
-        if self.case["case"] == "concurrent":
+        if self.case["case"] in self.concurrent_cases:
             require(original.get("reconnected"), "missing live reconnect")
             require(
                 replay_ids(self.directory / "attach-reconnected.stdout")[0]
@@ -405,7 +416,7 @@ class Acceptance:
                 "case": self.case["case"],
                 "run_id": self.run_id,
                 "original_driver_status": original["status"],
-                "phase3_complete": False,
+                self.phase_key: False,
                 "real_acceptance_run": True,
                 "source_preserved": True,
                 "verifier_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
@@ -438,23 +449,15 @@ class Acceptance:
             require(len({row["attempt"] for row in live}) == 2, "shared attempt")
             self.containers(live)
             self.report["overlap"] = live
-            if self.case["case"] == "concurrent":
+            if self.case["case"] in self.concurrent_cases:
                 self.detach_reconnect(live)
             elif self.case["case"] == "cancellation":
                 action = time.monotonic()
                 self.report["cancel_ack"] = self.cli("run", "cancel", self.run_id, retain="cancel")
                 self.until(lambda: self.inspect()["run"]["record"]["state"] in TERMINAL, 12)
                 self.report["cancellation_seconds"] = time.monotonic() - action
-                for item in live:
-                    beats = (
-                        (Path(item["workspace"]) / f"{item['key']}-heartbeat.txt")
-                        .read_text()
-                        .splitlines()
-                    )
-                    require(
-                        float(beats[-1]) < item["tool"]["expires_monotonic"] - 5,
-                        "tool reached self-expiry; cancellation inconclusive",
-                    )
+                require(self.report["cancellation_seconds"] < 12, "cancellation deadline exceeded")
+                self.verify_cancelled(live)
             else:
                 self.until(lambda: self.inspect()["run"]["record"]["state"] in TERMINAL, 240)
             final = self.inspect("final")
@@ -514,11 +517,21 @@ class Acceptance:
                     "case": self.case["case"],
                     "status": self.report["status"],
                     "evidence": str(self.directory),
-                    "phase3_complete": False,
+                    self.phase_key: False,
                 }
             )
         )
         return 0 if self.report["status"] == "passed" else 1
+
+    def verify_cancelled(self, live: list[dict[str, Any]]) -> None:
+        for item in live:
+            beats = (
+                (Path(item["workspace"]) / f"{item['key']}-heartbeat.txt").read_text().splitlines()
+            )
+            require(
+                float(beats[-1]) < item["tool"]["expires_monotonic"] - 5,
+                "tool reached self-expiry; cancellation inconclusive",
+            )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

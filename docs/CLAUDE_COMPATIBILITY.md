@@ -1,5 +1,14 @@
 # Claude PTY compatibility: Phase 4, Step 1
 
+Phase 4 step 7 adds a production mixed-client acceptance harness; see
+[the procedure](CLI_ACCEPTANCE.md#phase-4-opt-in-mixed-client-acceptance).
+Its Claude tasks preserve the registered file-only print invocation. New
+deterministic fixture tests add no real-client evidence or compatibility claims.
+Real mixed-client cases have not been run for this implementation. Live approval,
+wait reconnect and controlled manual input remain blocked; Phase 4 is incomplete.
+The existing opt-in forced-death diagnostic remains separate from production
+file-tool tasks and does not enable Bash or manual input for them.
+
 ## Decision
 
 Authenticated probes establish a viable **bounded one-shot print/stream-JSON

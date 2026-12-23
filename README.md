@@ -66,8 +66,12 @@ Phase 4 step 5 adds durable backend inspection requests, exclusive input claims,
 and delivery journaling for verified manual modes. Current Codex exec and Claude
 print profiles still disable live input. Step 6 exposes client-labelled history,
 intervention counts, versioned IPC inspection controls and reports. Attachments
-remain read-only by default. Real mixed-client/manual-input acceptance remains
-step 7. See [inspection semantics](DEVELOPMENT.md#durable-inspection-and-manual-control-phase-4-step-5).
+remain read-only by default. Step 7 adds opt-in production mixed-client acceptance
+fixtures for pinned/routed graphs, reconnect, conflicts and cancellation. Real
+mixed-client execution has not been certified by these fixtures; the required
+manual-input gate remains blocked by both registered modes. Phase 4 stays open.
+See [the procedure and gates](docs/CLI_ACCEPTANCE.md#phase-4-opt-in-mixed-client-acceptance)
+and [inspection semantics](DEVELOPMENT.md#durable-inspection-and-manual-control-phase-4-step-5).
 
 See [inspection CLI controls](DEVELOPMENT.md#inspection-cli-ipc-and-reports-phase-4-step-6)
 for exact-request actions and uncertain-delivery semantics.
