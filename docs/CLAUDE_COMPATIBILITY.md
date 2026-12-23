@@ -4,8 +4,13 @@ Phase 4 step 7 adds a production mixed-client acceptance harness; see
 [the procedure](CLI_ACCEPTANCE.md#phase-4-opt-in-mixed-client-acceptance).
 Its Claude tasks preserve the registered file-only print invocation. New
 deterministic fixture tests add no real-client evidence or compatibility claims.
-Real mixed-client cases have not been run for this implementation. Live approval,
-wait reconnect and controlled manual input remain blocked; Phase 4 is incomplete.
+All four real mixed-client cases and both separate Claude cleanup diagnostics
+passed on 2026-12-23; see the [retained results](CLI_ACCEPTANCE.md#verified-phase-4-partial-results-2026-12-23).
+A separate interactive candidate completed one operator-approved file write, with
+exact bytes and confirmed container removal. It is not a registered production
+mode: supervisor claims, wait reconnect, capacity and cancellation acceptance are
+still missing. Live approval and controlled attachment remain unsupported by the
+registered print mode; Phase 4 is incomplete.
 The existing opt-in forced-death diagnostic remains separate from production
 file-tool tasks and does not enable Bash or manual input for them.
 

@@ -35,7 +35,13 @@ def read(path: Path) -> Any:
 
 
 def replay_ids(path: Path) -> list[int]:
-    records = [json.loads(line) for line in path.read_text().splitlines() if line.startswith("{")]
+    # Attachment also presents arbitrary client output, including incomplete JSON
+    # records. Only the orchestrator's versioned event envelope carries a cursor.
+    records = [
+        json.loads(line)
+        for line in path.read_text().splitlines()
+        if line.startswith('{"version": 1, "id": ')
+    ]
     ids = [row["id"] for row in records if isinstance(row, dict) and "id" in row]
     require(ids and ids == sorted(set(ids)), "missing or unordered attachment replay")
     return ids
@@ -470,6 +476,8 @@ class Acceptance:
             OSError,
             ValueError,
             RuntimeError,
+            KeyError,
+            TypeError,
             subprocess.SubprocessError,
             TimeoutError,
         ) as error:

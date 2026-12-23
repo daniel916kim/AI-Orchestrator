@@ -1596,4 +1596,16 @@ Step 7 validation: 407 automated tests ran successfully, with 44 opt-in checks
 skipped; all eight new acceptance-driver tests passed. Ruff lint/format, strict
 mypy for application and application/tests/scripts, dependency consistency,
 application and acceptance-script CLI help, version and diff checks passed.
-Real client acceptance, native sandbox and container opt-in checks were not run.
+Real client acceptance, native sandbox and container opt-in checks were not run
+for that initial implementation validation.
+
+On 2026-12-23 all four real mixed graphs and both separate Claude cleanup
+diagnostics passed; all four offline audits passed too. A real interactive
+candidate also completed one explicitly approved file write, but production
+manual-mode registration and supervisor/CLI wait acceptance remain outstanding.
+See [the exact results and private evidence locations](docs/CLI_ACCEPTANCE.md#verified-phase-4-partial-results-2026-12-23).
+The updated suite ran 409 tests successfully (seven opt-in checks skipped).
+Attachment displays each committed transcript span separately from its versioned
+event record; client JSON fragments are not acceptance replay cursors. The mixed
+verifier reads workspace bases from run-scoped database records, since CLI
+inspection deliberately omits that collection.

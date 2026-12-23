@@ -431,8 +431,9 @@ containers.
 
 ## Phase 4 opt-in mixed-client acceptance
 
-The step 7 harness is implemented; **new real mixed-client results are not yet
-recorded**. Phase 4 remains incomplete. Neither registered Codex exec nor Claude
+The step 7 harness is implemented; **all four real graph cases and both separate
+Claude cleanup diagnostics passed on 2026-12-23**. See the retained results below.
+Phase 4 remains incomplete. Neither registered Codex exec nor Claude
 print mode supports live input, so genuine approval, reconnect during a supported
 wait, and controlled manual attachment are blocked required gates. The driver
 records that limitation even when an individual graph case passes. Deterministic
@@ -530,3 +531,52 @@ diagnostics and a newly verified real manual mode with explicit operator input,
 single ownership, same-session wait reconnect, capacity retention, independent
 progress and cancellation. Phase 5 recovery and broader platform support remain
 deferred. No Codex compatibility claim changes with this harness.
+
+### Verified Phase 4 partial results (2026-12-23)
+
+The production CLI passed these cases on macOS 26.3 arm64, Python 3.12.13,
+Docker 29.9.2, engine `588d4f8c-754f-430f-bdc2-91fdf5ec0dd8`, with the exact
+Codex and Claude image/version registrations above. Existing, separate
+client-managed login volumes were used; no credentials were copied.
+
+| Case | Result | Private evidence directory |
+|---|---|---|
+| Pinned mixed graph | Passed: overlap, same-session observer reconnect, handoffs, integration and combined checks | `/private/tmp/ao-p4-1223b/concurrent` |
+| Ordered capability routing | Passed: both eligible, first candidate selected, actual launches match persisted decisions | `/private/tmp/ao-p4-1223b/routing` |
+| Conflicting edits | Passed: both task results accepted, integration conflict retained, combined checks skipped | `/private/tmp/ao-p4-1223/conflict` |
+| Two-client cancellation | Passed in 0.829 seconds, with confirmed cleanup | `/private/tmp/ao-p4-1223/cancellation` |
+| Claude real-tool cancellation | Passed: heartbeat stopped, removal in 0.520 seconds | `/private/tmp/ao-p4-20261223/claude-cancellation` |
+| Claude forced client death | Passed: surviving tool removed in 0.814 seconds | `/private/tmp/ao-p4-20261223/claude-forced` |
+
+All four graphs preserved source branch/HEAD, index and file snapshots, retained
+the unrelated control and stopped their dedicated supervisor. Separate host and
+container controls survived both Claude diagnostics. All four graph results also
+passed executable-free `--verify-only` audits. Each original result still says
+`phase4_complete: false`; separate diagnostic evidence does not rewrite graph
+results' `forced_cleanup: not_run` fields.
+
+Two earlier case attempts remain failed, with evidence preserved: the first
+concurrent attempt encountered transcript JSON fragments joined to event records;
+the first routing attempt exposed a verifier assumption that CLI inspection
+included workspace records. Attachment now separates spans from event metadata,
+the replay reader selects versioned event envelopes, and workspace verification
+reads exact run-scoped records from the retained database. Fresh cases passed
+after these corrections; original failed results were not relabelled.
+
+A separate interactive Claude candidate displayed a real file-write approval.
+After explicit operator workspace trust and one-file approval, `result.txt`
+contained exactly `manual probe\n`; the owned container was removed. This is
+protocol research, not production acceptance: onboarding, full-screen redraws,
+exclusive supervisor claims, wait reconnect, capacity retention, independent
+progress and cancellation during that wait are not yet verified together.
+Neither registered production mode gains live input from this observation.
+Private captures and operator decisions are under
+`/private/tmp/ao-p4-20261223/interactive-container-manual`.
+
+Validation: 409 automated tests ran successfully, with seven opt-in checks skipped;
+all 19 CLI subprocess tests ran and passed with PTY/socket access. Ruff lint/format,
+strict application/test/script mypy, dependency consistency, CLI help/version and
+diff checks passed. A private acceptance manifest and evidence archive are retained
+under `.ai-orchestrator/compatibility/phase4-20261223/`, outside tracked Git content.
+Phase 4 remains open for the production manual-mode implementation and its real
+supervisor/CLI acceptance; Phase 5 recovery remains deferred.

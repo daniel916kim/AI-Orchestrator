@@ -190,6 +190,11 @@ redacted. Offline inspection and read-only replay require no executable discover
 service start or schema writes. Current production Codex exec/Claude print modes
 continue to reject manual input and resume.
 
+CLI presentation separates each transcript span from the following JSON event
+with a newline, including spans ending mid-line. Transcript text can itself be
+partial JSON. Acceptance replay selects versioned event envelopes rather than
+treating every JSON-looking output line as an event; IPC event schemas are unchanged.
+
 Phase 4 step 7's mixed acceptance driver uses these existing production methods
 for start, inspect, subscribe, cancel and supervisor shutdown; it adds no control
 operation or acknowledgement semantics. Real manual-input acceptance remains

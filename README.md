@@ -68,8 +68,11 @@ print profiles still disable live input. Step 6 exposes client-labelled history,
 intervention counts, versioned IPC inspection controls and reports. Attachments
 remain read-only by default. Step 7 adds opt-in production mixed-client acceptance
 fixtures for pinned/routed graphs, reconnect, conflicts and cancellation. Real
-mixed-client execution has not been certified by these fixtures; the required
-manual-input gate remains blocked by both registered modes. Phase 4 stays open.
+mixed-client acceptance passed on 2026-12-23 for the registered images on macOS
+26.3 arm64: pinned/routed graphs, verified handoffs, combined validation, live
+reconnect, conflicts and two-client cancellation. Separate Claude real-tool
+cancellation and forced-death cleanup diagnostics passed. The required
+manual-input gate remains blocked by both registered production modes. Phase 4 stays open.
 See [the procedure and gates](docs/CLI_ACCEPTANCE.md#phase-4-opt-in-mixed-client-acceptance)
 and [inspection semantics](DEVELOPMENT.md#durable-inspection-and-manual-control-phase-4-step-5).
 

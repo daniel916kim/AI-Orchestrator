@@ -75,7 +75,9 @@ def present(event: Event, store: Store) -> None:
                     raise ProtocolError("transcript ended before committed output")
                 remaining -= len(chunk)
                 print(safe_display(decoder.decode(chunk)), end="", flush=True)
-            print(safe_display(decoder.decode(b"", final=True)), end="", flush=True)
+            # A committed span can end mid-line. Keep event metadata on its own
+            # line even when the client's next bytes have not arrived yet.
+            print(safe_display(decoder.decode(b"", final=True)), flush=True)
         finally:
             os.close(descriptor)
 

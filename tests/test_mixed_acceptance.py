@@ -209,14 +209,31 @@ class MixedAcceptanceTests(unittest.TestCase):
             "client_selections": selections,
             "clients": clients,
             "submission": {"base_commit": graph.base_revision},
-            "workspaces": [{"record": {"base_commit": graph.base_revision}}],
         }
 
     def test_verifier_rejects_fallback_version_drift_and_changed_base(self) -> None:
         self.prepare()
         for case in ("concurrent", "routing"):
             acceptance = MixedAcceptance(self.evidence / case, verify_only=True)
+            acceptance.run_id = "fixture-run"
             final = self.selection_final(acceptance)
+            with Database(acceptance.directory / "state") as database:
+                database.connection.execute("PRAGMA foreign_keys=OFF")
+                for task in final["graph"]:
+                    key = task["task_id"]
+                    database.connection.execute(
+                        "INSERT INTO workspaces VALUES (?,?,?,?,?,?)",
+                        (
+                            key,
+                            key,
+                            key,
+                            acceptance.run_id,
+                            str(self.root / key),
+                            json.dumps(
+                                {"record": {"base_commit": final["submission"]["base_commit"]}}
+                            ),
+                        ),
+                    )
             # Common result/handoff/cleanup validation has its own production tests.
             with patch.object(Acceptance, "verify_final"):
                 acceptance.verify_final(final)
@@ -231,8 +248,17 @@ class MixedAcceptanceTests(unittest.TestCase):
                     changed[collection][0][field] = value
                     with self.assertRaises(RuntimeError):
                         acceptance.verify_final(changed)
-                final["workspaces"][0]["record"]["base_commit"] = "wrong"
+                with Database(acceptance.directory / "state") as database:
+                    database.connection.execute(
+                        "UPDATE workspaces SET payload=?",
+                        (json.dumps({"record": {"base_commit": "wrong"}}),),
+                    )
                 with self.assertRaisesRegex(RuntimeError, "run base"):
+                    acceptance.verify_final(final)
+                with Database(acceptance.directory / "state") as database:
+                    database.connection.execute("PRAGMA foreign_keys=OFF")
+                    database.connection.execute("DELETE FROM workspaces")
+                with self.assertRaisesRegex(RuntimeError, "workspace evidence"):
                     acceptance.verify_final(final)
 
     def test_handoff_verifier_uses_current_schema_and_rejects_swapped_bindings(self) -> None:

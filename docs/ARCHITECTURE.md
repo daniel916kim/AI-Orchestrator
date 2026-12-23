@@ -479,6 +479,8 @@ attempt/session/client/workspace/container identities.
 Conflicts retain accepted task evidence; cancellation retains cleanup fences.
 Source snapshots cover branch/HEAD, index, diffs and tracked/untracked bytes,
 including dirty sources. Retained evidence is private and opt-in execution is
-separate from test discovery. Missing real manual-input and mixed execution
-evidence leave Phase 4 open; Phase 5 recovery remains deferred. See
+separate from test discovery. Real pinned/routed, conflict and cancellation graphs
+and separate Claude real-tool cleanup diagnostics passed on 2026-12-23. A separate
+interactive approval probe does not register a production manual mode. Missing
+real supervisor/CLI manual-attachment acceptance leaves Phase 4 open; Phase 5 recovery remains deferred. See
 [acceptance gates](CLI_ACCEPTANCE.md#phase-4-opt-in-mixed-client-acceptance).

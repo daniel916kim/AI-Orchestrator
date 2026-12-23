@@ -207,8 +207,21 @@ class MixedAcceptance(Acceptance):
         require(len(clients) == len(graph["tasks"]), "missing launch evidence")
         base = final["submission"]["base_commit"]
         require(base == graph["base_revision"], "wrong submitted base")
-        for workspace in final["workspaces"]:
-            require(workspace["record"]["base_commit"] == base, "workspace not at run base")
+        # CLI inspection deliberately omits workspace records. Read the retained
+        # run-scoped evidence directly, including during executable-free audits.
+        with Database(self.directory / "state", read_only=True) as database:
+            workspaces = database.connection.execute(
+                "SELECT task_id,payload FROM workspaces WHERE run_id=?", (self.run_id,)
+            ).fetchall()
+        require(
+            len(workspaces) == len(graph["tasks"])
+            and {row[0] for row in workspaces} == {row["task_id"] for row in final["graph"]},
+            "missing or unexpected workspace evidence",
+        )
+        for _, payload in workspaces:
+            require(
+                json.loads(payload)["record"]["base_commit"] == base, "workspace not at run base"
+            )
         for task in final["graph"]:
             key, task_id = task["task_key"], task["task_id"]
             selection = selections[task_id]
