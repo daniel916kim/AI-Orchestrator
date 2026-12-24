@@ -53,6 +53,13 @@ readiness and wait reasons, capacity, dispatch reservations, handoff snapshots a
 deliveries, coordinator requests, integration steps/unapplied bundles, combined
 check definitions/evidence and digest-bound report references. Private clarification
 answers and answer paths are excluded; answers remain private launch context.
+Inspection also includes `startup_retries`: the saved owner, failed attempt, fresh
+dispatch/attempt/workspace/session IDs, carried active seconds,
+authorization/consumption timestamps and `authorized`, `consumed` or `abandoned`
+state. These are additive result fields; IPC versions are unchanged. See
+[startup retry policy](ARCHITECTURE.md#startup-retries) for eligibility and recovery
+semantics.
+
 Version-3 graphs add optional ordered `client_candidates` and `requirements.usage`.
 Omitting `client_profile` opts into capability selection. Explicit pins remain
 pinned, capacity does not affect routing, and no eligible profile rejects admission
@@ -88,9 +95,10 @@ original recovery outcome. Other uncertain resources keep their own holds.
 Inspection remains read-only and never invokes cleanup or engines. Unresolved
 recovery holds fence launch.
 For list pagination, supply the last returned `record.id` as `after`; an empty
-page ends pagination. Inspect collections currently cap at 64 records; graph admission bounds tasks
-to that limit and dispatch creates at most one attempt per task. Raw transcripts and reports remain private file
-references. Output events identify committed transcript offsets, not terminal
+page ends pagination. Graph admission bounds tasks to 64, with at most two attempts
+per task. Inspection retains up to 128 attempt/session/reservation records within
+the response byte budget; other collection limits vary by record type. Raw
+transcripts and reports remain private file references. Output events identify committed transcript offsets, not terminal
 commands to execute. Consumers must escape displayed terminal content.
 List/inspect presentation budgets are 240 KiB, leaving room for the IPC envelope.
 If inspection needs further reduction, `omitted` records how many trailing entries

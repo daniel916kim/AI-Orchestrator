@@ -7,7 +7,7 @@ from uuid import UUID
 
 from ai_orchestrator.config import AppConfig
 from ai_orchestrator.domain.events import CleanupObserved
-from ai_orchestrator.domain.states import AttemptState
+from ai_orchestrator.domain.states import AttemptState, TaskState
 from ai_orchestrator.execution import ExecutionRequest
 from ai_orchestrator.storage.database import Database
 from ai_orchestrator.storage.repositories import Store
@@ -16,6 +16,7 @@ from .backend import PtyExecutionBackend, PtyExecutionHandle
 from .coordinator import Coordinator, Dispatch, OwnershipError
 from .handoffs import HandoffError, Handoffs
 from .integration import Integration
+from .retry import StartupRetries, proven_startup_failure
 from .run_validation import RunValidator
 from .scheduler import TERMINAL_TASKS
 from .submission import PreparedSubmission, RunSpec, prepare_submission
@@ -51,6 +52,7 @@ class RunPool:
         self.validation = asyncio.Semaphore(1)
         self.cancellation: asyncio.Task[None] | None = None
         self.integration_cancel = threading.Event()
+        self.retry_cancel = asyncio.Event()
         self.integration_job: asyncio.Task[bool] | None = None
         self.integration_done = asyncio.Event()
         self.finalization_job: asyncio.Task[None] | None = None
@@ -161,11 +163,40 @@ class RunPool:
             # worker. The cancellation sweep cannot yet see this new handle.
             if self.cancelled:
                 await handle.cancel("operator cancellation during client startup")
-            await handle.collect_result()
+            result = await handle.collect_result()
             self.coordinator.finish(
                 dispatch.id, cleanup_confirmed=handle.cleanup_confirmed, at=now()
             )
             if not handle.cleanup_confirmed or self.cancelled:
+                return
+            if proven_startup_failure(result.submission, result.failure):
+                retries = StartupRetries(self.coordinator)
+                budget = (
+                    self.spec.tasks[
+                        self.store.db.connection.execute(
+                            "SELECT position FROM submitted_tasks WHERE task_id=?",
+                            (str(dispatch.task_id),),
+                        ).fetchone()[0]
+                    ]
+                    .execution.limits.apply(self.store.runs.get(dispatch.run_id).limits)
+                    .active_seconds_per_task
+                )
+                if retries.authorize(dispatch, budget=budget, at=now()):
+                    # Bounded backoff is outside every database transaction. Cancellation
+                    # wakes the wait and the coordinator rechecks all fences at consumption.
+                    try:
+                        await asyncio.wait_for(self.retry_cancel.wait(), timeout=0.1)
+                    except TimeoutError:
+                        pass
+                    if self.cancelled:
+                        return
+                    replacement = retries.consume(dispatch.task_id, at=now())
+                    if replacement is not None:
+                        await self._attempt(replacement)
+                        return
+                task_record = self.store.tasks.get(dispatch.task_id)
+                if task_record.state is TaskState.RUNNING:
+                    self.store.tasks.transition(task_record, TaskState.FAILED, at=now())
                 return
             attempt = self.store.attempts.get(dispatch.attempt_id)
             if attempt.state is AttemptState.RUNNING:
@@ -334,6 +365,7 @@ class RunPool:
             self.failed = True
         self.cancelled = True
         self.integration_cancel.set()
+        self.retry_cancel.set()
         if self.cancellation is None:
             self.cancellation = asyncio.create_task(self._cancel_owned())
 
@@ -351,7 +383,7 @@ class RunPool:
             await asyncio.gather(self.integration_job, return_exceptions=True)
             await self.integration_done.wait()
         # A collected attempt may still be queued for validation when the fence lands.
-        for attempt_id in self.jobs:
+        for attempt_id in self.jobs.keys() | self.handles.keys():
             try:
                 attempt = self.store.attempts.get(attempt_id)
             except KeyError:

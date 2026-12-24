@@ -325,7 +325,11 @@ class TaskRepository(Records[Task]):
             if (
                 previous.state is not TaskState.RUNNING
                 or self.db.connection.execute(
-                    "SELECT 1 FROM attempts WHERE task_id=?", (str(previous.id),)
+                    "SELECT 1 FROM attempts WHERE task_id=? AND NOT EXISTS "
+                    "(SELECT 1 FROM startup_retries r WHERE r.task_id=attempts.task_id "
+                    "AND r.state='consumed' AND NOT EXISTS "
+                    "(SELECT 1 FROM attempts a WHERE a.id=r.attempt_id))",
+                    (str(previous.id),),
                 ).fetchone()
             ):
                 raise ValueError("brief binding requires a reserved task without attempts")

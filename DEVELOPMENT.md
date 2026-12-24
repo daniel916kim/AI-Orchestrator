@@ -53,6 +53,17 @@ To type-check the fixture and tests as well as application code:
 mypy --cache-dir=/dev/null src/ai_orchestrator tests scripts
 ```
 
+## Documentation maintenance
+
+Keep reference docs focused on current behavior, supported configurations,
+limitations and reproducible commands. Update the relevant section in place and
+link to it from other docs instead of repeating the same explanation.
+
+Put execution histories, dated validation results, test counts, private paths,
+checkpoint hashes and investigation notes in the ignored `plans/archive/`
+directory. Keep phase progress in the local plans and summarize verification in
+review notes.
+
 ## Configuration and local storage
 
 The application CLI selects configuration and state explicitly. See [the example TOML](examples/orchestrator.toml) for accepted

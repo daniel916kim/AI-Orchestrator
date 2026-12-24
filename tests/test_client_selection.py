@@ -390,7 +390,7 @@ class SelectionTests(unittest.TestCase):
             "BEGIN; DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
             "DROP TABLE client_selections; "
             "DROP TABLE recovery_events; DROP TABLE recovery_records; "
-            "DROP TABLE supervisor_instances; "
+            "DROP TABLE supervisor_instances; DROP TABLE startup_retries; "
             + ddl
             + "INSERT INTO run_submissions_old SELECT * FROM run_submissions; "
             "DROP TABLE run_submissions; "

@@ -2,6 +2,7 @@
 
 import asyncio
 import concurrent.futures
+import errno
 import json
 import queue
 import threading
@@ -70,6 +71,7 @@ from ai_orchestrator.transport.container import ContainerScope
 from ai_orchestrator.transport.pty import PtyConfig, PtyTransport
 
 from .inspection import Inspections
+from .retry import carried_seconds, proven_startup_failure
 from .submission import SpecificationError, TaskSpec
 from .workspaces import write_private_json
 
@@ -629,7 +631,11 @@ class _Worker:
                         self.request.workspace.path.parent / "metadata" / "spec.json"
                     )
                     self.limits = specification.limits.apply(self.limits)
-                self.clock = ActiveClock.start(self.handle.owner, time.monotonic())
+                self.clock = replace(
+                    ActiveClock.start(self.handle.owner, time.monotonic()),
+                    elapsed=carried_seconds(self.store, self.handle.owner.attempt_id),
+                )
+                self.carried_active = self.clock.elapsed
                 try:
                     self._execute()
                 except Exception as error:
@@ -725,6 +731,7 @@ class _Worker:
 
     def _execute(self) -> None:
         self._timing()
+        self._observe(Diagnostic("startup_started", "Fresh execution owner started"))
         container = self.request.profile.container
         if container is not None:
             factory = self.handle.backend.boundary_factory
@@ -771,12 +778,25 @@ class _Worker:
             )
         if not invocation.requires_process_exit:
             raise BackendError("initial backend requires one-shot process exit")
-        if self.clock.seconds(time.monotonic()) >= self.options.startup_seconds:
+        if (
+            self.clock.seconds(time.monotonic()) - self.carried_active
+            >= self.options.startup_seconds
+        ):
             raise _Abort("startup_deadline")
         if self.boundary is not None:
-            self.boundary.verify_version(self.request.client_version, self.request.workspace.path)
-            invocation = self.boundary.prepare(invocation)
-            if self.clock.seconds(time.monotonic()) >= self.options.startup_seconds:
+            try:
+                self.boundary.verify_version(
+                    self.request.client_version, self.request.workspace.path
+                )
+                invocation = self.boundary.prepare(invocation)
+            except OSError as error:
+                if error.errno in (errno.EAGAIN, errno.ENOMEM, errno.ETIMEDOUT):
+                    raise _Abort("startup_transient") from error
+                raise
+            if (
+                self.clock.seconds(time.monotonic()) - self.carried_active
+                >= self.options.startup_seconds
+            ):
                 raise _Abort("startup_deadline")
         evidence = self.store.db.paths.directory("invocations") / f"{self.handle.session_id}.json"
         if evidence.exists() or evidence.is_symlink():
@@ -834,10 +854,21 @@ class _Worker:
             grace=self.options.grace_seconds,
             transcript_cap=self.limits.transcript_bytes_per_session,
         )
-        self.transport = PtyTransport(config, on_output=self._receive)
+        try:
+            self.transport = PtyTransport(config, on_output=self._receive)
+        except OSError as error:
+            if error.errno in (errno.EAGAIN, errno.ENOMEM, errno.ETIMEDOUT):
+                raise _Abort("startup_transient") from error
+            raise
         if self.handle._cancel.is_set():
             raise _Abort("cancelled")
-        self._update_attempt(replace(self.attempt, submission=SubmissionState.UNKNOWN))
+        if self.clock.seconds(time.monotonic()) >= self.limits.active_seconds_per_task:
+            raise _Abort("active_deadline")
+        with self.store.db.transaction():
+            self._observe(
+                Diagnostic("submission_intent", "Client launch may execute supplied task")
+            )
+            self._update_attempt(replace(self.attempt, submission=SubmissionState.UNKNOWN))
         self.handle._notify()
         self.spawn_attempted = True
         self.transport.__enter__()
@@ -878,7 +909,7 @@ class _Worker:
         if remaining <= 0:
             raise _Abort("active_deadline")
         if self.attempt.submission is not SubmissionState.SUBMITTED:
-            startup = self.options.startup_seconds - elapsed
+            startup = self.options.startup_seconds - (elapsed - self.carried_active)
             if startup <= 0:
                 raise _Abort("startup_deadline")
             remaining = min(remaining, startup)
@@ -1414,7 +1445,11 @@ class _Worker:
                 )
             )
             self.task = self.store.tasks.get(self.task.id)
-            if self.task.state in (
+            if not (
+                self.request.dispatch_id is not None
+                and not cancelled
+                and proven_startup_failure(self.attempt.submission, self.failure)
+            ) and self.task.state in (
                 TaskState.RUNNING,
                 TaskState.WAITING_FOR_INPUT,
                 TaskState.WAITING_FOR_INSPECTION,

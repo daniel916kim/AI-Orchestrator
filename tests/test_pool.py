@@ -15,7 +15,13 @@ from fixtures.supervisor_service import ServiceAdapter
 
 from ai_orchestrator.adapters.base import ClientAdapter
 from ai_orchestrator.config import AppConfig
-from ai_orchestrator.domain.events import CleanupObserved, EventScope, EventSource, Observation
+from ai_orchestrator.domain.events import (
+    CleanupObserved,
+    EventScope,
+    EventSource,
+    ExecutionTimingObserved,
+    Observation,
+)
 from ai_orchestrator.domain.models import Capabilities, Support
 from ai_orchestrator.execution import ExecutionRequest, UserInput
 from ai_orchestrator.orchestration.backend import (
@@ -74,6 +80,142 @@ class PoolTests(IsolatedAsyncioTestCase):
         self.assertTrue(all(h.cleanup_confirmed for h in owned))
         self.assertEqual(pool.coordinator.inspect()[2].occupied_sessions, 0)
         self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "cancelled")
+
+    async def test_pre_submission_transient_retries_once_with_new_identities(self) -> None:
+        import errno
+
+        from ai_orchestrator.storage.history import inspect_run
+        from ai_orchestrator.transport.pty import PtyTransport
+
+        calls = 0
+
+        def transport(*args: Any, **kwargs: Any) -> PtyTransport:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise OSError(errno.EAGAIN, "fixture transient allocation")
+            return PtyTransport(*args, **kwargs)
+
+        mapping = self.mapping(capacity=1)
+        mapping["tasks"] = mapping["tasks"][:1]
+        with patch("ai_orchestrator.orchestration.backend.PtyTransport", side_effect=transport):
+            await self.start(mapping)
+            await self.waiting(1)
+            pool = self.service.pool
+            assert pool is not None
+            self.assertEqual(calls, 2)
+            self.assertEqual(len(pool.handles), 2)
+            first, second = list(pool.handles.values())
+            self.assertNotEqual(first.owner.attempt_id, second.owner.attempt_id)
+            self.assertNotEqual(first.session_id, second.session_id)
+            self.assertNotEqual(first.request.workspace.id, second.request.workspace.id)
+            self.assertEqual(
+                first.request.workspace.base_commit, second.request.workspace.base_commit
+            )
+            self.assertEqual(first.request.profile, second.request.profile)
+            failure = self.store.attempts.get(first.owner.attempt_id)
+            self.assertEqual(failure.submission.value, "not_submitted")
+            self.assertEqual(failure.state.value, "failed")
+            ledger = self.db.connection.execute("SELECT * FROM startup_retries").fetchone()
+            self.assertEqual(ledger["state"], "consumed")
+            self.assertGreater(ledger["active_seconds"], 0)
+            retries = inspect_run(self.store, pool.coordinator.run_id)["startup_retries"]
+            assert isinstance(retries, list)
+            self.assertEqual(len(retries), 1)
+            await self.answer(second.owner.task_id)
+            assert self.service.job is not None
+            await asyncio.wait_for(asyncio.shield(self.service.job), 15)
+            self.assertEqual(self.store.tasks.get(second.owner.task_id).state.value, "succeeded")
+            history = self.store.events.list(
+                pool.coordinator.run_id, attempt_id=second.owner.attempt_id
+            )
+            timing = [e.payload for e in history if isinstance(e.payload, ExecutionTimingObserved)]
+            self.assertGreaterEqual(timing[0].active_seconds, ledger["active_seconds"])
+
+    async def test_second_pre_submission_failure_exhausts_retry(self) -> None:
+        import errno
+
+        mapping = self.mapping(capacity=1)
+        mapping["tasks"] = mapping["tasks"][:1]
+        with patch(
+            "ai_orchestrator.orchestration.backend.PtyTransport",
+            side_effect=OSError(errno.EAGAIN, "fixture transient"),
+        ) as transport:
+            await self.start(mapping)
+            assert self.service.job is not None
+            await asyncio.wait_for(asyncio.shield(self.service.job), 15)
+            self.assertEqual(transport.call_count, 2)
+        pool = self.service.pool
+        assert pool is not None
+        self.assertEqual(pool.coordinator._tasks()[0].task.state.value, "failed")
+        self.assertEqual(
+            self.db.connection.execute("SELECT count(*) FROM attempts").fetchone()[0], 2
+        )
+        self.assertEqual(pool.coordinator.inspect()[2].occupied_sessions, 0)
+
+    async def test_failure_after_submission_intent_never_retries(self) -> None:
+        import errno
+
+        from ai_orchestrator.transport.pty import PtyTransport
+
+        mapping = self.mapping(capacity=1)
+        mapping["tasks"] = mapping["tasks"][:1]
+        with patch.object(
+            PtyTransport, "__enter__", side_effect=OSError(errno.EAGAIN, "after intent")
+        ):
+            await self.start(mapping)
+            assert self.service.job is not None
+            await asyncio.wait_for(asyncio.shield(self.service.job), 15)
+        self.assertEqual(
+            self.db.connection.execute("SELECT count(*) FROM startup_retries").fetchone()[0], 0
+        )
+        self.assertEqual(
+            self.db.connection.execute("SELECT count(*) FROM attempts").fetchone()[0], 1
+        )
+        pool = self.service.pool
+        assert pool is not None
+        handle = next(iter(pool.handles.values()))
+        self.assertEqual(
+            self.store.attempts.get(handle.owner.attempt_id).submission.value, "unknown"
+        )
+
+    async def test_cancel_during_retry_backoff_never_consumes_authorization(self) -> None:
+        import errno
+
+        from ai_orchestrator.orchestration.retry import StartupRetries
+
+        original = StartupRetries.authorize
+        seen = asyncio.Event()
+
+        def authorize(retries: StartupRetries, *args: Any, **kwargs: Any) -> bool:
+            result = original(retries, *args, **kwargs)
+            if result:
+                seen.set()
+            return result
+
+        mapping = self.mapping(capacity=1)
+        mapping["tasks"] = mapping["tasks"][:1]
+        with (
+            patch(
+                "ai_orchestrator.orchestration.backend.PtyTransport",
+                side_effect=OSError(errno.EAGAIN, "fixture transient"),
+            ),
+            patch.object(StartupRetries, "authorize", authorize),
+        ):
+            await self.start(mapping)
+            await asyncio.wait_for(seen.wait(), 5)
+            pool = self.service.pool
+            assert pool is not None
+            pool.request_cancel()
+            assert pool.cancellation is not None
+            await asyncio.wait_for(asyncio.shield(pool.cancellation), 10)
+        self.assertEqual(
+            self.db.connection.execute("SELECT count(*) FROM attempts").fetchone()[0], 1
+        )
+        self.assertEqual(
+            self.db.connection.execute("SELECT state FROM startup_retries").fetchone()[0],
+            "authorized",
+        )
 
     root: Path
     repo: Path

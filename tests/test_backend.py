@@ -1530,7 +1530,7 @@ class BackendTests(IsolatedAsyncioTestCase):
         self.db.connection.executescript(
             "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
             "DROP TABLE recovery_events; DROP TABLE recovery_records; "
-            "DROP TABLE supervisor_instances; "
+            "DROP TABLE supervisor_instances; DROP TABLE startup_retries; "
             "DELETE FROM schema_migrations WHERE version>=9; PRAGMA user_version=8;"
         )
         with Database(self.db.state_dir, read_only=True) as old:

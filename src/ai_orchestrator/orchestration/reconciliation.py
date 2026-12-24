@@ -15,6 +15,7 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from ai_orchestrator.config import AppConfig
+from ai_orchestrator.domain.events import Diagnostic, EventScope, EventSource, Observation
 from ai_orchestrator.domain.recovery import CleanupState, RecoveryOutcome, RecoveryRecord
 from ai_orchestrator.domain.states import SubmissionState
 from ai_orchestrator.storage.paths import require_private
@@ -375,6 +376,25 @@ class Reconciliation:
                 "INSERT INTO supervisor_instances(id,started_at) VALUES(?,?)",
                 (self.supervisor_id, datetime.now(UTC).isoformat()),
             )
+        # A retry authorization is evidence, never a replacement supervisor's queue.
+        with self.db.transaction():
+            pending = self.db.connection.execute(
+                "SELECT run_id,task_id FROM startup_retries WHERE state='authorized'"
+            ).fetchall()
+            self.db.connection.execute(
+                "UPDATE startup_retries SET state='abandoned' WHERE state='authorized'"
+            )
+            for retry in pending:
+                self.store.events.append(
+                    Observation(
+                        EventScope(UUID(retry["run_id"]), UUID(retry["task_id"])),
+                        Diagnostic(
+                            "startup_retry_abandoned", "Supervisor loss forbids deferred retry"
+                        ),
+                        datetime.now(UTC),
+                        EventSource.ENGINE,
+                    )
+                )
         self._database_inventory()
         self._filesystem_inventory()
         self.restore_requests()

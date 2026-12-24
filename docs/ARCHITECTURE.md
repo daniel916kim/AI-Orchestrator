@@ -254,8 +254,27 @@ and descriptor closure. Verify tool descendants separately when a client places
 them in other groups or sessions. The PTY anchor reserves its group identity. The supervisor also requires
 container-boundary cleanup for registered client tools outside that group.
 
-No automatic retry or fallback is performed. Uncertain effects require intervention. Cancellation blocks downstream scheduling. Preserve artifacts and partial
-evidence even when an attempt fails or is interrupted.
+### Startup retries
+
+The live graph owner permits one automatic retry for a classified transient failure
+before submission intent, with confirmed cleanup, stopped timing and remaining
+active budget. The allowlist is `EAGAIN`, `ENOMEM` and `ETIMEDOUT` during boundary
+preparation or transport allocation. Adapter errors, policy/version rejection,
+input waits, deadlines, cancellation and task/check failures are ineligible.
+Submission intent and uncertainty commit before client launch; silence or missing
+acknowledgements cannot prove that submission did not occur.
+
+Retry authorization and consumption are durable. A cancellable 100 ms backoff
+precedes fresh capacity and ownership checks. The retry retains the failed attempt,
+uses new dispatch/attempt/workspace/session identities at the recorded base, and
+revalidates the selected profile/version, permissions, criteria and input bindings.
+Failed-attempt active time reduces the remaining task budget, including validation;
+the startup window is per attempt. Restart abandons unused authorizations and
+fences consumed reservations without replay. Client fallback remains unsupported.
+See [inspection fields](SUPERVISOR_IPC.md) for retry history.
+
+Cancellation blocks downstream scheduling. Preserve artifacts and partial evidence
+even when an attempt fails or is interrupted.
 
 ## Persistent records and files
 

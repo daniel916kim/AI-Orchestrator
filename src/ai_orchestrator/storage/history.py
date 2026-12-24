@@ -129,7 +129,8 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
             result[table] = [
                 json.loads(row[0])
                 for row in connection.execute(
-                    f"SELECT payload FROM {table} WHERE run_id=? ORDER BY id LIMIT 64",
+                    f"SELECT payload FROM {table} WHERE run_id=? ORDER BY id "
+                    f"LIMIT {128 if table in ('attempts', 'sessions') else 64}",
                     (str(run_id),),
                 )
             ]
@@ -172,7 +173,7 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
             result["inspection_requests"] = [
                 dict(row)
                 for row in connection.execute(
-                    "SELECT * FROM inspection_requests WHERE run_id=? ORDER BY rowid LIMIT 64",
+                    "SELECT * FROM inspection_requests WHERE run_id=? ORDER BY rowid LIMIT 128",
                     (str(run_id),),
                 )
             ]
@@ -308,10 +309,20 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
             result["reservations"] = [
                 dict(row)
                 for row in connection.execute(
-                    "SELECT * FROM dispatch_reservations WHERE run_id=? ORDER BY rowid LIMIT 64",
+                    "SELECT * FROM dispatch_reservations WHERE run_id=? ORDER BY rowid LIMIT 128",
                     (str(run_id),),
                 )
             ]
+        result["startup_retries"] = (
+            [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM startup_retries WHERE run_id=? LIMIT 64", (str(run_id),)
+                )
+            ]
+            if "startup_retries" in tables
+            else []
+        )
         result["cleanup"] = [
             store.events.list(run_id, after_id=row[0] - 1, limit=1)[0].to_dict()
             for row in connection.execute(
@@ -369,7 +380,7 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
                 result[table] = [
                     dict(row)
                     for row in connection.execute(
-                        f"SELECT * FROM {table} WHERE run_id=? ORDER BY rowid LIMIT 64",
+                        f"SELECT * FROM {table} WHERE run_id=? ORDER BY rowid LIMIT 128",
                         (str(run_id),),
                     )
                 ]
@@ -383,7 +394,7 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
                 result[table] = [
                     dict(row)
                     for row in connection.execute(
-                        f"SELECT * FROM {table} WHERE run_id=? ORDER BY rowid LIMIT 64",
+                        f"SELECT * FROM {table} WHERE run_id=? ORDER BY rowid LIMIT 128",
                         (str(run_id),),
                     )
                 ]

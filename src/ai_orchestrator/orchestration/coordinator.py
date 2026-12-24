@@ -215,7 +215,8 @@ class Coordinator:
             "SELECT s.task_id,g.handoffs_ready,g.clarification_resolved,d.id dispatch_id,"
             "d.attempt_id,d.state dispatch_state FROM submitted_tasks s "
             "JOIN task_gates g ON g.task_id=s.task_id "
-            "LEFT JOIN dispatch_reservations d ON d.task_id=s.task_id "
+            "LEFT JOIN dispatch_reservations d ON d.rowid=(SELECT max(latest.rowid) "
+            "FROM dispatch_reservations latest WHERE latest.task_id=s.task_id) "
             "WHERE s.run_id=? ORDER BY s.topological_position",
             (str(self.run_id),),
         ).fetchall():
