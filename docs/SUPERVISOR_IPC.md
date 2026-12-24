@@ -1,4 +1,4 @@
-# Supervisor IPC v1 and v2
+# Supervisor IPC v1, v2 and v3
 
 The local service belongs to one trusted OS user. Its private directory/socket
 permissions are the access boundary; it is not a remote or multiuser API.
@@ -61,7 +61,7 @@ including normalized requirements, eligible profiles, the selected profile/adapt
 version and reason, and separate declared/protocol/containment evidence. Reusing a
 start ID cannot reroute an admitted task. Runtime drift fails the selected attempt.
 Older spec versions continue rejecting these fields. See
-[normalization and inheritance](../DEVELOPMENT.md#deterministic-client-assignment-phase-4-step-4).
+[normalization and inheritance](../DEVELOPMENT.md#deterministic-client-assignment).
 These are additive result fields under IPC envelope version 1; unsupported envelope
 versions and unknown parameters still fail. `capacity` remains the effective limit
 alias: it reports the admitted graph limit when a coordinator is present, otherwise
@@ -73,8 +73,8 @@ Schema-10 startup adds `recovery` and `recovery_hold_count` to `status`.
 `recovery` contains at most 64 records within a 128 KiB record budget, `has_more`,
 `next_cursor`, and the global `hold_count`. It includes orphan resources without
 a run binding. Run inspection and offline history include the same `recovery`
-shape filtered to that run. Paginated recovery commands and explicit resolution
-controls remain Phase 5 step 3 work.
+shape filtered to that run. IPC v3 adds paginated recovery inspection and explicit
+resolution; earlier envelopes reject these operations.
 Records include stable recovery/resource identity, supervisor identity, prior
 coordinator owner when known, affected entity IDs, last durable phase, submission
 state, cleanup evidence, revision, outcome, reason and hold. An `interrupted`
@@ -131,9 +131,50 @@ cancels live work and waits for cleanup. If cleanup remains uncertain, shutdown
 is refused (`cleanup_unresolved` for a later stop), the service keeps inspection
 available, and new execution is blocked. Restart never adopts persisted PIDs or
 replaces nonterminal work. Verified container cleanup is automatic during startup;
-explicit recovery resolution and lost-request restoration remain Step 3.
+explicit recovery resolution and lost-request restoration are described below.
 The [CLI](../DEVELOPMENT.md#run-commands-and-controlled-attachment) exposes these
 operations and uses the same read-only history snapshot for offline inspection.
+
+## Recovery controls (IPC v3)
+
+| Method | Exact parameters | Result |
+|---|---|---|
+| `recovery_inspect` | `{"run_id": null, "after": ""}`; optionally an exact run UUID and last recovery UUID | Version-1 bounded recovery page, including orphan records, revisions, stale claims, delivery uncertainty, next actions and up to eight recent audit events per record |
+| `recovery_reconcile` | `{"recovery_id": UUID, "expected_revision": INTEGER}` | Version-1 result containing the saved record and current launch-fence flag |
+
+`recovery inspect [--run UUID] [--after UUID]` uses the existing supervisor or
+read-only offline SQLite history. It does not start a service, migrate the database,
+discover clients or contact engines. `recovery reconcile UUID --expected-revision N`
+requires an existing supervisor owner and refuses admission or execution in progress.
+Stale revisions and insufficient evidence return `cleanup_unresolved`; malformed
+parameters return `request_rejected`. Repeating a successful ID/revision returns
+its saved record without repeating cleanup or appending another resolution.
+
+Startup adds durable request-loss overlays to pending client input, inspection and
+coordinator clarification records, and to unacknowledged input deliveries. Original
+prompts, claim owners, decisions, inspected cursors and delivery rows remain history.
+Request collections expose `live_route_available=false`, an unavailable reason and
+the exact recovery ID. Historical claims cannot claim, release, reply or control a
+live session. Pending intervention counts and attachment selection omit lost routes.
+`started` and `uncertain` deliveries report `delivery_uncertain_never_replay`;
+acknowledgements remain recorded acknowledgements. No response content is restored.
+Observer EOF on a surviving supervisor still releases the connection's claim and
+leaves the same live request and capacity reservation intact.
+
+Reconciliation releases only the selected record after policy verification. Lost
+requests can be retained as non-actionable history independently of process holds.
+An exact container record may retry ownership-verified cleanup with the current
+registration. Attempt/session/reservation release requires durable cleanup or
+verified container absence; retained workspaces additionally require current Git
+ownership verification. Logical task/run/coordinator records release after their
+operation holds. A run with no remaining holds is retired as interrupted; previous
+terminal outcomes, artifacts and checkpoints remain intact. An unfinished admission
+without an admitted graph receives a durable rejection for its original start ID.
+
+Missing/contradictory ownership, native descendant uncertainty, unfinished native
+checks, and unreleased coordinator operations remain held. There is no force or
+acknowledgement override, native PID signalling, check rerun, graph resume or input
+replay. A new run requires an explicit submission through normal admission checks.
 
 ## Graph capacity and results
 

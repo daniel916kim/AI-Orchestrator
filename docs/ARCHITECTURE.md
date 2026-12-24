@@ -30,12 +30,12 @@ infrastructure, hosted operation, and recursive worker delegation are deferred.
 
 ## Components and data flow
 
-### Startup recovery inventory (Phase 5 step 1)
+### Startup recovery inventory
 
 Before accepting work, the supervisor inventories durable state under the exclusive
-state-directory lock. Schema 10 adds supervisor instances, typed recovery records
-and ordered intent/decision events. Migration changes only SQLite. Earlier schemas
-remain readable offline without migration.
+state-directory lock. Recovery state stores supervisor instances, typed recovery
+records and ordered intent/decision events. Earlier schemas remain readable offline
+without migration.
 
 `orchestration/reconciliation.py` inventories unfinished admission, tasks,
 reservations, coordinator work, attempts, sessions, workspace preparation,
@@ -61,9 +61,9 @@ page and global hold count, including unbound resources. Run inspection adds a
 bounded recovery page, also available offline. No inventory or inspection starts
 clients, Git, project checks or container commands.
 
-Phase 5 step 2 adds a separate owner-only cleanup pass after inventory. Schema 11
-adds per-decision evidence to the recovery audit; schema-10 records and original
-outcomes remain intact. Current configuration must resolve to the saved profile.
+A separate owner-only cleanup pass follows inventory. The recovery audit retains
+per-decision evidence and original outcomes. Current configuration must resolve to
+the saved profile.
 Version-2 scope journals bind the private scope directory, workspace, engine socket,
 image and credential policy. Cleanup validates those against database session,
 attempt and workspace bindings, checks the same engine identity and exact owner,
@@ -91,9 +91,16 @@ It records unverified or unrecorded effects without resetting workspaces, accept
 results or rerunning checks. Every changed observation is retained in the recovery
 audit. Unverifiable legacy worktrees remain held.
 
-Request restoration and explicit reconciliation commands remain Step 3. No recovery
-pass adopts a PTY, resumes a graph, replays input or turns interruption into success.
-Unresolved holds remain fenced.
+Lost request claims and live routes become non-actionable through durable recovery
+overlays. Original prompts, decisions, inspection cursors and delivery evidence
+remain available; unacknowledged input is never replayed. Observer disconnect from
+a surviving supervisor preserves the live request and occupied capacity.
+
+Explicit reconciliation verifies one recovery ID and revision, then appends an
+idempotent resolution. Verified records release the corresponding capacity holds;
+fully resolved runs retire as interrupted. The old graph cannot resume, and fresh
+work requires explicit submission. See the [recovery controls](SUPERVISOR_IPC.md#recovery-controls-ipc-v3)
+for the protocol, cleanup requirements and remaining holds.
 
 ### Execution components
 
@@ -236,8 +243,10 @@ Unix-domain socket connects the CLI to it. Only one supervisor may own a state
 directory. Closing the CLI detaches while execution continues.
 
 Supervisor failure is different from CLI detachment: lost PTY descriptors may
-make a session impossible to reattach. Startup blocks replacement work when persisted ownership is unresolved.
-Automatic reconciliation and recovery remain future work.
+make a session impossible to reattach. Startup inventories lost work and blocks
+replacement execution while ownership or cleanup remains unresolved. See
+[startup recovery](#startup-recovery-inventory) for verified cleanup and explicit
+reconciliation. Interrupted graphs are never resumed automatically.
 
 Track live process identity beyond a saved PID to avoid signalling a reused PID.
 Use owned process groups for cleanup, bounded signal escalation, child reaping,

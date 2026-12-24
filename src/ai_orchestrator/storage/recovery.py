@@ -11,6 +11,29 @@ from .database import Database
 from .repositories import StaleRecord
 
 
+def unresolved_resource(kind: str, identity: str, *, available: bool = True) -> str:
+    """SQL predicate for legacy capacity fences; arguments are internal SQL only."""
+    if not available:
+        return "1"  # Offline reads of pre-recovery schemas have no resolution overlay.
+    return (
+        "NOT EXISTS (SELECT 1 FROM recovery_records rr WHERE "
+        f"rr.resource_kind='{kind}' AND rr.resource_id={identity} AND rr.hold=0 "
+        "AND json_extract(rr.evidence,'$.resolution') IS NOT NULL)"
+    )
+
+
+def require_live_request(db: Database, kind: str, identity: str) -> None:
+    if not db.connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='recovery_records'"
+    ).fetchone():
+        return  # Read-only legacy history has no recovery overlay.
+    if db.connection.execute(
+        "SELECT 1 FROM recovery_records WHERE resource_kind=? AND resource_id=?",
+        (kind, identity),
+    ).fetchone():
+        raise StaleRecord("supervisor lost; request is historical and non-actionable")
+
+
 def _record(row: sqlite3.Row) -> RecoveryRecord:
     data = dict(row)
     data.pop("payload_version")
@@ -32,6 +55,33 @@ class RecoveryRepository:
         if row is None:
             raise KeyError(identity)
         return _record(row)
+
+    def restore_request(
+        self, record: RecoveryRecord, metadata: dict[str, object], *, supervisor_id: str, at: str
+    ) -> None:
+        with self.db.transaction() as connection:
+            current = self.get(record.id)
+            evidence = json.loads(current.evidence)
+            if evidence.get("request_loss"):
+                return
+            evidence.update(metadata)
+            evidence["request_loss"] = "supervisor_lost_request_non_actionable"
+            connection.execute(
+                "UPDATE recovery_records SET evidence=?,revision=revision+1 WHERE id=?",
+                (json.dumps(evidence, sort_keys=True), current.id),
+            )
+            connection.execute(
+                "INSERT INTO recovery_events(recovery_id,revision,supervisor_id,kind,reason,"
+                "observed_at,evidence) VALUES(?,?,?,'decision',?,?,?)",
+                (
+                    current.id,
+                    current.revision + 1,
+                    supervisor_id,
+                    "supervisor_lost_request_non_actionable",
+                    at,
+                    json.dumps(metadata),
+                ),
+            )
 
     def intent(self, record: RecoveryRecord, *, at: str) -> RecoveryRecord:
         with self.db.transaction() as connection:
@@ -113,11 +163,35 @@ class RecoveryRepository:
         size = 0
         for row in rows[:64]:
             item = asdict(_record(row))
+            evidence = json.loads(row["evidence"])
+            item["actionable"] = False
+            item["stale_claim"] = evidence.get("stale_claim")
+            item["delivery"] = evidence.get("delivery")
+            item["next_action"] = (
+                "resolved"
+                if evidence.get("resolution")
+                else "reconcile_with_expected_revision"
+                if evidence.get("request_loss") or row["cleanup"] == "confirmed"
+                else "verify_cleanup_and_ownership_before_reconciliation"
+            )
+            item["effective_state"] = row["outcome"]
+            item["events"] = [
+                dict(event)
+                for event in reversed(
+                    self.db.connection.execute(
+                        "SELECT revision,supervisor_id,kind,outcome,reason,observed_at "
+                        "FROM recovery_events WHERE recovery_id=? ORDER BY revision DESC LIMIT 8",
+                        (row["id"],),
+                    ).fetchall()
+                )
+            ]
+            item["events_omitted"] = max(0, row["revision"] + 1 - len(item["events"]))
             size += len(json.dumps(item, ensure_ascii=True).encode())
             if size > 128 * 1024:
                 break
             records.append(item)
         return {
+            "version": 1,
             "records": records,
             "has_more": len(rows) > len(records),
             "next_cursor": records[-1]["id"] if records else after,
@@ -125,6 +199,63 @@ class RecoveryRepository:
                 "SELECT count(*) FROM recovery_records WHERE hold=1 OR outcome IS NULL"
             ).fetchone()[0],
         }
+
+    def resolve(
+        self,
+        record: RecoveryRecord,
+        *,
+        supervisor_id: str,
+        at: str,
+        request_revision: int | None = None,
+        cleanup: CleanupState | None = None,
+        verification: dict[str, object] | None = None,
+    ) -> RecoveryRecord:
+        """Internal policy boundary: append a resolution after evidence verification."""
+        with self.db.transaction() as connection:
+            current = self.get(record.id)
+            evidence = json.loads(current.evidence)
+            saved = evidence.get("resolution")
+            if saved and saved["expected_revision"] == record.revision:
+                return current
+            if current.revision != record.revision:
+                raise StaleRecord("recovery revision changed")
+            if saved:
+                return current
+            if current.outcome is None:
+                raise ValueError("inventory decision is incomplete")
+            evidence["resolution"] = {
+                "expected_revision": record.revision
+                if request_revision is None
+                else request_revision,
+                "supervisor_id": supervisor_id,
+                "at": at,
+                "action": "retain_interrupted_history",
+                "verification": verification or {},
+            }
+            connection.execute(
+                "UPDATE recovery_records SET evidence=?,cleanup=?,hold=0,revision=revision+1 "
+                "WHERE id=? AND revision=?",
+                (
+                    json.dumps(evidence, sort_keys=True),
+                    cleanup or current.cleanup,
+                    current.id,
+                    current.revision,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO recovery_events(recovery_id,revision,supervisor_id,kind,outcome,"
+                "reason,observed_at,evidence) VALUES(?,?,?,'decision',?,?,?,?)",
+                (
+                    current.id,
+                    current.revision + 1,
+                    supervisor_id,
+                    current.outcome,
+                    "explicit_interruption_reconciled",
+                    at,
+                    json.dumps(evidence["resolution"]),
+                ),
+            )
+            return self.get(current.id)
 
     def container_cleanup(
         self,

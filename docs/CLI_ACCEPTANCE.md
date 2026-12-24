@@ -2,8 +2,9 @@
 
 This runbook covers opt-in acceptance through the production CLI, supervisor,
 client adapters, PTY transport, artifact handoffs, integration and independent
-checks. Phase 4 is complete for the registered macOS 26.3 arm64/container
-configurations. Recovery and broader platform support remain future work.
+checks for the registered macOS 26.3 arm64/container configurations.
+See [recovery semantics](ARCHITECTURE.md#startup-recovery-inventory) for restart
+behavior and remaining cleanup limits. Other platforms require separate verification.
 
 See [process containment](PROCESS_CONTAINMENT.md) and the
 [Codex](CODEX_COMPATIBILITY.md), [Claude print](CLAUDE_COMPATIBILITY.md) and
@@ -157,7 +158,7 @@ not additional real Codex capabilities.
 ## Mixed-client acceptance
 
 Prepare a configuration containing both independently registered profiles, as
-described in [development setup](../DEVELOPMENT.md#mixed-client-acceptance-phase-4-step-7).
+described in [development setup](../DEVELOPMENT.md#mixed-client-acceptance).
 Use the tested macOS host, already installed immutable images, one explicit local
 engine/socket and existing separate client-managed login volumes. No installation,
 authentication or client execution is implicit in preparation. Choose a fresh,
@@ -245,8 +246,9 @@ Git. Output can contain sensitive account information. Missing required evidence
 is failure, and an offline audit never overwrites the original result. To verify the complete scope, retain passing evidence for all four graphs, both Claude cleanup
 diagnostics and a newly verified real manual mode with explicit operator input,
 single ownership, same-session wait reconnect, capacity retention, independent
-progress and cancellation. Phase 5 recovery and broader platform support remain
-deferred. No Codex compatibility claim changes with this harness.
+progress and cancellation. Recovery behavior is documented separately in
+[architecture](ARCHITECTURE.md#startup-recovery-inventory); these cases do not
+establish support for additional platforms.
 
 ## Supervised acceptance
 
@@ -302,8 +304,8 @@ attachment still owns the live request, then verifies bounded cleanup.
 All cases compare the source branch/HEAD, index, tracked/dirty/untracked bytes,
 retain unrelated controls and stop dedicated supervisors. Failed attempts stay
 failed with private evidence; there is no automatic retry or scope adoption.
-Each individual graph still records `phase4_complete: false`: closure requires
-the full mixed/manual/cleanup evidence set and regressions, not one passing graph.
+The `phase4_complete` field is false for individual cases: assessing the complete
+scope requires the full mixed/manual/cleanup evidence set and regressions.
 
 Audit saved manual cases without configuration/client discovery or service start:
 
@@ -313,8 +315,8 @@ python -m scripts.run_manual_acceptance \
 ```
 
 The audit writes a separate receipt, preserving original results and SQLite state.
-Full startup reconciliation, recovery, resume, native cleanup and broader
-platform verification remain outside Phase 4.
+These acceptance cases do not establish recovery, resume, native cleanup or
+additional platform guarantees.
 
 ## Operator timing
 

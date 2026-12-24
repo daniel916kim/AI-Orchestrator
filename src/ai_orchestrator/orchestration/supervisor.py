@@ -304,6 +304,42 @@ class Supervisor:
     ) -> dict[str, object]:
         if method == "start":
             return await self._start(identity, params)
+        if method == "recovery_inspect":
+            _fields(params, {"run_id", "after"})
+            recovery_run_id = (
+                None if params["run_id"] is None else str(identifier(params["run_id"]))
+            )
+            after = "" if params["after"] == "" else str(identifier(params["after"]))
+            return _reply(
+                identity, result=self.recovery.records.inspect(run_id=recovery_run_id, after=after)
+            )
+        if method == "recovery_reconcile":
+            _fields(params, {"recovery_id", "expected_revision"})
+            recovery_id = str(identifier(params["recovery_id"]))
+            revision = params["expected_revision"]
+            if type(revision) is not int or revision < 0:
+                raise ProtocolError("invalid recovery revision")
+            if self.admitting or (self.job is not None and not self.job.done()):
+                return _reply(identity, error="busy")
+            try:
+                record = self.recovery.reconcile(recovery_id, revision, config=self.config)
+            except ValueError:
+                return _reply(identity, error="cleanup_unresolved")
+            self.reconciliation_required = self.recovery.records.has_holds()
+            try:
+                self.backend.require_capacity()
+            except RuntimeError:
+                self.reconciliation_required = True
+            from dataclasses import asdict
+
+            return _reply(
+                identity,
+                result={
+                    "version": 1,
+                    "record": asdict(record),
+                    "reconciliation_required": self.reconciliation_required,
+                },
+            )
         if method == "status":
             _fields(params, set())
             result: object = {
@@ -562,7 +598,7 @@ class Supervisor:
                     assert isinstance(requested_version, int)
                     version = requested_version
                     identity = str(identifier(message["id"]))
-                    if version not in {1, 2}:
+                    if version not in {1, 2, 3}:
                         await send(
                             writer, _reply(identity, error="unsupported_version", version=version)
                         )
@@ -570,6 +606,11 @@ class Supervisor:
                     method, params = message["method"], message["params"]
                     if not isinstance(method, str) or not isinstance(params, dict):
                         raise ProtocolError("invalid request")
+                    if method in {"recovery_inspect", "recovery_reconcile"} and version != 3:
+                        await send(
+                            writer, _reply(identity, error="unsupported_operation", version=version)
+                        )
+                        continue
                     if (
                         method
                         in {
@@ -581,7 +622,9 @@ class Supervisor:
                         }
                         and message["version"] != 2
                     ):
-                        await send(writer, _reply(identity, error="unsupported_operation"))
+                        await send(
+                            writer, _reply(identity, error="unsupported_operation", version=version)
+                        )
                         continue
                     if method == "subscribe":
                         await self._subscribe(identity, params, reader, writer, message["version"])

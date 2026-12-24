@@ -1,32 +1,7 @@
 # Development
 
 See [Architecture](docs/ARCHITECTURE.md) for component responsibilities, execution
-semantics, and the distinction between the target design and current probes.
-
-Phase 5 step 1 adds schema-10 startup recovery inventory. Use supervisor `status`
-to see the bounded recovery page and global hold count; `run inspect` includes
-recovery records for that run, including in offline mode. Recovery outcomes are
-recorded separately from the original lifecycle evidence. Lost work remains
-interrupted and uncertain cleanup keeps execution fenced. Step 2 adds owner-only
-verified abandoned-container cleanup and separate read-only Git inspection. Schema
-11 preserves each cleanup/Git observation. Version-2 journals require matching
-private paths, durable bindings, current registration, engine, ID/name/owner and
-launch constraints. Legacy/unbound/contradictory evidence and native descendant
-uncertainty remain held. Explicit resolution commands and input restoration are
-Step 3; cleanup never resumes interrupted work or upgrades its outcome. See
-[recovery semantics](docs/ARCHITECTURE.md#startup-recovery-inventory-phase-5-step-1).
-Step 1 validation on 2026-12-24 ran 441 tests successfully (seven opt-in tests
-skipped), including 13 recovery cases. Ruff lint/format, both mypy scopes,
-dependency consistency and CLI help/version checks passed. This adds deterministic
-recovery evidence without extending the registered platform/client guarantees.
-
-Step 2 validation on 2026-12-24: the full deterministic suite ran 456 tests
-successfully (45 skipped in this execution environment), including 15 new abandoned
-cleanup/Git cases. Ruff lint/format, both mypy scopes, dependency consistency,
-CLI help/version and schema-10 offline-read/schema-11 migration checks passed.
-The focused recovery suites also pass with a canonical state-directory binding
-through an existing parent-path alias. Real-engine/client acceptance and additional
-platform guarantees were not run or extended.
+semantics and recovery guarantees.
 
 Use Python 3.12 or newer on macOS or Linux. The `.python-version` file selects
 3.12 for tools that support it; pip does not install Python or read that file.
@@ -41,8 +16,8 @@ ai-orchestrator --help
 ```
 
 The requirements file installs the local package in editable mode, so source
-changes are immediately available without reinstalling it. The CLI now supports run submission, history, attachment, cancellation, and
-supervisor lifecycle commands. Execution belongs to the detached supervisor.
+changes are immediately available without reinstalling it. The CLI supports run
+submission, history, attachment, cancellation and supervisor lifecycle commands. Execution belongs to the detached supervisor.
 
 `pyproject.toml` contains package metadata, runtime dependency declarations, the
 build configuration, and tool settings. `requirements.txt` installs the project
@@ -211,7 +186,7 @@ the remaining owned group. A small group-leader helper reserves the group identi
 until cleanup, and the harness reaps it before closing descriptors. Descendants
 that deliberately move to another process group/session are outside this spike's
 cleanup guarantee. The process group is not a filesystem or network sandbox.
-Closing the harness cancels work; detach/reconnect belongs to Phase 2.
+Closing the development harness cancels work. Use the production CLI for detach/reconnect.
 
 Exit codes: 124 for deadline expiry, 130 for operator cancellation or Ctrl-C, 127
 for a reported client launch failure, and 2 for harness configuration/input errors.
@@ -240,7 +215,7 @@ the client to initialize its own runtime and connect to its service. Keep raw
 evidence outside Git and follow the report's limitations before using another
 client version or policy.
 
-## Phase 2 Codex execution preflight
+## Codex execution preflight
 
 `adapters/codex_profile.py` adds the evidence-bound launch gate for the
 production adapter. This module does not start tasks or interpret streaming output;
@@ -266,7 +241,7 @@ capability supported. Explicitly bounded configurations can request
 authorize arbitrary tools. The backend applies this gate immediately
 before launch rather than trust a caller-supplied version string.
 
-Invocations now carry validated environment overrides through the shared PTY
+Invocations carry validated environment overrides through the shared PTY
 transport. Codex fixes `TERM=dumb` while inheriting the client's runtime/login
 environment. Environment values and input content are not added to event logs.
 
@@ -301,7 +276,7 @@ python -m unittest discover -s tests -p test_codex_profile.py -v
 focused briefs, and the `prepare_submission(spec, config, store)` library entry
 point. [The example task](examples/task.json) documents the input shape. This is
 preparation only: no client or check is started by preparation. The stream adapter and execution backend are implemented;
-the background supervisor now coordinates preparation, execution, and validation.
+the background supervisor coordinates preparation, execution, and validation.
 
 Load and validate a specification without creating workspaces:
 
@@ -414,7 +389,7 @@ trigger input requests or completion by substring matching.
 The supported sequence is one `thread.started`, one `turn.started`, item events,
 and one `turn.completed`. Supported item types are `agent_message`, `tool_call`,
 and `command_execution`. Updates require an active matching item; completed-only
-agent messages are supported as observed in the Phase 1 evidence. Tool/command
+agent messages are supported by the registered protocol. Tool/command
 items require start/completion pairing. Unfinished items block turn completion.
 Known command statuses/exit codes are validated, and failed commands produce
 failure evidence even when the turn subsequently completes normally.
@@ -458,7 +433,7 @@ python -m unittest discover -s tests -p test_codex_adapter.py -v
 
 The sanitized fixtures preserve the observed event/item shapes with synthetic
 identifiers, commands, text, and usage values. Additional synthetic cases cover
-protocol corruption and unsupported behavior. Local replay of the retained Phase 1
+protocol corruption and unsupported behavior. Local replay of the retained
 captures confirms three successful artifact streams, the denied-command stream,
 and ambiguous startup/cancellation streams; this replay creates no new client
 compatibility evidence or cleanup guarantee.
@@ -533,12 +508,12 @@ Cleanup evidence distinguishes group absence, closed descriptors/selectors,
 direct-child reaping, and supported tool cleanup. Group existence probes use
 signal zero only and cannot authorize termination of a reused group. The native Codex
 out-of-group cleanup capability is still unknown; container execution instead
-requires independent scope-removal proof, now verified with real CLI acceptance. Neither fake success nor an
-absent PTY group upgrades it: configurations requiring it fail preflight, and
+requires independent scope-removal proof. Neither fake success nor an absent
+PTY group establishes native cleanup: configurations requiring it fail preflight, and
 an explicitly bounded run without verified tool cleanup retains a durable
 cleanup hold. Starting another backend cannot bypass that hold. Persisted live
-sessions or sessions missing final cleanup evidence also block new execution;
-automatic recovery and hold resolution remain deferred.
+sessions or sessions missing final cleanup evidence also block new execution
+until [reconciliation](#recovery-commands) verifies the required evidence.
 
 `collect_result()` returns execution evidence and stores it on the attempt.
 Healthy executions remain `running` pending independent artifact/check validation;
@@ -649,7 +624,7 @@ failure/concurrency paths and skip the opt-in native cases explicitly.
 
 ## Integrated foundation checks
 
-Phase 1's final checks use `tests/fixtures/fake_adapter.py`, which implements
+Lifecycle tests use `tests/fixtures/fake_adapter.py`, which implements
 `ClientAdapter`, and the synchronous driver in `fake_lifecycle.py`. These are
 fixture-only test helpers, not a production execution backend. Run them with:
 
@@ -688,7 +663,8 @@ only version and local sandbox-helper commands.
 The registered container profiles support production execution through the shared
 backend and supervisor. See [acceptance scope](docs/CLI_ACCEPTANCE.md#acceptance-scope).
 Native arbitrary-tool cleanup, Codex exec live input and resume remain unsupported
-or unverified; automatic crash recovery remains future work.
+or unverified. See [recovery semantics](docs/ARCHITECTURE.md#startup-recovery-inventory)
+for restart inspection, reconciliation and cleanup limits.
 
 ## Run commands and controlled attachment
 
@@ -712,9 +688,9 @@ ai-orchestrator --state-dir /short/private/state supervisor stop
 `run start` validates the spec before starting a service, prints the durable run ID
 on stdout, and prints its start-request UUID on stderr. If the reply is lost,
 retry the same spec with `--request-id UUID`; never generate another ID to resolve
-an uncertain submission. Admission is not task success. The effective capacity is
-one preparation/execution/validation job, with no queue. The default Codex forced
-cleanup requirement still blocks unsupported real-client execution.
+an uncertain submission. Admission is not task success. One run is admitted at a
+time; its tasks queue under the session limit, which defaults to two. Unsupported
+cleanup policies block execution.
 
 List/inspect/status/cancel/stop return JSON. `run list --after RUN_ID` pages by UUID
 order (at most 64 records per page, additionally bounded by IPC size). Inspect
@@ -869,7 +845,7 @@ The build backend and its dependencies are installed into a temporary isolated
 environment automatically. Keep `.venv/`, `dist/`, and generated runtime files
 out of Git. No `.env` file or provider API credentials are needed.
 
-## Phase 3 graph admission (step 1)
+## Graph admission
 
 `orchestration.submission.RunSpec` reads version-2 graph specifications; see
 [the graph example](examples/run-graph.json). This step provides a library admission
@@ -921,7 +897,7 @@ admission response explicitly records `admitted: true` and `launched: false`.
 Forward migration 003 adds versioned `run_submissions` and ordered
 `submitted_tasks`, reusing existing domain records, `task_dependencies` and
 `start_requests`. Migrations 001/002 and existing serialized domain/events remain
-unchanged. Read-only history accepts Phase 2 databases without migrating them;
+unchanged. Read-only history accepts older databases without migrating them;
 writable opening migrates transactionally. Dispatch reservations and later
 handoff/integration/request records belong to the steps introducing those actions.
 
@@ -931,7 +907,7 @@ Run the graph admission tests with:
 python -m unittest discover -s tests -p test_graph_submission.py -v
 ```
 
-## Phase 3 scheduling policy and reservations (step 2)
+## Scheduling policy and reservations
 
 `orchestration.scheduler` is a pure policy module: `schedule` takes immutable
 `TaskSnapshot` values in the admitted graph's stable topological order and a
@@ -946,8 +922,8 @@ independent branches remain eligible. There are no automatic retries.
 requires all tasks accepted, integration succeeded, combined checks passed and
 confirmed cleanup for success. Empty queues can mean pending evidence, input,
 validation or blocked dependencies. Cancellation and interrupted ownership remain
-visible alongside cleanup holds. Integration/check stage evidence is supplied by
-the caller; durable integration and final report publication arrive in steps 5–6.
+visible alongside cleanup holds. Integration and combined validation publish
+durable stage evidence and a final report.
 
 `orchestration.coordinator.Coordinator(store, run_id, owner_id)` drives an admitted
 graph without executing processes. Call `initialize(at=...)` once with a live
@@ -957,8 +933,8 @@ before it is returned. Preparation must use those IDs outside the transaction.
 Repeated wakeups return only new reservations, including after a lost reply.
 Reservation history is evidence, never a launch queue to replay after a crash.
 A different owner is refused; `lose_ownership` permanently fences fresh work
-pending future reconciliation support. Public mutation calls reject outer
-transactions so callers cannot publish uncommitted reservations.
+after ownership loss; reconciliation never resumes the old graph. Public mutation
+calls reject outer transactions so callers cannot publish uncommitted reservations.
 
 The run's session limit defaults to two through graph admission. Preparation,
 validation and Git work have separate bounds (defaults two, one and one).
@@ -969,22 +945,15 @@ the existing `ActiveClock` to pause active time and retain their session slot.
 releases a slot. It does not accept task results. Validation continues to use the
 existing attempt/task acceptance repositories. `reserve_work`/`finish_work` bound
 validation and Git workers, including uncertain worker cleanup. Any uncertain
-cleanup or interrupted ownership blocks all new work across the supervisor;
-Phase 2 cleanup evidence remains part of this fence.
+cleanup or interrupted ownership blocks all new work across the supervisor,
+including unresolved attempt cleanup evidence.
 
 `set_gates` is a trusted coordinator evidence hook for undispatched tasks. Tasks
-with declared artifact inputs start with handoffs unavailable. Actual immutable
-handoff snapshots and clarification routing arrive in step 4. `cancel` durably
-fences dispatch and cancels task states before returning live reservations for
+with declared artifact inputs wait for verified immutable handoff snapshots.
+`cancel` durably fences dispatch and cancels task states before returning live reservations for
 the caller to cancel; acknowledgement does not assert process or worker cleanup.
 Late preparation/session callbacks cannot revive cancelled work. Existing owned
 handles remain the caller's responsibility until cleanup is verified.
-
-Migration 004 adds versioned coordinator ownership and unique per-task dispatch
-reservations, input gates, and bounded worker leases. It preserves earlier
-migrations and history. The original step-2 library boundary launches no clients;
-step 3 below connects it to the production supervisor/backend. No real concurrent-client
-capability is claimed by these library tests.
 
 ```sh
 python -m unittest discover -s tests -p test_scheduler.py -v
@@ -992,15 +961,14 @@ python -m unittest discover -s tests -p test_coordinator.py -v
 ```
 
 
-## Phase 3 backend and supervisor pool (step 3)
+## Backend and supervisor pool
 
 `Supervisor` accepts version-2 `RunSpec` values through the existing bounded IPC
 `start` method. It returns the durable admission response (`run_id`,
 `admitted: true`, `launched: false`), independently of workspace preparation or
 client launch. One nonterminal run is admitted at a time, including a graph
 waiting for handoff or integration evidence. Version-1 launch acknowledgements
-and completion behavior remain unchanged. CLI graph parsing/presentation is
-still scheduled for step 7; use the library/IPC boundary for this increment.
+and completion behavior remain supported. The CLI accepts task and graph specifications.
 
 `orchestration.pool.RunPool` consumes only newly committed reservations. Each
 attempt has a unique session, workspace, branch, transcript and container scope.
@@ -1031,21 +999,14 @@ unconfirmed cleanup. Restart observes unresolved runs, reservations and work
 leases as reconciliation holds; it never replays a saved launch or adopts a PID.
 Live input selection uses the request's exact attempt owner.
 
-Artifact-bound consumers remain unavailable until step 4 supplies verified
-handoffs. All accepted tasks leave a graph in `running` at the `integration`
-stage until steps 5–6 provide integration and combined validation. A settled
-failed/interrupted/cancelled graph can finalize after confirmed cleanup.
-The new deterministic fake-client tests establish pool behavior, not new Codex
-or host compatibility. Real concurrent container acceptance remains step 8.
-
 ```sh
 python -m unittest discover -s tests -p test_pool.py -v
 python -m unittest discover -s tests -p test_supervisor.py -v
 ```
 
-## Phase 3 verified handoffs and clarification (step 4)
+## Verified handoffs and clarification
 
-Graph execution now snapshots declared artifact files after independent acceptance
+Graph execution snapshots declared artifact files after independent acceptance
 and confirmed execution/check cleanup. `orchestration/handoffs.py` copies verified
 bytes into private coordinator storage and records run, task, attempt, artifact,
 relative path, byte size and SHA-256 provenance in migration 005. Reads walk
@@ -1085,20 +1046,19 @@ clarification. Answers are retained in private controller files and appended onc
 to the adapter's launch brief. They are excluded from durable task briefs,
 inspection, event payloads and controller logs. Existing client transcript rules
 still apply if a client echoes its task context. No live session is created to
-ask the question. This is a library coordinator API plus IPC response routing;
-CLI graph/request presentation remains step 7.
+ask the question. The coordinator API and CLI/IPC route clarification separately
+from live client input.
 
 Supported fake live requests retain their session slot and use acknowledged
 adapter delivery. Codex exec live input and resume remain unsupported; apparent
 questions in its answer text cannot trigger waiting, input injection, continuation
 or a replacement attempt. Missing outputs remain unaccepted. Further work needs
 a new explicit submission. Automated handoff and clarification tests use the
-production pool with fake clients; real-client concurrent acceptance remains
-step 8. Integration and combined validation remain steps 5–6.
+production pool with fake clients; real-client behavior requires opt-in acceptance.
 
-## Phase 3 change bundles and serialized integration (step 5)
+## Change bundles and serialized integration
 
-Graph validation now captures an immutable `bundle.patch` and `bundle.json`
+Graph validation captures an immutable `bundle.patch` and `bundle.json`
 before accepting an attempt. The private manifest records the resolved run base,
 completeness, patch size/digest, and changed-file paths, old/new Git object IDs,
 modes, sizes and content digests. `change_bundles` binds the manifest digest to
@@ -1141,9 +1101,7 @@ unmerged index, worktree, conflicting paths and bounded diagnostics. Inspection
 includes integration/step records, bundle references and the unapplied inventory.
 A failed graph can retain a labelled `partial` preview of accepted work; its
 failed tasks remain failed. Integration failure preserves accepted task results.
-Successful integration advances to the combined checks and report publisher described
-below. Graph CLI presentation remains step 7 and real concurrent-client acceptance
-step 8. No new real-client capability is claimed.
+Successful integration advances to combined checks and report publication.
 
 ```sh
 python -m unittest discover -s tests -p test_integration.py -v
@@ -1151,7 +1109,7 @@ python -m unittest discover -s tests -p test_pool.py -v
 ```
 
 
-## Phase 3 combined validation and run reports (step 6)
+## Combined validation and run reports
 
 `orchestration/run_validation.py` validates graph integration independently of task
 acceptance. `RunPool` joins a bounded worker with its own SQLite connection; the
@@ -1198,10 +1156,7 @@ python -m unittest discover -s tests -p test_run_validation.py -v
 python -m unittest discover -s tests -p test_pool.py -v
 ```
 
-Graph CLI presentation and offline rendering are implemented in step 7 below;
-real concurrent-client acceptance remains step 8.
-
-## Phase 3 graph CLI observation and control (step 7)
+## Graph CLI observation and control
 
 `run start --spec PATH` accepts both version-1 task files and version-2 graph
 files such as `examples/run-graph.json`. Relative repository paths resolve from
@@ -1228,7 +1183,7 @@ report references. Responses are bounded; `omitted` identifies collection tails
 removed to fit the presentation budget. Clarification answers remain private
 launch context and are excluded from inspection. Reports and transcripts remain private references.
 Offline list/inspect/replay open existing history read-only without migrations,
-service startup or replacement execution. Older Phase 2 history remains readable.
+service startup or replacement execution. Older history remains readable without migration.
 
 Attach escapes terminal output and labels output spans with task/attempt/session
 UUIDs. `--task` accepts one exact task key or canonical UUID, rejecting foreign
@@ -1279,10 +1234,10 @@ See the [full procedure](docs/CLI_ACCEPTANCE.md#graph-acceptance).
 
 Test discovery does not submit these tasks. Deterministic tests cover preparation,
 explicit opt-in, event replay, preservation and driver cleanup. Real-client
-capabilities require separate evidence. Recovery and broader platform support
-remain future work.
+capabilities require separate evidence. Recovery limits are documented in [architecture](docs/ARCHITECTURE.md#startup-recovery-inventory);
+additional platform support requires separate verification.
 
-## Claude compatibility probe (Phase 4 step 1)
+## Claude compatibility probe
 
 The opt-in `python -m scripts.probe_claude_compatibility --help` command uses the
 shared PTY, bounded private captures and disposable repositories. Authenticated
@@ -1293,20 +1248,20 @@ supervised adapter. Test discovery never launches Claude or reads login
 credentials. Run `python -m unittest discover -s tests -p test_claude_probe.py -v`
 for deterministic probe checks and sanitized selected-field capture replay.
 
-## Claude permission and containment profile (Phase 4 step 2)
+## Claude permission and containment profile
 
-Claude now has a separately registered Linux image/version and file-only
+Claude has a separately registered Linux image/version and file-only
 Read/Write/Edit preflight. Its registered permission and cleanup limits are
 documented in [Claude compatibility](docs/CLAUDE_COMPATIBILITY.md#registered-configuration).
 [Build/login instructions](containers/claude-linux/README.md) use an independent
 client-managed credential volume; the [example](examples/claude-container.toml)
-now selects the production adapter explicitly with `adapter_kind = "claude"`.
+selects the production adapter explicitly with `adapter_kind = "claude"`.
 No host credentials are copied, no native cleanup guarantee is promoted, and no
 shell, delegation or live input is enabled by the normal profile.
 
 `credential_layout` is a bounded container setting: `codex` remains the legacy
 default; Claude explicitly selects `claude`. Storage reads old container profiles
-with the Codex default. The shared boundary now also verifies required client
+with the Codex default. The shared boundary also verifies required client
 environment, exact executable arguments/working directory, CPU and tmpfs limits
 and private IPC before starting. Unknown cleanup still fences replacement work.
 
@@ -1315,7 +1270,7 @@ python -m unittest discover -s tests -p test_claude_profile.py -v
 python -m unittest discover -s tests -p test_container.py -v
 ```
 
-## Claude production adapter and registry (Phase 4 step 3)
+## Claude production adapter and registry
 
 Profiles select protocols with `adapter_kind = "codex"` or `"claude"`; the legacy
 omitted default is Codex. Profile names remain arbitrary labels. The
@@ -1331,12 +1286,11 @@ artifacts/checks/review still decide acceptance. Its final answer stays in the
 transcript; Codex retains its final-message file and historical references.
 
 See [parser limits and deterministic validation](docs/CLAUDE_COMPATIBILITY.md#production-parser).
-Tests never launch real Claude or read login credentials. Capability-based
-assignment is implemented below; manual inspection and real mixed-client acceptance
-remain later steps.
+Tests never launch real Claude or read login credentials. See the assignment and
+inspection sections below, and the [acceptance runbook](docs/CLI_ACCEPTANCE.md).
 
 
-## Deterministic client assignment (Phase 4 step 4)
+## Deterministic client assignment
 
 `run start --spec PATH` accepts version-3 graphs using the existing IPC envelope.
 Versions 1 and 2 preserve pinned selection, normalization, fingerprints and strict
@@ -1390,7 +1344,7 @@ holds its consumer until both producer results and immutable snapshots are
 accepted. This does not establish real mixed-client or manual-input acceptance.
 
 
-## Durable inspection and manual control (Phase 4 step 5)
+## Durable inspection and manual control
 
 The backend distinguishes client-sourced confirmed input from supervisor-owned
 inspection. Unknown prompts and ambiguous live completion create a request bound
@@ -1455,7 +1409,7 @@ Populated version-8 migration, rollback, older history and foreign keys are chec
 These fixtures establish no real-client manual-input compatibility claim.
 
 
-## Inspection CLI, IPC and reports (Phase 4 step 6)
+## Inspection CLI, IPC and reports
 
 `run start --spec PATH` retains pinned clients and version-3 capability routing.
 `run list` adds client profile/adapter labels and pending counts for recognized
@@ -1523,7 +1477,7 @@ cancellation and retained capacity. These tests establish no new real-client
 compatibility. Use the separate real-client procedures below to verify registered
 protocols, permissions, cleanup and manual control.
 
-## Mixed-client acceptance (Phase 4 step 7)
+## Mixed-client acceptance
 
 `scripts.prepare_mixed_acceptance` prepares four private disposable cases without
 launching clients, inspecting an engine or reading credentials. Supply one TOML
@@ -1543,13 +1497,10 @@ uses only its registered Read/Edit/Write mode; the fixture does not grant Bash
 to create an observation window. A client finishing before overlap or reconnect
 is observed makes the case inconclusive, never successful by inference.
 
-Each result keeps `phase4_complete: false`, including a passing individual case.
-Manual attachment is `blocked`: neither registered mode can demonstrate the real
-approval/wait/input gate. Forced Claude tool cleanup is a separate explicit
-diagnostic, never inferred from this file-only production graph. Deterministic
-inspection/unknown-prompt fixtures remain separately labelled in the backend,
-supervisor and CLI suites. They cannot replace missing real-input evidence.
-The new offline verifier reads retained evidence without loading configuration,
+Each result covers only its selected case. Use the full acceptance set to assess
+compatibility. Forced Claude tool cleanup requires a separate explicit diagnostic;
+it cannot be inferred from a file-only production graph or deterministic fixtures.
+The offline verifier reads retained evidence without loading configuration,
 discovering executables, migrating state or launching a supervisor. It writes a
 separate verification record and leaves original failures intact.
 
@@ -1605,3 +1556,32 @@ outlives that bound. This wall-clock window does not widen task permissions,
 relax active execution limits or replay uncertain input. Quiet reconnect is
 handshaken with an explicit durable wait decision, with no client input. A file
 approval is presented only after independent progress during the wait is proven.
+
+## Recovery commands
+
+Inspect recovery history through the existing supervisor or read-only offline state:
+
+```sh
+ai-orchestrator recovery inspect
+ai-orchestrator recovery inspect --run RUN_UUID
+ai-orchestrator recovery inspect --after LAST_RECOVERY_UUID
+```
+
+Inspection reports recovery IDs, revisions, cleanup evidence and unresolved holds.
+Offline inspection does not start a service, migrate state or contact clients/engines.
+
+Reconcile one exact record through the supervisor owner:
+
+```sh
+ai-orchestrator supervisor start
+ai-orchestrator recovery reconcile RECOVERY_UUID --expected-revision REVISION
+```
+
+Reconciliation requires verified evidence and refuses active admission/execution.
+Stale revisions or insufficient evidence return `cleanup_unresolved`; inspect the
+current record before proceeding. Unverified cleanup remains held. A resolved run
+stays interrupted, and new work requires an explicit submission.
+
+See [recovery semantics](docs/ARCHITECTURE.md#startup-recovery-inventory) and the
+[IPC contract](docs/SUPERVISOR_IPC.md#recovery-controls-ipc-v3) for request history,
+revision/idempotency rules and cleanup requirements.

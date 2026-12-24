@@ -373,7 +373,7 @@ class PtyExecutionBackend:
         self._require_capacity()
 
     def _require_capacity(self, *, graph: bool = False) -> None:
-        from ai_orchestrator.storage.recovery import RecoveryRepository
+        from ai_orchestrator.storage.recovery import RecoveryRepository, unresolved_resource
 
         if RecoveryRepository(self.store.db).has_holds():
             raise BackendBusy("durable recovery holds block execution")
@@ -385,6 +385,9 @@ class PtyExecutionBackend:
             "SELECT 1 FROM events s WHERE s.kind='validation_started' AND NOT EXISTS "
             "(SELECT 1 FROM events f WHERE f.attempt_id=s.attempt_id "
             "AND f.kind='validation_finished') "
+            "AND "
+            + unresolved_resource("validation", "CAST(s.id AS TEXT)")
+            + " "
             + (
                 "AND NOT EXISTS (SELECT 1 FROM coordinator_work w WHERE w.kind='validation' "
                 "AND w.released=0 AND w.dispatch_id IN (SELECT d.id FROM dispatch_reservations d "
@@ -396,9 +399,10 @@ class PtyExecutionBackend:
         ).fetchone():
             raise BackendBusy("validation is active or needs explicit reconciliation")
         for row in self.store.db.connection.execute(
-            "SELECT id FROM sessions s WHERE state IN ('starting','running') OR "
+            "SELECT id FROM sessions s WHERE (state IN ('starting','running') OR "
             "(state!='created' AND NOT EXISTS (SELECT 1 FROM events e "
-            "WHERE e.attempt_id=s.attempt_id AND e.kind='cleanup_observed'))"
+            "WHERE e.attempt_id=s.attempt_id AND e.kind='cleanup_observed'))) AND "
+            + unresolved_resource("sessions", "s.id")
         ):
             if not graph or UUID(row["id"]) not in self._handles:
                 raise BackendBusy("persisted execution needs explicit reconciliation")
@@ -407,6 +411,7 @@ class PtyExecutionBackend:
         rows = self.store.db.connection.execute(
             "SELECT id,run_id,attempt_id FROM events WHERE kind='cleanup_observed' AND id IN "
             "(SELECT max(id) FROM events WHERE kind='cleanup_observed' GROUP BY attempt_id)"
+            " AND " + unresolved_resource("attempts", "events.attempt_id")
         )
         for row in rows:
             event = self.store.events.list(
@@ -1397,12 +1402,9 @@ class _Worker:
         with self.store.db.transaction():
             Inspections(self.store).close(self.session.id)
             if self.attempt.pending_input_id is not None:
-                request = self.store.inputs.get(self.attempt.pending_input_id)
-                owner = request.input_owner_id
-                if owner is None:
-                    owner = self.cleanup_owner
-                    self.store.inputs.claim(request.id, owner, at=_now())
-                self.store.inputs.resolve(request.id, owner, InputStatus.CANCELLED, at=_now())
+                self.store.inputs.cancel_for_cleanup(
+                    self.attempt.pending_input_id, self.cleanup_owner, at=_now()
+                )
             self._update_attempt(
                 replace(
                     self.attempt.transition(target),

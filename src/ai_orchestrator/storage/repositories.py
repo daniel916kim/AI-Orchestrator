@@ -544,6 +544,9 @@ class InputRepository(Records[InputRequest]):
         return waiting
 
     def _active(self, identifier: UUID) -> InputRequest:
+        from .recovery import require_live_request
+
+        require_live_request(self.db, "input_requests", str(identifier))
         request = self.get(identifier)
         attempt = Records(self.db, Attempt).get(request.owner.attempt_id)
         if (
@@ -602,7 +605,35 @@ class InputRepository(Records[InputRequest]):
             "SELECT id FROM input_requests WHERE run_id=? AND status='pending' ORDER BY id",
             (str(run_id),),
         ).fetchall()
-        return tuple(self.get(UUID(row["id"])) for row in rows)
+        from .recovery import require_live_request
+
+        result = []
+        for row in rows:
+            try:
+                require_live_request(self.db, "input_requests", row["id"])
+            except StaleRecord:
+                continue
+            result.append(self.get(UUID(row["id"])))
+        return tuple(result)
+
+    def cancel_for_cleanup(self, identifier: UUID, cleanup_owner: UUID, *, at: datetime) -> None:
+        """Retire metadata from a live cleanup path, never authorize input delivery."""
+        with self.db.transaction():
+            previous = self.get(identifier)
+            attempt = AttemptRepository(self.db).get(previous.owner.attempt_id)
+            if attempt.pending_input_id != identifier or previous.status is not InputStatus.PENDING:
+                raise StaleRecord("cleanup input is no longer pending")
+            owner = previous.input_owner_id or cleanup_owner
+            current = replace(
+                previous, input_owner_id=owner, status=InputStatus.CANCELLED, resolved_at=at
+            )
+            self._replace(previous, current)
+            self._event(
+                EventScope.for_attempt(current.owner),
+                InputResolved(identifier, owner, current.status),
+                at,
+                EventSource.ENGINE,
+            )
 
 
 class Store:

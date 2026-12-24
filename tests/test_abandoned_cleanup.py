@@ -221,6 +221,7 @@ class CleanupRepositoryTests(test_storage.StorageFixture):
             verified={"absent": True},
         )
         self.assertFalse(result.hold)
+        self.assertEqual(result.cleanup, "confirmed")
         self.assertEqual(result.outcome, original.outcome)
         self.assertEqual(
             restarted.records.container_cleanup(
@@ -248,6 +249,33 @@ class CleanupRepositoryTests(test_storage.StorageFixture):
 
 
 class BoundCleanupTests(test_storage.StorageFixture):
+    def test_exact_cleanup_and_repeated_revision_have_one_effect(self) -> None:
+        live, config = self.setup_scope()
+        recovery = Reconciliation(self.store, str(uuid4()))
+        recovery.startup()
+        row = self.db.connection.execute(
+            "SELECT id FROM recovery_records WHERE resource_kind='container_journal'"
+        ).fetchone()
+        record = recovery.records.get(row[0])
+
+        def engine(scope: AbandonedContainerScope) -> None:
+            live._engine()
+            if scope.engine_id != live.engine_id:
+                raise ContainerError("engine changed")
+
+        with (
+            patch.object(AbandonedContainerScope, "_engine", autospec=True, side_effect=engine),
+            patch.object(AbandonedContainerScope, "_run", side_effect=live._run),
+        ):
+            result = recovery.reconcile(record.id, record.revision, config=config)
+        self.assertFalse(result.hold)
+        self.assertEqual(result.cleanup, "confirmed")
+        self.assertEqual(result.outcome, record.outcome)
+        with patch.object(AbandonedContainerScope, "_run", side_effect=AssertionError("replay")):
+            self.assertEqual(recovery.reconcile(record.id, record.revision, config=config), result)
+        self.assertEqual(sum(call[:2] == ("container", "rm") for call in live.calls), 1)
+        self.assertTrue(recovery.records.has_holds())
+
     def setup_scope(self) -> tuple[test_container.SimulatedScope, AppConfig]:
         workspace = self.db.paths.directory(
             f"runs/{self.ref.run_id}/attempts/{self.ref.attempt_id}/workspace"

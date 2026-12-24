@@ -306,7 +306,17 @@ def pending_requests(store: Store, run_id: UUID, task_id: UUID | None) -> list[U
             )
             if task_id is None or row["task_id"] == str(task_id)
         )
-    return result
+    from ai_orchestrator.storage.recovery import require_live_request
+    from ai_orchestrator.storage.repositories import StaleRecord
+
+    actionable = []
+    for identity in result:
+        try:
+            require_live_request(store.db, "coordinator_requests", str(identity))
+        except StaleRecord:
+            continue
+        actionable.append(identity)
+    return actionable
 
 
 async def attach(

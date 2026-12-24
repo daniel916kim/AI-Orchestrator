@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -18,7 +19,7 @@ from ai_orchestrator.domain.recovery import CleanupState, RecoveryOutcome, Recov
 from ai_orchestrator.domain.states import SubmissionState
 from ai_orchestrator.storage.paths import require_private
 from ai_orchestrator.storage.recovery import RecoveryRepository
-from ai_orchestrator.storage.repositories import Store
+from ai_orchestrator.storage.repositories import StaleRecord, Store
 from ai_orchestrator.transport.container import AbandonedContainerScope, ContainerError
 from ai_orchestrator.transport.process import abandoned_process_evidence
 
@@ -376,6 +377,7 @@ class Reconciliation:
             )
         self._database_inventory()
         self._filesystem_inventory()
+        self.restore_requests()
         # An intent surviving a second crash is completed using the saved evidence.
         for record in self.records.pending():
             outcome, reason, hold = decision(record)
@@ -394,7 +396,223 @@ class Reconciliation:
             )
         return self.records.has_holds()
 
-    def reconcile_containers(self, config: AppConfig) -> None:
+    def restore_requests(self) -> None:
+        """Invalidate routes through durable overlays; retain original decisions/claims.
+
+        A surviving supervisor never calls this method on observer disconnect.
+        No response content is read, reconstructed, or delivered here.
+        """
+        for row in self.db.connection.execute(
+            "SELECT id FROM recovery_records WHERE resource_kind IN "
+            "('input_requests','inspection_requests','coordinator_requests','input_deliveries')"
+        ).fetchall():
+            record = self.records.get(row[0])
+            key = "request_id" if record.resource_kind == "input_deliveries" else "id"
+            request = self.db.connection.execute(
+                f"SELECT * FROM {record.resource_kind} WHERE {key}=?", (record.resource_id,)
+            ).fetchone()
+            if request is None:
+                continue
+            data = dict(request)
+            metadata: dict[str, object] = {
+                "stale_claim": data.get(
+                    "input_owner_id", data.get("owner_id", data.get("claim_owner"))
+                ),
+                "inspected_cursor": data.get("inspected_cursor"),
+                "decision": data.get("decision"),
+                "decision_owner_id": data.get("decision_owner_id"),
+            }
+            delivery = self.db.connection.execute(
+                "SELECT state FROM input_deliveries WHERE request_id=?", (record.resource_id,)
+            ).fetchone()
+            if delivery:
+                metadata["delivery"] = (
+                    "acknowledged"
+                    if delivery[0] == "acknowledged"
+                    else "delivery_uncertain_never_replay"
+                )
+            self.records.restore_request(
+                record, metadata, supervisor_id=self.supervisor_id, at=datetime.now(UTC).isoformat()
+            )
+
+    def _attempt_clean(self, attempt_id: str | None) -> bool:
+        if attempt_id is None:
+            return False
+        if self._confirmed(attempt_id):
+            return True
+        scopes = self.db.connection.execute(
+            "SELECT cleanup,evidence FROM recovery_records "
+            "WHERE resource_kind='container_journal' AND attempt_id=?",
+            (attempt_id,),
+        ).fetchall()
+        return bool(scopes) and all(
+            row["cleanup"] == "confirmed"
+            and json.loads(row["evidence"]).get("cleanup_verified", {}).get("absent") is True
+            for row in scopes
+        )
+
+    def reconcile(
+        self, identity: str, expected_revision: int, *, config: AppConfig | None = None
+    ) -> RecoveryRecord:
+        """Resolve one exact inventory item; acknowledgement cannot waive cleanup."""
+        if type(expected_revision) is not int or expected_revision < 0:
+            raise ValueError("invalid recovery revision")
+        record = self.records.get(identity)
+        saved = json.loads(record.evidence).get("resolution")
+        if saved and saved["expected_revision"] == expected_revision:
+            return record
+        if record.revision != expected_revision:
+            raise StaleRecord("recovery revision changed")
+        if saved:
+            return record
+        kind = record.resource_kind
+        cleanup = record.cleanup
+        verification: dict[str, object] = {}
+        if kind == "container_journal" and record.hold and config is not None:
+            self.reconcile_containers(config, identity=identity)
+            record = self.records.get(identity)
+        requests = {
+            "input_requests",
+            "inspection_requests",
+            "coordinator_requests",
+            "input_deliveries",
+        }
+        if kind in requests:
+            if not json.loads(record.evidence).get("request_loss"):
+                raise ValueError("request restoration is incomplete")
+            cleanup = CleanupState.NOT_APPLICABLE
+        elif kind in {"attempts", "sessions", "dispatch_reservations"}:
+            if not self._attempt_clean(record.attempt_id):
+                raise ValueError("process cleanup remains unverified")
+            cleanup = CleanupState.CONFIRMED
+            verification["verified_attempt_cleanup"] = record.attempt_id
+        elif kind in {"workspaces", "workspace_directory", "workspace_journal"}:
+            if not self._attempt_clean(record.attempt_id):
+                raise ValueError("process cleanup remains unverified")
+            workspace = self.db.connection.execute(
+                "SELECT id FROM workspaces WHERE attempt_id=?", (record.attempt_id,)
+            ).fetchone()
+            if not workspace:
+                raise ValueError("workspace ownership remains unverified")
+            verification = inspect_workspace(self.store, workspace[0])
+            verification["verified_attempt_cleanup"] = record.attempt_id
+            cleanup = CleanupState.CONFIRMED
+        elif kind in {"runs", "tasks", "coordinators"}:
+            # Logical records release last; they never authorize uncertain execution.
+            if self.db.connection.execute(
+                "SELECT 1 FROM recovery_records WHERE run_id=? AND hold=1 "
+                "AND resource_kind NOT IN ('runs','tasks','coordinators') LIMIT 1",
+                (record.run_id,),
+            ).fetchone():
+                raise ValueError("resolve operation and cleanup holds first")
+            cleanup = CleanupState.NOT_APPLICABLE
+        elif kind == "coordinator_work":
+            work = self.db.connection.execute(
+                "SELECT released,cleanup_uncertain FROM coordinator_work WHERE id=?",
+                (record.resource_id,),
+            ).fetchone()
+            if not work or not work["released"] or work["cleanup_uncertain"]:
+                raise ValueError("coordinator operation cleanup remains unverified")
+            cleanup = CleanupState.CONFIRMED
+            verification["released_operation"] = record.resource_id
+        elif kind in {"validation", "run_validations", "combined_check_results"}:
+            if kind == "validation":
+                operations = self.db.connection.execute(
+                    "SELECT w.* FROM coordinator_work w JOIN dispatch_reservations d "
+                    "ON d.id=w.dispatch_id WHERE d.attempt_id=? "
+                    "AND w.kind IN ('validation','git')",
+                    (record.attempt_id,),
+                ).fetchall()
+            else:
+                operations = self.db.connection.execute(
+                    "SELECT * FROM coordinator_work WHERE run_id=? AND dispatch_id IS NULL "
+                    "AND kind IN ('validation','git')",
+                    (record.run_id,),
+                ).fetchall()
+            if {row["kind"] for row in operations} != {"validation", "git"} or any(
+                not row["released"] or row["cleanup_uncertain"] for row in operations
+            ):
+                raise ValueError("validation operation cleanup remains unverified")
+            if kind == "validation":
+                if not self._attempt_clean(record.attempt_id):
+                    raise ValueError("client cleanup remains unverified")
+                workspace = self.db.connection.execute(
+                    "SELECT id FROM workspaces WHERE attempt_id=?",
+                    (record.attempt_id,),
+                ).fetchone()
+                if not workspace:
+                    raise ValueError("workspace ownership remains unverified")
+                verification = inspect_workspace(self.store, workspace[0])
+            else:
+                assert record.run_id is not None
+                verification = inspect_integration(self.store, record.run_id)
+            verification["released_operations"] = [row["id"] for row in operations]
+            cleanup = CleanupState.CONFIRMED
+        elif kind in {"integrations", "integration_steps"}:
+            # Git effects and process cleanup are separate evidence requirements.
+            operations = self.db.connection.execute(
+                "SELECT released,cleanup_uncertain FROM coordinator_work "
+                "WHERE run_id=? AND kind='git'",
+                (record.run_id,),
+            ).fetchall()
+            if not operations or any(not row[0] or row[1] for row in operations):
+                raise ValueError("integration operation cleanup remains unverified")
+            assert record.run_id is not None
+            verification = inspect_integration(self.store, record.run_id)
+            cleanup = CleanupState.CONFIRMED
+        elif kind == "start_requests":
+            # No admitted graph means no execution route was created by this request.
+            if self.db.connection.execute(
+                "SELECT 1 FROM run_submissions WHERE request_id=?", (record.resource_id,)
+            ).fetchone():
+                raise ValueError("admitted graph requires operation reconciliation")
+            cleanup = CleanupState.NOT_APPLICABLE
+        elif kind == "container_journal" and record.cleanup is CleanupState.CONFIRMED:
+            cleanup = CleanupState.CONFIRMED
+            verification = json.loads(record.evidence).get("cleanup_verified", {})
+        else:
+            # Native check/Git operations have no restorable process capability.
+            raise ValueError("independently verified cleanup or ownership evidence required")
+        with self.db.transaction():
+            resolved = self.records.resolve(
+                record,
+                supervisor_id=self.supervisor_id,
+                at=datetime.now(UTC).isoformat(),
+                request_revision=expected_revision,
+                cleanup=cleanup,
+                verification=verification,
+            )
+            if kind == "start_requests":
+                self.db.connection.execute(
+                    "UPDATE start_requests SET response=? WHERE id=? AND response IS NULL",
+                    (
+                        json.dumps(
+                            {
+                                "version": 1,
+                                "id": record.resource_id,
+                                "error": "reconciliation_required",
+                            }
+                        ),
+                        record.resource_id,
+                    ),
+                )
+            # Retire only logical run state; original attempts, results and checkpoints
+            # remain evidence. No graph can be resumed from these records.
+            if (
+                record.run_id
+                and not self.db.connection.execute(
+                    "SELECT 1 FROM recovery_records WHERE run_id=? AND hold=1 LIMIT 1",
+                    (record.run_id,),
+                ).fetchone()
+            ):
+                from ai_orchestrator.domain.states import RunState
+
+                run = self.store.runs.get(UUID(record.run_id))
+                if run.state.value not in {"succeeded", "failed", "cancelled", "interrupted"}:
+                    self.store.runs._replace(run, replace(run, state=RunState.INTERRUPTED))
+            return resolved
+
+    def reconcile_containers(self, config: AppConfig, *, identity: str | None = None) -> None:
         """Owner-only cleanup after inventory; current registration must match durable profile.
 
         Failed verification leaves durable intent and the hold intact. No inspection
@@ -405,7 +623,8 @@ class Reconciliation:
         registered = {client.id: client for client in config.clients}
         rows = self.db.connection.execute(
             "SELECT id FROM recovery_records WHERE resource_kind='container_journal' "
-            "AND hold=1 AND outcome IS NOT NULL ORDER BY rowid"
+            "AND hold=1 AND outcome IS NOT NULL AND (? IS NULL OR id=?) ORDER BY rowid",
+            (identity, identity),
         ).fetchall()
         for row in rows:
             record = self.records.get(row[0])

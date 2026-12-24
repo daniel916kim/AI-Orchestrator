@@ -47,6 +47,11 @@ def interventions(store: Store, run_id: UUID) -> dict[str, int]:
         ("inspection_requests", "status='pending'"),
         ("coordinator_requests", "resolved=0"),
     ):
+        if "recovery_records" in tables:
+            condition += (
+                " AND NOT EXISTS (SELECT 1 FROM recovery_records rr "
+                f"WHERE rr.resource_kind='{table}' AND rr.resource_id={table}.id)"
+            )
         counts[table] = (
             store.db.connection.execute(
                 f"SELECT count(*) FROM {table} WHERE run_id=? AND {condition}", (str(run_id),)
@@ -142,6 +147,12 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
             from .recovery import RecoveryRepository
 
             result["recovery"] = RecoveryRepository(store.db).inspect(run_id=str(run_id))
+            requests = result["input_requests"]
+            assert isinstance(requests, list)
+            for request in requests:
+                request.update(
+                    _request_availability(store, "input_requests", request["record"]["id"])
+                )
         result["pending_interventions"] = interventions(store, run_id)
         result["clients"] = [
             {
@@ -385,6 +396,12 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
                     (str(run_id),),
                 )
             ]
+        if "recovery_records" in tables:
+            for kind in ("inspection_requests", "coordinator_requests"):
+                collection = result.get(kind, [])
+                assert isinstance(collection, list)
+                for request in collection:
+                    request.update(_request_availability(store, kind, request["id"]))
         result["last_event_id"] = connection.execute(
             "SELECT coalesce(max(id),0) FROM events WHERE run_id=?", (str(run_id),)
         ).fetchone()[0]
@@ -392,3 +409,14 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
         return result
     finally:
         connection.execute("RELEASE SAVEPOINT history_snapshot")
+
+
+def _request_availability(store: Store, kind: str, identity: str) -> dict[str, object]:
+    row = store.db.connection.execute(
+        "SELECT id FROM recovery_records WHERE resource_kind=? AND resource_id=?", (kind, identity)
+    ).fetchone()
+    return {
+        "live_route_available": row is None,
+        "unavailable_reason": "supervisor_lost_request_non_actionable" if row else None,
+        "recovery_id": row[0] if row else None,
+    }
