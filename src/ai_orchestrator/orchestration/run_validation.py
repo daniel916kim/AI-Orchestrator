@@ -413,6 +413,8 @@ class RunValidator:
                     "client_selections",
                     "inspection_requests",
                     "input_deliveries",
+                    "manual_controls",
+                    "manual_completion_intents",
                     "sessions",
                     "cleanup",
                     "omitted",

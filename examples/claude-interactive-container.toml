@@ -1,0 +1,29 @@
+# Supervised artifact creation, using the independently tested Claude boundary.
+# Replace the socket and existing client-managed login volume deliberately.
+state_dir = ".ai-orchestrator"
+
+[[clients]]
+adapter_kind = "claude-interactive"
+id = "10000000-0000-4000-8000-000000000004"
+name = "claude-supervised"
+executable = "docker"
+tested_versions = ["2.1.319 (Claude Code)"]
+sandbox = "workspace-write"
+approval_policy = "on-request"
+arguments = []
+
+[clients.capabilities]
+completion = "supported" # Explicit completion intent, clean exit and independent checks.
+live_input = "supported" # Only the current mode's named, bounded actions.
+usage = "unknown"
+resume = "unsupported"
+forced_cleanup = "unknown" # Cleanup comes from the registered execution boundary.
+
+[clients.container]
+image = "sha256:5de777b78d8de0635821bd838fdb5163a5b737ec8423a99f0030de5ea94e3c53"
+socket = "~/.docker/run/docker.sock"
+client_executable = "/usr/local/bin/claude"
+python_executable = "/usr/local/bin/python3"
+credential_volume = "YOUR_CLAUDE_LOGIN_VOLUME"
+credential_layout = "claude"
+nested_sandbox = false

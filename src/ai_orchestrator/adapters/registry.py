@@ -9,6 +9,9 @@ from ai_orchestrator.domain.models import Capabilities, Capability, ClientProfil
 
 from .base import ClientAdapter
 from .claude import ClaudeAdapter
+from .claude_interactive import CAPABILITIES as INTERACTIVE_PROTOCOL
+from .claude_interactive import ClaudeInteractiveAdapter
+from .claude_interactive import validate_profile as validate_interactive
 from .claude_profile import OBSERVED_CAPABILITIES as CLAUDE_PROTOCOL
 from .claude_profile import validate_profile as validate_claude
 from .codex import CodexAdapter
@@ -49,6 +52,13 @@ REGISTRY = MappingProxyType(
         ),
         "claude": AdapterRegistration(
             validate_claude, lambda p, r: ClaudeAdapter(r), None, CLAUDE_PROTOCOL, None
+        ),
+        "claude-interactive": AdapterRegistration(
+            validate_interactive,
+            lambda p, r: ClaudeInteractiveAdapter(r),
+            None,
+            INTERACTIVE_PROTOCOL,
+            None,
         ),
     }
 )

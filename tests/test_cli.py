@@ -4,10 +4,13 @@ import asyncio
 import json
 import os
 import pty
+import shutil
 import signal
 import sys
+import tempfile
 import termios
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import test_supervisor
@@ -20,6 +23,34 @@ from ai_orchestrator.storage.repositories import Store
 
 
 class CliTests(SupervisorFixture):
+    async def test_acceptance_reconnect_handshakes_a_quiet_manual_wait(self) -> None:
+        from unittest.mock import patch
+
+        from scripts.run_manual_acceptance import ManualAcceptance
+
+        await self.launch("manual")
+        run_id = await self.submit()
+        request = await self.inspection(run_id)
+        acceptance = object.__new__(ManualAcceptance)
+        acceptance.directory = self.root
+        acceptance.command = [
+            sys.executable,
+            "-m",
+            "ai_orchestrator",
+            "--state-dir",
+            str(self.state),
+        ]
+        acceptance.run_id = run_id
+        acceptance.sequence = 0
+        acceptance.attachments = []
+        acceptance.report = {}
+        control = {"cursor": request["evidence_cursor"], "actions": []}
+        with patch.dict(os.environ, self.environment):
+            await asyncio.wait_for(asyncio.to_thread(acceptance.wait_checks, request, control), 15)
+        self.assertTrue(acceptance.report["wait_controls"]["same_request_reconnect"])
+        self.assertEqual(acceptance.report["wait_controls"]["request_id"], request["id"])
+        self.assertEqual((await self.cli("run", "cancel", run_id))[0], 0)
+
     async def inspection(self, run_id: str) -> dict[str, object]:
         async with asyncio.timeout(10):
             while True:
@@ -398,7 +429,18 @@ class CliTests(SupervisorFixture):
 
     async def cli(self, *arguments: str, content: bytes | None = None) -> tuple[int, str, str]:
         process = await self.process(*arguments)
-        stdout, stderr = await asyncio.wait_for(process.communicate(content), 12)
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(content), 12)
+        except TimeoutError as error:
+            destination = Path(tempfile.mkdtemp(prefix="ao-cli-timeout-", dir="/private/tmp"))
+            shutil.copytree(
+                self.root,
+                destination / "fixture",
+                ignore=lambda root, names: [
+                    name for name in names if (Path(root) / name).is_socket()
+                ],
+            )
+            raise TimeoutError(f"CLI timeout; private fixture retained at {destination}") from error
         assert process.returncode is not None
         return process.returncode, stdout.decode(), stderr.decode()
 

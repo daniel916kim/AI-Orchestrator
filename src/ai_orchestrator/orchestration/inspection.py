@@ -163,7 +163,11 @@ class Inspections:
                 str(request.id),
             ),
         )
-        self.event(request, "inspection_resolved", operator=decision != "protocol_completion")
+        self.event(
+            request,
+            "inspection_resolved",
+            operator=decision not in {"protocol_completion", "new_terminal_observation"},
+        )
 
     def close(self, session_id: UUID) -> None:
         request = self.current(session_id)

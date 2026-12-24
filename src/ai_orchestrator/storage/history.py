@@ -161,6 +161,30 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
                     (str(run_id),),
                 )
             ]
+            result["manual_controls"] = [
+                {"session_id": row[0], "cursor": row[1], **json.loads(row[2])}
+                for row in connection.execute(
+                    "SELECT session_id,id,payload FROM events WHERE run_id=? "
+                    "AND kind='manual_control_observed' AND id IN "
+                    "(SELECT max(id) FROM events WHERE run_id=? "
+                    "AND kind='manual_control_observed' GROUP BY session_id) ORDER BY id LIMIT 64",
+                    (str(run_id), str(run_id)),
+                )
+            ]
+            result["manual_completion_intents"] = [
+                {
+                    "event_id": row[0],
+                    "session_id": row[1],
+                    **json.loads(json.loads(row[2])["message"]),
+                }
+                for row in connection.execute(
+                    "SELECT id,session_id,payload FROM events WHERE run_id=? AND source='operator' "
+                    "AND kind='diagnostic' "
+                    "AND json_extract(payload,'$.code')='manual_completion_intent' "
+                    "AND json_valid(json_extract(payload,'$.message')) ORDER BY id LIMIT 64",
+                    (str(run_id),),
+                )
+            ]
             result["input_deliveries"] = [
                 dict(row)
                 for row in connection.execute(
@@ -171,6 +195,18 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
             ]
         if "inspection_requests" in tables:
             counts = {
+                "manual_controls": connection.execute(
+                    "SELECT count(DISTINCT session_id) FROM events WHERE run_id=? "
+                    "AND kind='manual_control_observed'",
+                    (str(run_id),),
+                ).fetchone()[0],
+                "manual_completion_intents": connection.execute(
+                    "SELECT count(*) FROM events WHERE run_id=? AND source='operator' "
+                    "AND kind='diagnostic' "
+                    "AND json_extract(payload,'$.code')='manual_completion_intent' "
+                    "AND json_valid(json_extract(payload,'$.message'))",
+                    (str(run_id),),
+                ).fetchone()[0],
                 "inspection_requests": connection.execute(
                     "SELECT count(*) FROM inspection_requests WHERE run_id=?", (str(run_id),)
                 ).fetchone()[0],

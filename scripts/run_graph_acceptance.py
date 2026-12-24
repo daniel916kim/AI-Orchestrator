@@ -416,7 +416,12 @@ class Acceptance:
             "missing control observation",
         )
         private_json(
-            self.directory / "verification.json",
+            self.directory
+            / (
+                "verification.json"
+                if not (self.directory / "verification.json").exists()
+                else f"verification-{time.time_ns()}.json"
+            ),
             {
                 "status": "passed",
                 "case": self.case["case"],

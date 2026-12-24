@@ -132,3 +132,17 @@ PTY with a controlled boundary, writing an early artifact and exercising parser
 fault cleanup/cancellation. These synthetic boundary cases do not certify a real
 container, new version or mixed-client CLI workflow. Raw capture and escaped
 display remain the shared transport's responsibility.
+
+## Supervised terminal fixtures
+
+`test_claude_interactive.py` constructs synthetic terminal screens and adversarial
+redraws based on observed Claude Code 2.1.319 menus. They test split UTF-8/control
+sequences, bounded screen/escape/grapheme memory, current declared-file selection,
+spoofed startup text in the main screen, stale actions, denial and EOF. They are
+not original terminal captures or new compatibility evidence.
+
+`StagedManualFixture` in `backend_adapter.py` uses a deterministic local PTY to
+exercise request replacement, claim ownership, uncertain delivery, wait timing,
+append-only completion intent and clean-exit validation through the production
+backend. Real compatibility is established only by the separately retained
+opt-in production acceptance results.

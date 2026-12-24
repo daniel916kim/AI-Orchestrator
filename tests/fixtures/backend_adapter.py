@@ -58,6 +58,49 @@ class BackendFakeAdapter(FakeAdapter):
         return tuple(converted)
 
 
+class StagedManualFixture(BackendFakeAdapter):
+    """Synthetic terminal views exercise the production staged completion policy."""
+
+    def __init__(self) -> None:
+        super().__init__("hang")
+
+    def prepare(self, request: ExecutionRequest) -> Invocation:
+        from ai_orchestrator.adapters.base import ManualInputMode
+
+        invocation = super().prepare(request)
+        program = """
+import json
+def emit(event):
+    print(json.dumps({'event':event,'id':'1'}),flush=True)
+emit('ready'); emit('submitted'); emit('hanging')
+input(); emit('answer')
+input()
+"""
+        return replace(
+            invocation, arguments=("-u", "-c", program), manual_input=ManualInputMode(True, True)
+        )
+
+    def feed(
+        self, data: bytes, *, observed_at: datetime, eof: bool = False
+    ) -> tuple[Observation, ...]:
+        from ai_orchestrator.domain.events import ManualControlObserved
+
+        observations = super().feed(data, observed_at=observed_at, eof=eof)
+        return tuple(
+            replace(o, payload=ManualControlObserved("write", "a" * 64, ("approve-once",)))
+            if isinstance(o.payload, Diagnostic) and o.payload.code == "fixture_hanging"
+            else replace(o, payload=ManualControlObserved("idle", "b" * 64, ("exit",)))
+            if isinstance(o.payload, Diagnostic) and o.payload.code == "fixture_answer"
+            else o
+            for o in observations
+        )
+
+    def encode_input(self, response: UserInput) -> bytes:
+        if response.content not in {"approve-once", "exit"}:
+            raise ValueError("unselected fixture action")
+        return b"go\n"
+
+
 class ManualFixtureAdapter(BackendFakeAdapter):
     """Verified fixture framing only; this never changes real-client capability gates."""
 

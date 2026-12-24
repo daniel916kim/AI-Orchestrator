@@ -29,6 +29,7 @@ def main() -> int:
     try:
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
         os.tcsetpgrp(0, os.getpgrp())
+        report("anchor_ready")
         client = subprocess.Popen(sys.argv[3:], close_fds=True)
     except OSError as error:
         report("launch_failed", errno=error.errno)

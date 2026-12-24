@@ -129,6 +129,7 @@ class PtyTransport:
         self.returncode: int | None = None
         self.client_pid: int | None = None
         self.launch_failed = False
+        self.anchor_ready = False
         self.closed = False
         self.output_eof = False
         self.last_display = ""
@@ -278,6 +279,8 @@ class PtyTransport:
                     self.event(name, **message)
                     if name == "client_started":
                         self.client_pid = int(message["pid"])
+                    elif name == "anchor_ready":
+                        self.anchor_ready = True
                     elif name == "client_exited":
                         self.returncode = int(message["returncode"])
                     elif name == "launch_failed":
@@ -322,9 +325,22 @@ class PtyTransport:
         self.closed = True
         try:
             if self.process is not None:
+                # Before the anchor installs its handlers, SIGINT could kill the
+                # owner before it can report/reap a newly launched direct child.
+                # Wait for the owned startup handshake; timeout remains uncertain.
+                until = time.monotonic() + self.config.grace + 1
+                while (
+                    not self.anchor_ready
+                    and not self.launch_failed
+                    and self.process.poll() is None
+                    and time.monotonic() < until
+                ):
+                    self.pump(min(0.05, until - time.monotonic()), cleanup=True)
                 # The anchor stays alive even after client exit, keeping the group
                 # identity reserved until the final atomic group kill.
                 for signum in (signal.SIGINT, signal.SIGTERM):
+                    if not self.anchor_ready:
+                        break
                     if not self._signal_owned_group(signum):
                         break
                     until = time.monotonic() + self.config.grace

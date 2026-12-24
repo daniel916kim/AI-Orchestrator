@@ -153,6 +153,10 @@ class RunPool:
                 coordinator_owner=self.coordinator.owner_id,
             )
             self.handles[dispatch.attempt_id] = handle
+            # Cancellation may fence the run while backend.start is awaiting its
+            # worker. The cancellation sweep cannot yet see this new handle.
+            if self.cancelled:
+                await handle.cancel("operator cancellation during client startup")
             await handle.collect_result()
             self.coordinator.finish(
                 dispatch.id, cleanup_confirmed=handle.cleanup_confirmed, at=now()

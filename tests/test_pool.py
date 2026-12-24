@@ -18,7 +18,11 @@ from ai_orchestrator.config import AppConfig
 from ai_orchestrator.domain.events import CleanupObserved, EventScope, EventSource, Observation
 from ai_orchestrator.domain.models import Capabilities, Support
 from ai_orchestrator.execution import ExecutionRequest, UserInput
-from ai_orchestrator.orchestration.backend import BackendOptions, PtyExecutionBackend
+from ai_orchestrator.orchestration.backend import (
+    BackendOptions,
+    PtyExecutionBackend,
+    PtyExecutionHandle,
+)
 from ai_orchestrator.orchestration.coordinator import Coordinator, OwnershipError
 from ai_orchestrator.orchestration.submission import TaskSpec
 from ai_orchestrator.orchestration.supervisor import Supervisor
@@ -28,6 +32,49 @@ from ai_orchestrator.storage.repositories import Store
 
 
 class PoolTests(IsolatedAsyncioTestCase):
+    async def test_cancel_during_backend_start_catches_handle_after_cancel_sweep(self) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        sweep_started = asyncio.Event()
+        owned: list[PtyExecutionHandle] = []
+        original_start = self.backend.start
+
+        async def delayed_start(request: ExecutionRequest, **kwargs: Any) -> PtyExecutionHandle:
+            handle = await original_start(request, **kwargs)
+            owned.append(handle)
+            started.set()
+            await release.wait()
+            return handle
+
+        mapping = self.mapping(capacity=1)
+        mapping["tasks"] = mapping["tasks"][:1]
+        with patch.object(self.backend, "start", side_effect=delayed_start):
+            await self.start(mapping)
+            await asyncio.wait_for(started.wait(), 5)
+            pool = self.service.pool
+            assert pool is not None
+            self.assertEqual(pool.handles, {})
+            cancel_owned = pool._cancel_owned
+
+            async def observed_sweep() -> None:
+                sweep_started.set()
+                await cancel_owned()
+
+            with patch.object(pool, "_cancel_owned", side_effect=observed_sweep):
+                pool.request_cancel()
+                await sweep_started.wait()
+                release.set()
+                try:
+                    assert pool.cancellation is not None
+                    await asyncio.wait_for(asyncio.shield(pool.cancellation), 5)
+                finally:
+                    # Preserve live-handle authority even when testing a regression.
+                    for handle in owned:
+                        await handle.cancel("test cleanup")
+        self.assertTrue(all(h.cleanup_confirmed for h in owned))
+        self.assertEqual(pool.coordinator.inspect()[2].occupied_sessions, 0)
+        self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "cancelled")
+
     root: Path
     repo: Path
     config: AppConfig

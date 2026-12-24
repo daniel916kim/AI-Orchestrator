@@ -46,7 +46,11 @@ class ClientSettings:
     adapter_kind: str = "codex"
 
     def __post_init__(self) -> None:
-        if not isinstance(self.adapter_kind, str) or self.adapter_kind not in {"codex", "claude"}:
+        if not isinstance(self.adapter_kind, str) or self.adapter_kind not in {
+            "codex",
+            "claude",
+            "claude-interactive",
+        }:
             raise ValueError("unknown adapter kind")
         if self.container is not None and not isinstance(self.container, ContainerSettings):
             raise ConfigurationError("invalid container settings")

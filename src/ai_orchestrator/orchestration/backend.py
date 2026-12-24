@@ -34,6 +34,7 @@ from ai_orchestrator.domain.events import (
     ExecutionTimingObserved,
     InputAcknowledged,
     InputRequested,
+    ManualControlObserved,
     Observation,
     OutputRecorded,
     Payload,
@@ -594,6 +595,8 @@ class _Worker:
         self.inflight: _Input | None = None
         self.manual_completion = False
         self.manual_mode: ManualInputMode | None = None
+        self.manual_control: ManualControlObserved | None = None
+        self.finishing = False
         self.cleanup_owner = uuid4()
         self.output_offset = 0
         self.output_truncated = False
@@ -962,7 +965,39 @@ class _Worker:
                     continue
                 else:
                     self.store.events.append(observation)
-                    if isinstance(payload, SubmissionObserved) and not self.terminal:
+                    if isinstance(payload, ManualControlObserved) and not self.terminal:
+                        if not self.manual_mode or not self.manual_mode.staged_completion:
+                            raise BackendError(
+                                "adapter supplied unsupported terminal control state"
+                            )
+                        if self.session.state is not ProcessState.RUNNING:
+                            continue  # Terminal teardown redraws cannot revive execution.
+                        if self.finishing and payload.stage == "unknown":
+                            continue
+                        preserved_intent = (
+                            self.manual_completion and payload.stage == "exit-confirm"
+                        )
+                        inspections = Inspections(self.store)
+                        old_inspection = inspections.current(self.session.id)
+                        if old_inspection is not None:
+                            inspections.resolve(
+                                old_inspection,
+                                "new_terminal_observation",
+                                inspections.cursor(self.session.id),
+                            )
+                        self.manual_control = payload
+                        if self.clock.waiting_request_id is not None:
+                            now = time.monotonic()
+                            self.clock = replace(
+                                self.clock,
+                                last_observed=now,
+                                active_since=now,
+                                waiting_request_id=None,
+                            )
+                            self._timing()
+                        self._inspection(f"terminal:{payload.stage}:{payload.fingerprint}")
+                        self.manual_completion = preserved_intent
+                    elif isinstance(payload, SubmissionObserved) and not self.terminal:
                         if payload.state is SubmissionState.NOT_SUBMITTED:
                             raise BackendError("client cannot undo the uncertain spawn boundary")
                         state = self.attempt.state
@@ -1000,6 +1035,8 @@ class _Worker:
                         self.usage = payload.usage
                     elif isinstance(payload, ClientFailureObserved):
                         self.failure = self.failure or payload.failure
+                        if self.manual_mode and self.manual_mode.staged_completion:
+                            raise _Abort("supervised_client_failure")
                     elif isinstance(payload, InputAcknowledged) and not self.terminal:
                         self._ack_input(payload)
             if isinstance(payload, InputRequested) and payload.confirmed:
@@ -1197,8 +1234,22 @@ class _Worker:
             with self.store.db.transaction():
                 request = inspections.active(command.request_id, self.handle.owner, self.session.id)
                 inspections.inspected(request, command.operator, command.cursor)
+                if self.manual_mode.staged_completion:
+                    latest = self.store.db.connection.execute(
+                        "SELECT coalesce(max(id),0) FROM events WHERE session_id=? "
+                        "AND kind='manual_control_observed'",
+                        (str(self.session.id),),
+                    ).fetchone()[0]
+                    if command.cursor < latest or self.manual_control is None:
+                        raise ValueError("terminal view changed after inspection")
                 if command.action == "input":
                     assert command.response is not None
+                    if (
+                        self.manual_mode.staged_completion
+                        and command.response.content == "exit"
+                        and not self.manual_completion
+                    ):
+                        raise ValueError("confirm completion separately before requesting exit")
                     data = self.adapter.encode_input(command.response)
                     if not isinstance(data, bytes) or not 0 < len(data) <= 4096:
                         raise ValueError("invalid bounded input framing")
@@ -1213,6 +1264,10 @@ class _Worker:
                         )
                     )
                 elif command.action == "wait":
+                    if self.manual_mode.staged_completion and not (
+                        self.manual_control and self.manual_control.actions
+                    ):
+                        raise ValueError("unknown terminal state cannot pause active execution")
                     # Explicit inspection confirms a supported wait; silence cannot do this.
                     if self.clock.active_since is not None:
                         now = time.monotonic()
@@ -1234,13 +1289,62 @@ class _Worker:
                     if command.action == "confirm_completion":
                         if not self.manual_mode.completion_confirmation:
                             raise ValueError("manual completion is unsupported")
-                    self._resume_inspection(command.action, command.cursor)
-                    self.manual_completion = command.action == "confirm_completion"
-                    # Continuing clears ambiguity, never establishes completion.
-                    self._update_attempt(
-                        replace(self.attempt, completion=CompletionState.NOT_OBSERVED)
-                    )
+                        if self.manual_mode.staged_completion:
+                            if (
+                                self.manual_control is None
+                                or self.manual_control.stage != "idle"
+                                or self.attempt.submission is not SubmissionState.SUBMITTED
+                                or self.failure is not None
+                            ):
+                                raise ValueError(
+                                    "completion intent requires an inspected idle turn"
+                                )
+                            self.store.db.connection.execute(
+                                "UPDATE inspection_requests SET decision='confirm_completion', "
+                                "inspected_cursor=?,decision_owner_id=? WHERE id=?",
+                                (command.cursor, str(command.operator), str(request.id)),
+                            )
+                            self.store.events.append(
+                                Observation(
+                                    EventScope.for_attempt(self.handle.owner, self.session.id),
+                                    Diagnostic(
+                                        "manual_completion_intent",
+                                        json.dumps(
+                                            {
+                                                "request_id": str(request.id),
+                                                "operator_id": str(command.operator),
+                                                "cursor": command.cursor,
+                                            }
+                                        ),
+                                    ),
+                                    _now(),
+                                    EventSource.OPERATOR,
+                                )
+                            )
+                            self.manual_completion = True
+                    if not (
+                        self.manual_mode.staged_completion
+                        and command.action == "confirm_completion"
+                    ):
+                        self._resume_inspection(command.action, command.cursor)
+                        self.manual_completion = command.action == "confirm_completion"
+                        # Continuing clears ambiguity, never establishes completion.
+                        self._update_attempt(
+                            replace(self.attempt, completion=CompletionState.NOT_OBSERVED)
+                        )
             if command.action == "input":
+                if self.manual_mode.staged_completion and self.clock.waiting_request_id is not None:
+                    now = time.monotonic()
+                    self.clock = replace(
+                        self.clock, last_observed=now, active_since=now, waiting_request_id=None
+                    )
+                    self._timing()
+                if (
+                    self.manual_mode.staged_completion
+                    and command.response
+                    and command.response.content == "exit"
+                ):
+                    self.finishing = True
                 self.transport.deadline = self._io_deadline()
                 try:
                     self.transport.send(data)
@@ -1448,6 +1552,10 @@ class _Worker:
             and self.session.state is ProcessState.EXITED
             and self.session.exit_code == 0
         ):
+            if self.manual_mode and self.manual_mode.staged_completion:
+                request = Inspections(self.store).current(self.session.id)
+                if request is not None:
+                    self._resume_inspection("confirm_completion")
             self._update_attempt(replace(self.attempt, completion=CompletionState.CONFIRMED))
         if self.failure is None and (
             self.attempt.submission is not SubmissionState.SUBMITTED

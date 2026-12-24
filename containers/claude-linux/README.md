@@ -1,7 +1,7 @@
 # Claude Linux candidate image and login
 
-The registered local image/version and real acceptance evidence are in
-[Claude compatibility](../../docs/CLAUDE_COMPATIBILITY.md#phase-4-step-2-verified-linux-container-profile).
+The registered local image/version and compatibility limits are in
+[Claude compatibility](../../docs/CLAUDE_COMPATIBILITY.md#registered-configuration).
 This image contains the CLI and Python, with no credentials or user settings.
 Runtime restrictions belong to `ContainerScope`, not the Dockerfile.
 

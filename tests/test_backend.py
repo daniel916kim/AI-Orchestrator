@@ -3,10 +3,12 @@
 import asyncio
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -83,6 +85,198 @@ from ai_orchestrator.transport.pty import PtyConfig, PtyTransport
 
 
 class BackendTests(IsolatedAsyncioTestCase):
+    async def test_staged_completion_ack_requires_committed_intent(self) -> None:
+        from fixtures.backend_adapter import StagedManualFixture
+
+        handle = await self.backend(factory=lambda r: StagedManualFixture()).start(self.request())
+        await self.wait_code(handle, "inspection_opened")
+        inspections = Inspections(self.store)
+        request = inspections.current(handle.session_id)
+        assert request is not None
+        owner = uuid4()
+        await handle.claim_inspection(request.id, owner)
+        await handle.submit_manual_input(
+            UserInput(request.id, handle.owner, owner, "approve-once"),
+            cursor=request.evidence_cursor,
+        )
+        async with asyncio.timeout(3):
+            while (idle := inspections.current(handle.session_id)) is None or idle.id == request.id:
+                await asyncio.sleep(0.01)
+        await handle.claim_inspection(idle.id, owner)
+        transaction = Database.transaction
+
+        @contextmanager
+        def fail_commit(database: Database) -> Iterator[sqlite3.Connection]:
+            nested = database.connection.in_transaction
+            with transaction(database) as connection:
+                yield connection
+                if (
+                    not nested
+                    and connection.execute(
+                        "SELECT count(*) FROM events WHERE kind='diagnostic' "
+                        "AND json_extract(payload,'$.code')='manual_completion_intent'"
+                    ).fetchone()[0]
+                ):
+                    raise sqlite3.OperationalError("injected completion commit failure")
+
+        with patch.object(Database, "transaction", fail_commit):
+            with self.assertRaises(BackendError):
+                await handle.inspect(
+                    idle.id, owner, cursor=idle.evidence_cursor, action="confirm_completion"
+                )
+        self.assertEqual(
+            self.db.connection.execute(
+                "SELECT count(*) FROM events WHERE kind='diagnostic' "
+                "AND json_extract(payload,'$.code')='manual_completion_intent'"
+            ).fetchone()[0],
+            0,
+        )
+        with self.assertRaises(BackendError):
+            await handle.submit_manual_input(
+                UserInput(idle.id, handle.owner, owner, "exit"), cursor=idle.evidence_cursor
+            )
+        await handle.cancel("fixture completion failure cleanup")
+        result = await self.result(handle)
+        self.assertNotEqual(result.completion, CompletionState.CONFIRMED)
+        self.assertTrue(handle.cleanup_confirmed)
+
+    async def test_staged_denial_cannot_be_overridden_by_manual_completion(self) -> None:
+        from fixtures.backend_adapter import StagedManualFixture
+
+        from ai_orchestrator.domain.events import ManualControlObserved
+        from ai_orchestrator.orchestration.inspection import Inspections
+
+        class Denied(StagedManualFixture):
+            def feed(
+                self, data: bytes, *, observed_at: datetime, eof: bool = False
+            ) -> tuple[Observation, ...]:
+                seen = super().feed(data, observed_at=observed_at, eof=eof)
+                if any(
+                    isinstance(o.payload, ManualControlObserved) and o.payload.stage == "idle"
+                    for o in seen
+                ):
+                    seen += (
+                        self._observation(
+                            ClientFailureObserved(Failure("permission_denied", "Denied tool.")),
+                            observed_at,
+                        ),
+                    )
+                return seen
+
+        handle = await self.backend(factory=lambda r: Denied()).start(self.request())
+        await self.wait_code(handle, "inspection_opened")
+        inspections = Inspections(self.store)
+        request = inspections.current(handle.session_id)
+        assert request is not None
+        owner = uuid4()
+        await handle.claim_inspection(request.id, owner)
+        await handle.submit_manual_input(
+            UserInput(request.id, handle.owner, owner, "approve-once"),
+            cursor=request.evidence_cursor,
+        )
+        result = await self.result(handle)
+        assert result.failure is not None
+        self.assertEqual(result.failure.code, "permission_denied")
+        self.assertNotEqual(result.completion, CompletionState.CONFIRMED)
+        self.assertTrue(handle.cleanup_confirmed)
+
+    async def test_staged_uncertain_write_does_not_keep_a_confirmed_wait_paused(self) -> None:
+        from fixtures.backend_adapter import StagedManualFixture
+
+        from ai_orchestrator.orchestration.inspection import Inspections
+
+        class NoProgress(StagedManualFixture):
+            def prepare(self, request: ExecutionRequest) -> Invocation:
+                invocation = super().prepare(request)
+                program = invocation.arguments[-1].replace(
+                    "input(); emit('answer')\ninput()", "input(); __import__('time').sleep(30)"
+                )
+                return replace(invocation, arguments=("-u", "-c", program))
+
+        handle = await self.backend(factory=lambda r: NoProgress()).start(self.request(seconds=0.5))
+        await self.wait_code(handle, "inspection_opened")
+        inspections = Inspections(self.store)
+        request = inspections.current(handle.session_id)
+        assert request is not None
+        owner = uuid4()
+        await handle.claim_inspection(request.id, owner)
+        await handle.inspect(request.id, owner, cursor=request.evidence_cursor, action="wait")
+        await handle.submit_manual_input(
+            UserInput(request.id, handle.owner, owner, "approve-once"),
+            cursor=request.evidence_cursor,
+        )
+        result = await self.result(handle)
+        assert result.failure is not None
+        self.assertEqual(result.failure.code, "active_deadline")
+        self.assertTrue(handle.cleanup_confirmed)
+
+    async def test_staged_manual_completion_wait_rotation_and_exact_claims(self) -> None:
+        from fixtures.backend_adapter import StagedManualFixture
+
+        from ai_orchestrator.orchestration.inspection import Inspections
+
+        handle = await self.backend(factory=lambda r: StagedManualFixture()).start(self.request())
+        await self.wait_code(handle, "inspection_opened")
+        inspections = Inspections(self.store)
+        request = inspections.current(handle.session_id)
+        assert request is not None
+        operator = uuid4()
+        await handle.claim_inspection(request.id, operator)
+        with self.assertRaises(BackendError):
+            await handle.inspect(
+                request.id, operator, cursor=request.evidence_cursor, action="confirm_completion"
+            )
+        await handle.inspect(request.id, operator, cursor=request.evidence_cursor, action="wait")
+        await handle.submit_manual_input(
+            UserInput(request.id, handle.owner, operator, "approve-once"),
+            cursor=request.evidence_cursor,
+        )
+        async with asyncio.timeout(3):
+            while (
+                next_request := inspections.current(handle.session_id)
+            ) is None or next_request.id == request.id:
+                await asyncio.sleep(0.01)
+        self.assertIsNone(next_request.owner_id)
+        with self.assertRaises(ValueError):
+            await handle.claim_inspection(request.id, operator)
+        await handle.claim_inspection(next_request.id, operator)
+        with self.assertRaises(BackendError):
+            await handle.submit_manual_input(
+                UserInput(next_request.id, handle.owner, operator, "exit"),
+                cursor=next_request.evidence_cursor,
+            )
+        await handle.inspect(
+            next_request.id,
+            operator,
+            cursor=next_request.evidence_cursor,
+            action="confirm_completion",
+        )
+        self.assertEqual(inspections.current(handle.session_id).id, next_request.id)  # type: ignore[union-attr]
+        await handle.submit_manual_input(
+            UserInput(next_request.id, handle.owner, operator, "exit"),
+            cursor=next_request.evidence_cursor,
+        )
+        result = await self.result(handle)
+        self.assertIsNone(result.failure)
+        self.assertEqual(result.completion, CompletionState.CONFIRMED)
+        self.assertTrue(handle.cleanup_confirmed)
+        self.assertEqual(inspections.get(next_request.id).status, "resolved")
+        intent = self.db.connection.execute(
+            "SELECT source,payload FROM events WHERE kind='diagnostic' "
+            "AND json_extract(payload,'$.code')='manual_completion_intent'"
+        ).fetchone()
+        self.assertEqual(intent[0], "operator")
+        self.assertEqual(
+            json.loads(json.loads(intent[1])["message"]),
+            {
+                "request_id": str(next_request.id),
+                "operator_id": str(operator),
+                "cursor": next_request.evidence_cursor,
+            },
+        )
+        deliveries = self.db.connection.execute("SELECT state FROM input_deliveries").fetchall()
+        self.assertEqual([r[0] for r in deliveries], ["uncertain", "uncertain"])
+
     async def asyncSetUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

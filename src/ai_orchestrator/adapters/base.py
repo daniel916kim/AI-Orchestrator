@@ -20,9 +20,13 @@ class ManualInputMode:
     """
 
     completion_confirmation: bool = False
+    staged_completion: bool = False
 
     def __post_init__(self) -> None:
         v.boolean(self.completion_confirmation, "completion_confirmation")
+        v.boolean(self.staged_completion, "staged_completion")
+        if self.staged_completion and not self.completion_confirmation:
+            raise ValueError("staged completion requires explicit confirmation")
 
 
 @dataclass(frozen=True, slots=True)

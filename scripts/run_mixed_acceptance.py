@@ -18,6 +18,7 @@ from scripts.run_graph_acceptance import Acceptance, read, require
 
 
 class MixedAcceptance(Acceptance):
+    adapter_kinds = frozenset({"codex", "claude"})
     cases = CASES
     phase_key = "phase4_complete"
     concurrent_cases = ("concurrent", "routing")
@@ -89,7 +90,7 @@ class MixedAcceptance(Acceptance):
         assert settings is not None
         ids = [item["scope"]["container_id"] for item in live]
         require(len(ids) == len(set(ids)) == 2, "containers not distinct")
-        require({item["adapter"] for item in live} == {"codex", "claude"}, "not mixed clients")
+        require({item["adapter"] for item in live} == self.adapter_kinds, "not mixed clients")
         engine = subprocess.run(
             [
                 str(profile.executable),

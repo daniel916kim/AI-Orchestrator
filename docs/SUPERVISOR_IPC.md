@@ -116,19 +116,12 @@ replaces nonterminal work. Full reconciliation remains future work.
 The [CLI](../DEVELOPMENT.md#run-commands-and-controlled-attachment) exposes these
 operations and uses the same read-only history snapshot for offline inspection.
 
-## Production graph acceptance
-
-The [Phase 3 procedure](CLI_ACCEPTANCE.md#phase-3-opt-in-graph-acceptance) proves
-concurrent real sessions and live replay through this IPC, including identical
-supervisor/attempt/session/container ownership after an observer disconnect.
-Start still acknowledges durable admission. Dependencies wait for accepted results
-and verified snapshots; every attempt starts at the same recorded source commit.
-Only declared artifacts are copied to reserved consumer input paths.
+## Graph capacity and results
 
 The effective limit includes preparation, running/input-waiting clients,
 cancellation and unconfirmed cleanup. An uncertain cleanup observation blocks all
-fresh launches even when another slot is free. Real acceptance verifies capacity
-two; larger configured limits are not advertised as tested. Coordinator context
+fresh launches even when another slot is free. The verified capacity is two;
+larger limits require separate acceptance. Coordinator context
 and live responses remain bounded to 4096 UTF-8 bytes with exact request ownership;
 Codex exec live input/resume remain unsupported.
 
@@ -137,9 +130,8 @@ For review, inspect `integrations`, `integration_steps`, `unapplied_bundles`,
 state; integration workspace paths identify separate run-owned repositories.
 Accepted tasks may coexist with failed aggregate integration/checks. Inspection
 and offline replay never resolve a conflict, retry work or clear ownership holds.
-A cancellation acknowledgement is followed by independent cleanup evidence for
-every attempt; the two-session production case verified that distinction.
-
+Cancellation acknowledgement must be followed by independent cleanup evidence
+for every attempt.
 
 ## Inspection controls (v2)
 
@@ -195,9 +187,32 @@ with a newline, including spans ending mid-line. Transcript text can itself be
 partial JSON. Acceptance replay selects versioned event envelopes rather than
 treating every JSON-looking output line as an event; IPC event schemas are unchanged.
 
-Phase 4 step 7's mixed acceptance driver uses these existing production methods
-for start, inspect, subscribe, cancel and supervisor shutdown; it adds no control
-operation or acknowledgement semantics. Real manual-input acceptance remains
-blocked until an independently verified mode supplies it. Fixture inspection
-claims and uncertain-delivery tests do not enable current Codex/Claude input.
-See [the opt-in evidence procedure](CLI_ACCEPTANCE.md#phase-4-opt-in-mixed-client-acceptance).
+See the [mixed-client acceptance procedure](CLI_ACCEPTANCE.md#mixed-client-acceptance)
+for production-path verification.
+
+### Supervised terminal views and staged completion
+
+The `claude-interactive` adapter adds client-scoped `manual_control_observed`
+events with `stage`, `fingerprint` and bounded named `actions`. This is terminal
+inspection evidence, not a recognized approval or completion acknowledgement.
+Consumers must understand this added event kind to use this mode; older readers
+reject unknown payload kinds explicitly. Existing methods and recognized-input
+acknowledgements retain their versions and meanings.
+
+`inspect`/schema-2 reports add bounded `manual_controls` (latest view per session)
+and append-only `manual_completion_intents`, with omission counts. No additional
+schema migration or runtime discovery is needed to read old history. The latter
+records operator identity and inspected cursor, independent of later redraws or
+claim release; terminal-view changes are attributed to the engine, not an operator.
+
+For this mode, actions require a cursor covering the current view. A new view
+resolves the earlier uncertain inspection and opens a fresh request; it never
+fabricates input consumption. Unknown views cannot pause active execution.
+Delivery resumes active timing until another supported wait is confirmed.
+
+`confirm_completion` records intent while retaining the pending idle request.
+A separate, claimed `manual_input` action named `exit` ends the client. A second
+client exit prompt gets its own request and once-only delivery. Clean exit,
+cleanup and independent validation remain mandatory. Denial and parser faults
+stop the supervised attempt; intent cannot bypass them. See the
+[mode's exact limits](CLAUDE_INTERACTIVE.md).
