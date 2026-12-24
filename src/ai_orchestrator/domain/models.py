@@ -80,6 +80,15 @@ class ApprovalPolicy(StrEnum):
     NEVER = "never"
 
 
+class CredentialLayout(StrEnum):
+    CODEX = "codex"
+    CLAUDE = "claude"
+
+    @property
+    def directory(self) -> str:
+        return f"/home/agent/.{self.value}"
+
+
 @dataclass(frozen=True, slots=True)
 class ContainerSettings:
     """Explicit local runtime; image tags and arbitrary engine flags are forbidden."""
@@ -90,8 +99,10 @@ class ContainerSettings:
     credential_volume: str | None = None
     python_executable: str = "/usr/local/bin/python3"
     nested_sandbox: bool = False
+    credential_layout: CredentialLayout = CredentialLayout.CODEX
 
     def __post_init__(self) -> None:
+        v.enum(self.credential_layout, CredentialLayout, "credential layout")
         v.boolean(self.nested_sandbox, "nested_sandbox")
         if not self.python_executable.startswith("/") or ".." in self.python_executable.split("/"):
             raise ValueError("container Python must be an absolute guest path")
@@ -122,8 +133,15 @@ class ClientProfile:
     approval_policy: ApprovalPolicy = ApprovalPolicy.ON_REQUEST
     arguments: tuple[str, ...] = ()
     container: ContainerSettings | None = None
+    adapter_kind: str = "codex"
 
     def __post_init__(self) -> None:
+        if not isinstance(self.adapter_kind, str) or self.adapter_kind not in {
+            "codex",
+            "claude",
+            "claude-interactive",
+        }:
+            raise ValueError("unknown adapter kind")
         if self.container is not None and not isinstance(self.container, ContainerSettings):
             raise ValueError("invalid container settings")
         v.identifier(self.id, "profile id")

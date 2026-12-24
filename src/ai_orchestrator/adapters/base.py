@@ -12,6 +12,24 @@ from ai_orchestrator.execution import ExecutionRequest, UserInput
 
 
 @dataclass(frozen=True, slots=True)
+class ManualInputMode:
+    """Trusted adapter evidence for a tested mode, never task/profile configuration.
+
+    encode_input supplies the verified framing; no raw terminal control API exists.
+    Completion confirmation records intent but still requires exit and cleanup.
+    """
+
+    completion_confirmation: bool = False
+    staged_completion: bool = False
+
+    def __post_init__(self) -> None:
+        v.boolean(self.completion_confirmation, "completion_confirmation")
+        v.boolean(self.staged_completion, "staged_completion")
+        if self.staged_completion and not self.completion_confirmation:
+            raise ValueError("staged completion requires explicit confirmation")
+
+
+@dataclass(frozen=True, slots=True)
 class Invocation:
     executable: Path
     arguments: tuple[str, ...]
@@ -19,6 +37,7 @@ class Invocation:
     size: TerminalSize = TerminalSize()
     requires_process_exit: bool = True
     environment: tuple[tuple[str, str], ...] = ()
+    manual_input: ManualInputMode | None = None
 
     def __post_init__(self) -> None:
         for name in ("executable", "cwd"):
@@ -34,6 +53,8 @@ class Invocation:
             raise ValueError("size must be TerminalSize")
         v.boolean(self.requires_process_exit, "requires_process_exit")
         validate_environment(self.environment)
+        if self.manual_input is not None and not isinstance(self.manual_input, ManualInputMode):
+            raise ValueError("manual_input must describe a verified mode")
 
 
 def validate_environment(environment: tuple[tuple[str, str], ...]) -> None:

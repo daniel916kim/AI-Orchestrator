@@ -17,6 +17,7 @@ class TaskState(StrEnum):
     READY = "ready"
     RUNNING = "running"
     WAITING_FOR_INPUT = "waiting_for_input"
+    WAITING_FOR_INSPECTION = "waiting_for_inspection"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -29,6 +30,7 @@ class AttemptState(StrEnum):
     STARTING = "starting"
     RUNNING = "running"
     WAITING_FOR_INPUT = "waiting_for_input"
+    WAITING_FOR_INSPECTION = "waiting_for_inspection"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -82,12 +84,20 @@ _TASK_TRANSITIONS = {
     TaskState.READY: {TaskState.RUNNING, TaskState.BLOCKED, TaskState.CANCELLED},
     TaskState.RUNNING: {
         TaskState.WAITING_FOR_INPUT,
+        TaskState.WAITING_FOR_INSPECTION,
         TaskState.SUCCEEDED,
         TaskState.FAILED,
         TaskState.CANCELLED,
         TaskState.INTERRUPTED,
     },
+    TaskState.WAITING_FOR_INSPECTION: {
+        TaskState.RUNNING,
+        TaskState.FAILED,
+        TaskState.CANCELLED,
+        TaskState.INTERRUPTED,
+    },
     TaskState.WAITING_FOR_INPUT: {
+        TaskState.WAITING_FOR_INSPECTION,
         TaskState.RUNNING,
         TaskState.FAILED,
         TaskState.CANCELLED,
@@ -100,18 +110,27 @@ _ATTEMPT_TRANSITIONS = {
     AttemptState.STARTING: {
         AttemptState.RUNNING,
         AttemptState.WAITING_FOR_INPUT,
+        AttemptState.WAITING_FOR_INSPECTION,
         AttemptState.FAILED,
         AttemptState.CANCELLED,
         AttemptState.INTERRUPTED,
     },
     AttemptState.RUNNING: {
         AttemptState.WAITING_FOR_INPUT,
+        AttemptState.WAITING_FOR_INSPECTION,
         AttemptState.SUCCEEDED,
         AttemptState.FAILED,
         AttemptState.CANCELLED,
         AttemptState.INTERRUPTED,
     },
+    AttemptState.WAITING_FOR_INSPECTION: {
+        AttemptState.RUNNING,
+        AttemptState.FAILED,
+        AttemptState.CANCELLED,
+        AttemptState.INTERRUPTED,
+    },
     AttemptState.WAITING_FOR_INPUT: {
+        AttemptState.WAITING_FOR_INSPECTION,
         AttemptState.STARTING,
         AttemptState.RUNNING,
         AttemptState.FAILED,

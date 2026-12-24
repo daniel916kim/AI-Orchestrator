@@ -13,11 +13,16 @@ import test_submission
 from fixtures.fake_adapter import VERSION
 from fixtures.supervisor_service import ServiceAdapter
 
+from ai_orchestrator.adapters.base import ClientAdapter
 from ai_orchestrator.config import AppConfig
 from ai_orchestrator.domain.events import CleanupObserved, EventScope, EventSource, Observation
 from ai_orchestrator.domain.models import Capabilities, Support
-from ai_orchestrator.execution import UserInput
-from ai_orchestrator.orchestration.backend import BackendOptions, PtyExecutionBackend
+from ai_orchestrator.execution import ExecutionRequest, UserInput
+from ai_orchestrator.orchestration.backend import (
+    BackendOptions,
+    PtyExecutionBackend,
+    PtyExecutionHandle,
+)
 from ai_orchestrator.orchestration.coordinator import Coordinator, OwnershipError
 from ai_orchestrator.orchestration.submission import TaskSpec
 from ai_orchestrator.orchestration.supervisor import Supervisor
@@ -27,6 +32,49 @@ from ai_orchestrator.storage.repositories import Store
 
 
 class PoolTests(IsolatedAsyncioTestCase):
+    async def test_cancel_during_backend_start_catches_handle_after_cancel_sweep(self) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        sweep_started = asyncio.Event()
+        owned: list[PtyExecutionHandle] = []
+        original_start = self.backend.start
+
+        async def delayed_start(request: ExecutionRequest, **kwargs: Any) -> PtyExecutionHandle:
+            handle = await original_start(request, **kwargs)
+            owned.append(handle)
+            started.set()
+            await release.wait()
+            return handle
+
+        mapping = self.mapping(capacity=1)
+        mapping["tasks"] = mapping["tasks"][:1]
+        with patch.object(self.backend, "start", side_effect=delayed_start):
+            await self.start(mapping)
+            await asyncio.wait_for(started.wait(), 5)
+            pool = self.service.pool
+            assert pool is not None
+            self.assertEqual(pool.handles, {})
+            cancel_owned = pool._cancel_owned
+
+            async def observed_sweep() -> None:
+                sweep_started.set()
+                await cancel_owned()
+
+            with patch.object(pool, "_cancel_owned", side_effect=observed_sweep):
+                pool.request_cancel()
+                await sweep_started.wait()
+                release.set()
+                try:
+                    assert pool.cancellation is not None
+                    await asyncio.wait_for(asyncio.shield(pool.cancellation), 5)
+                finally:
+                    # Preserve live-handle authority even when testing a regression.
+                    for handle in owned:
+                        await handle.cancel("test cleanup")
+        self.assertTrue(all(h.cleanup_confirmed for h in owned))
+        self.assertEqual(pool.coordinator.inspect()[2].occupied_sessions, 0)
+        self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "cancelled")
+
     root: Path
     repo: Path
     config: AppConfig
@@ -546,6 +594,34 @@ class PoolTests(IsolatedAsyncioTestCase):
         self.assertEqual(pool.coordinator.inspect()[2].occupied_git, 0)
         self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "cancelled")
 
+    async def test_routed_mixed_graph_retains_two_session_and_snapshot_fences(self) -> None:
+        # Synthetic profile/parser gates exercise orchestration, not real support.
+        second = replace(
+            self.config.clients[0], id=uuid4(), name="claude-fixture", adapter_kind="claude"
+        )
+        self.config = replace(self.config, clients=(*self.config.clients, second))
+        self.service.config = self.config
+        original = self.mapping
+
+        def routed(*, capacity: int = 2, dependent: bool = False) -> dict[str, Any]:
+            mapping = original(capacity=capacity, dependent=dependent)
+            mapping["schema_version"] = 3
+            del mapping["client_profile"]
+            mapping["client_candidates"] = ["claude-fixture", "codex"]
+            mapping["tasks"][0]["client_profile"] = "codex"
+            return mapping
+
+        with (
+            patch.object(self, "mapping", side_effect=routed),
+            patch("ai_orchestrator.adapters.selection.verify_version"),
+        ):
+            await self.test_verified_two_producer_handoffs_are_isolated_and_excluded_from_review()
+        pool = self.service.pool
+        assert pool is not None
+        profiles = [handle.request.profile.adapter_kind for handle in pool.handles.values()]
+        self.assertEqual(profiles, ["codex", "claude", "claude"])
+        self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "succeeded")
+
     async def test_verified_two_producer_handoffs_are_isolated_and_excluded_from_review(
         self,
     ) -> None:
@@ -934,3 +1010,53 @@ class PoolTests(IsolatedAsyncioTestCase):
             self.assertTrue(all(t.accepted for t in pool.coordinator._tasks()))
         finally:
             pool.integration_cancel.set()
+
+    async def test_inspection_retains_slot_while_independent_worker_finishes(self) -> None:
+        from fixtures.backend_adapter import ManualFixtureAdapter
+
+        created: list[ExecutionRequest] = []
+
+        def adapter(request: ExecutionRequest) -> ClientAdapter:
+            created.append(request)
+            return ManualFixtureAdapter() if len(created) == 1 else ServiceAdapter("complete")
+
+        self.backend.adapter_factory = adapter
+        await self.start(self.mapping(dependent=True))
+        await self.until(
+            lambda: (
+                self.db.connection.execute(
+                    "SELECT count(*) FROM tasks WHERE state='waiting_for_inspection'"
+                ).fetchone()[0]
+                == 1
+            )
+        )
+        await self.until(
+            lambda: (
+                self.db.connection.execute(
+                    "SELECT count(*) FROM tasks WHERE state='succeeded'"
+                ).fetchone()[0]
+                == 1
+            )
+        )
+        pool = self.service.pool
+        assert pool is not None
+        self.assertEqual(pool.coordinator.inspect()[2].occupied_sessions, 1)
+        await self.until(lambda: pool.coordinator.inspect()[1].phase == "pending_inspection")
+        self.assertEqual(pool.coordinator.inspect()[1].phase, "pending_inspection")
+        self.assertEqual(len(pool.handles), 2)
+        self.assertEqual(
+            self.db.connection.execute("SELECT count(*) FROM attempts").fetchone()[0], 2
+        )
+        pool.request_cancel()
+        assert pool.cancellation is not None
+        await pool.cancellation
+        self.assertEqual(pool.coordinator.inspect()[2].occupied_sessions, 0)
+        self.assertEqual(
+            self.db.connection.execute(
+                "SELECT count(*) FROM inspection_requests WHERE status='pending'"
+            ).fetchone()[0],
+            0,
+        )
+        self.assertFalse(
+            any(t.accepted for t in pool.coordinator._tasks() if t.task.id == created[0].task.id)
+        )

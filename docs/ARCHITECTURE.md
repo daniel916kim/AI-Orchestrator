@@ -1,141 +1,10 @@
 # Architecture
 
-AI Orchestrator is a local Python application that coordinates AI command-line
-clients through owned pseudoterminals (PTYs). A user supplies a goal and an
-explicit task graph; the application schedules bounded attempts, collects their
-artifacts, and validates the combined result.
-
-This document is the reference for lasting architecture decisions. It describes
-the target design and identifies what exists today. Development commands belong
-in [DEVELOPMENT.md](../DEVELOPMENT.md); tested client behavior belongs in the
-[Codex compatibility report](CODEX_COMPATIBILITY.md). Implementation sequencing
-and working drafts can remain in the local `plans/` directory.
-
-## Current implementation
-
-The application CLI supports run and supervisor commands through private IPC. Development
-scripts provide a PTY harness and an opt-in real Codex compatibility probe. A
-deterministic fake client and automated tests exercise terminal behavior and
-process lifecycle scenarios.
-
-Typed domain records, lifecycle/acceptance rules, normalized event schemas,
-execution/adapter protocols, configuration, and SQLite storage are implemented.
-The shared POSIX PTY transport and owned-process helpers are also implemented;
-the spike console and integrated fixture checks use that same implementation.
-The detached supervisor, graph scheduling and reservation-driven pool are implemented.
-Verified artifact handoffs, complete change bundles and serial integration in a
-private run-owned repository, combined validation and durable reports are
-implemented. Graph CLI submission, inspection, filtered replay and exact request
-selection use the same supervisor and read-only history snapshots. Phase 3 real
-concurrent/dependent execution, reconnect, combined validation, conflict reporting
-and two-session cancellation passed on 2026-12-21 for the registered container
-image on macOS 26.3 arm64. See [the exact evidence](CLI_ACCEPTANCE.md#verified-phase-3-production-results-2026-12-21).
-The development harness still cancels its client when it closes; background
-execution and reconnect use the supervisor service.
-
-Phase 2 now has an evidence-bound Codex exec preflight in
-`adapters/codex_profile.py`. It validates policy/capability requirements and the
-actual executable version before preparing the fixed invocation. Configuration
-cannot enable unobserved capabilities. Invocations carry explicit environment
-overrides through the shared transport; the tested exec profile selects
-`TERM=dumb`. Native forced cleanup remains unknown and required by default.
-The separate Linux profile registers one verified image/version and requires an
-independently owned container boundary for tool cleanup. See the
-[preflight development notes](../DEVELOPMENT.md#phase-2-codex-execution-preflight).
-
-Single-task specification parsing and isolated workspace preparation are also
-implemented in `orchestration/submission.py` and `orchestration/workspaces.py`.
-Preparation validates the requested profile, creates a uniquely branched workspace
-from a recorded commit (linked worktree for native clients, independent Git
-repository for container clients), composes a focused brief, and persists fresh execution
-records in one transaction. Source working changes are excluded and preserved.
-Private specification/setup metadata lives beside the worktree; failed setup
-has no runnable database records and retains nonempty workspaces for inspection.
-No client or project check is launched. The forced-cleanup requirement remains
-enabled by default and blocks unsupported configurations before allocation.
-See [task preparation](../DEVELOPMENT.md#single-task-specifications-and-workspace-preparation).
-
-`adapters/codex.py` implements the incremental Codex exec adapter. It prepares
-invocations through preflight and interprets bounded JSONL streams into typed
-client observations. It validates session/turn/item ordering and command outcomes,
-preserves reported usage, and confirms a turn only after a valid marker and EOF.
-Failed commands remain independent failure evidence, and malformed/unknown
-protocol data cannot become success. Raw terminal output remains in transport
-transcripts. The adapter does not modify persistence, run checks, or accept tasks;
-the backend requires process exit while the separate result validator verifies
-artifacts/checks. See [stream interpretation](../DEVELOPMENT.md#codex-exec-stream-adapter).
-
-`orchestration/backend.py` now connects those contracts through one dedicated
-PTY/adapter/SQLite owner thread per execution. Version-2 graphs use a bounded
-session pool (default two) within one admitted run; version-1 behavior is retained. It persists lifecycle changes before event replay, accounts for active
-time, handles acknowledged input delivery, and separates cancellation requests
-from verified cleanup. Event consumers replay bounded pages from SQLite without
-per-subscriber output queues. Unknown cleanup or missing finalization evidence
-blocks replacement even through a new backend instance. Healthy execution results
-remain unaccepted until independent validation; the backend does not mark tasks
-successful; supervisor detach/reconnect lives in the service. See the
-[backend reference](../DEVELOPMENT.md#asynchronous-execution-backend).
-
-`orchestration/validation.py` performs independent artifact/content verification,
-authorized bounded project checks, and final transactional acceptance. Prepared
-specifications are bound to immutable task metadata; final-message text cannot
-add commands or claim verification. The production check runner is a verified
-read-only, single-process macOS sandbox with no unrestricted fallback. Review
-metadata includes a binary patch, untracked inventory, source base/branch,
-artifact/check evidence, and limitations. Once-only validation reservations
-prevent duplicate checks after interruption. See
-[result validation](../DEVELOPMENT.md#result-validation-and-review) and
-[check policy evidence](CHECK_EXECUTION.md).
-
-`orchestration/supervisor.py` owns one detached service per state directory with
-an OS-held lock, private Unix-domain IPC, bounded readiness, and durable start
-request deduplication (forward SQLite migration 002). It coordinates preparation,
-execution, and independent validation. Event subscribers replay committed rows
-by cursor without an in-memory handoff. Disconnect releases input claims while
-execution continues; shutdown waits for owned cleanup or refuses to exit.
-Lost-owner nonterminal records block fresh work pending manual reconciliation.
-Step 7 exposes run submission/history/attachment/cancellation and supervisor
-lifecycle through `cli.py`. Read-only SQLite snapshots support offline history
-without initializing/migrating state. Attachment escapes terminal output and uses
-connection-owned, capability-gated input only when explicitly enabled; Ctrl-C
-detaches. See [command behavior](../DEVELOPMENT.md#run-commands-and-controlled-attachment)
-and [the protocol](SUPERVISOR_IPC.md).
-
-Phase 1's six foundation steps are complete. Integration checks run a fixture
-adapter through the shared transport, persist lifecycle/input events, verify
-artifacts, and collect results. They cover cancellation, ambiguous completion,
-and interruption without automatically rerunning uncertain work. The fixture
-adapter and driver are test code, not a production Codex adapter or scheduler.
-
-The Codex spike validated one-shot `exec --json` tasks under a PTY for the tested
-build/configuration. It also established two limits that later components must
-preserve: live human approval is unavailable in that exec configuration, and
-tool processes can create sessions outside the PTY's process group. Graceful
-cancellation succeeded in the observed case; forced cleanup of arbitrary tool
-processes remains unresolved for the native profile. The container boundary now
-has separate real forced-death evidence. The compatibility report contains the
-historical native evidence and version-specific details.
-
-Step 8 has a [real acceptance procedure](CLI_ACCEPTANCE.md), private disposable
-fixtures, and a production-CLI rejection audit. Real coding/detach/cancellation
-acceptance passed for the registered Linux container profile on the tested macOS
-host. Phase 2 is complete for that configuration. Phase 3 steps 1–7 add graph
-admission, scheduling, concurrent backend ownership, verified handoffs and serial
-integration with durable application intents and verified checkpoints.
-Fake-backed tests cover session isolation, deadlines, cancellation, replay,
-change capture, conflicts, interrupted integration, combined validation and graph
-CLI control. Phase 3 step 8 adds explicit opt-in fixture preparation/production CLI
-execution and retained real acceptance evidence for the registered configuration.
-Higher capacities and other host/image configurations require separate acceptance. See
-[graph CLI scope](../DEVELOPMENT.md#phase-3-graph-cli-observation-and-control-step-7). Exact prepared invocation
-metadata is retained privately before spawn and must be correlated with durable
-launch evidence; preparation does not imply submission or acceptance.
-
-The selected [container boundary](PROCESS_CONTAINMENT.md) adds per-attempt Linux
-process ownership independent of the PTY attachment. Cleanup verifies full
-container removal on the same local engine; failed verification blocks new work.
-Client protocol support remains separate: the exact Linux Codex image/version gate
-registers only the observed image/version; native macOS cleanup remains unknown.
+AI Orchestrator coordinates explicit coding task graphs through owned CLI client
+sessions. The production path includes scheduling, isolated workspaces, artifact
+handoffs, serialized integration, independent validation and durable inspection.
+See [acceptance procedures](CLI_ACCEPTANCE.md) for the registered configuration
+scope and [development setup](../DEVELOPMENT.md) for commands.
 
 ## Scope and defaults
 
@@ -146,7 +15,7 @@ registers only the observed image/version; native macOS cleanup remains unknown.
 | Deployment | Local, single-user operation with one execution owner per state directory. Distributed or shared execution is deferred. |
 | Interface | CLI first, separate from the engine so scheduling does not depend on a terminal UI. |
 | Client connection | Owned PTYs, with client-specific structured output when verified under that transport. Clients manage their own authentication and service connections. |
-| Client order | Codex first; Claude after the execution interface is reliable. Every client/version needs its own compatibility evidence. |
+| Clients | Codex exec, Claude print and supervised Claude use separately registered protocols and compatibility evidence. |
 | Workload | Coding tasks in existing Git repositories and text artifacts. Arbitrary desktop automation is outside the initial scope. |
 | Planning | Explicit task graphs first. Optional AI planning comes later through the same supervised execution path. |
 | Concurrency | Two concurrent AI sessions by default, configurable per run. Planner and reviewer sessions consume the same capacity. |
@@ -161,8 +30,7 @@ infrastructure, hosted operation, and recursive worker delegation are deferred.
 
 ## Components and data flow
 
-The following diagram shows the target components; the current scripts only
-exercise parts of the transport and client protocol.
+The production CLI and execution engine share these components:
 
 ```mermaid
 flowchart TD
@@ -218,9 +86,10 @@ client. A recorded process identity is metadata, not authority to signal a PID.
 The spike console subclasses the shared transport only to add operator observation
 commands. There is no second PTY implementation in `scripts/`.
 
-Cleanup remains limited to the direct client and descendants in its owned group.
-The real Codex tool-session limitation in the compatibility report is unresolved;
-passing fixture cleanup checks does not prove cleanup for arbitrary AI tool trees.
+Native group cleanup covers only the direct client and descendants in that group.
+Registered container attempts additionally require [boundary cleanup](PROCESS_CONTAINMENT.md),
+including tools that escape the client group. Native arbitrary-tool cleanup remains
+unverified and blocked by the default requirement.
 
 ### Implemented domain and execution contracts
 
@@ -268,8 +137,7 @@ waits. Unknown prompts and suspected stalls do not pause active time.
 ## Execution lifecycle and acceptance
 
 A run owns tasks and their dependency graph. Each execution creates an attempt
-with a client profile, session, workspace, timing, artifacts, and outcome. A retry
-creates another attempt and preserves the earlier evidence.
+with a client profile, session, workspace, timing, artifacts, and outcome. Automatic retries are disabled; earlier evidence is preserved.
 
 Task states include `pending`, `ready`, `running`, `waiting_for_input`,
 `succeeded`, `failed`, `cancelled`, `blocked`, and `interrupted`. Task state is
@@ -280,8 +148,8 @@ An attempt becomes eligible for success only after validated client completion,
 the required artifacts, and applicable task checks agree. Silence, an artifact
 file, a successful process exit, or an answer claiming success is insufficient.
 For the tested one-shot Codex mode, acceptance also waits for process exit after
-the structured turn-completion event. Persistent interactive modes need their
-own verified turn-boundary protocol.
+the structured turn-completion event. Supervised Claude requires explicit completion intent followed by a separate
+exit action, clean exit, cleanup and independent checks.
 
 Client-specific interpretation belongs in the adapter. Completion-like or
 prompt-like answer text must remain content. Unknown terminal state requires
@@ -301,19 +169,16 @@ Unix-domain socket connects the CLI to it. Only one supervisor may own a state
 directory. Closing the CLI detaches while execution continues.
 
 Supervisor failure is different from CLI detachment: lost PTY descriptors may
-make a session impossible to reattach. Reconcile persisted attempts on startup
-and mark uncertain outcomes interrupted before allowing replacement work.
+make a session impossible to reattach. Startup blocks replacement work when persisted ownership is unresolved.
+Automatic reconciliation and recovery remain future work.
 
 Track live process identity beyond a saved PID to avoid signalling a reused PID.
 Use owned process groups for cleanup, bounded signal escalation, child reaping,
 and descriptor closure. Verify tool descendants separately when a client places
-them in other groups or sessions. The spike's anchor helper reserves its PTY
-group identity; it is not the target background supervisor and does not solve
-arbitrary descendant ownership.
+them in other groups or sessions. The PTY anchor reserves its group identity. The supervisor also requires
+container-boundary cleanup for registered client tools outside that group.
 
-Allow at most one automatic retry for a confirmed failure before task submission.
-After submission, uncertain effects require intervention rather than an automatic
-rerun. Cancellation blocks downstream scheduling. Preserve artifacts and partial
+No automatic retry or fallback is performed. Uncertain effects require intervention. Cancellation blocks downstream scheduling. Preserve artifacts and partial
 evidence even when an attempt fails or is interrupted.
 
 ## Persistent records and files
@@ -362,10 +227,9 @@ UTC timestamps support inspection, and monotonic clocks measure active time.
 Database connections are used by their creating thread; avoid awaiting while a
 transaction holds a write lock. This is local persistence, not distributed ownership.
 
-Keep large transcripts and artifact contents outside SQLite with owned references
-in the database. Apply restrictive local permissions. Retain artifacts until
-explicit cleanup; bound and rotate transcripts while preserving lifecycle events
-when output is truncated. Allow history/artifact export without a live client.
+Keep transcripts and artifact contents outside SQLite with owned references
+in the database and restrictive local permissions. Capture is bounded; truncation
+is explicit. Retain lifecycle events and artifacts for offline inspection.
 
 Preserve raw terminal bytes for diagnosis and derive an escaped display stream
 separately. Handle partial reads, split Unicode, terminal redraws, control
@@ -374,14 +238,11 @@ as shell commands or orchestrator instructions. Do not persist user keystrokes
 in plaintext input logs. Best-effort secret redaction cannot prevent a client
 from echoing sensitive output, so transcripts remain sensitive data.
 
-The spike currently caps capture without rotation and uses a wall-clock deadline
-including input waits. Its behavior does not implement the production retention
-or active-time policies described here.
-
 ## Workspaces, integration, and permissions
 
-Start each editing attempt from a recorded clean Git base in its own worktree and
-branch. Non-Git inputs use separate directories. Do not automatically reset,
+Start each editing attempt from a recorded Git base. Native attempts use linked
+worktrees; container attempts use self-contained checkouts without host gitdir
+references or shared source object storage. Do not automatically reset,
 clean, stash, or commit the user's existing changes. Incorporating those changes
 requires an explicit snapshot selection.
 
@@ -404,20 +265,68 @@ both be established before declaring a workflow supported.
 
 ## Validation and evolution
 
-Phase 2 Step 8 passed real-client acceptance through the run CLI, background
-supervisor, adapter/backend, result validation and isolated preparation for the
-registered Linux container profile on macOS. See [the acceptance evidence](CLI_ACCEPTANCE.md).
-Live Codex input, resume, native out-of-group cleanup and additional permission
-policies remain unsupported or blocked. Other Linux images/versions and other
-host check runners require separate compatibility evidence. See [the client handoff](CODEX_COMPATIBILITY.md#phase-2-handoff).
+Keep deterministic fixture tests separate from opt-in real-client acceptance.
+Require independent evidence for client protocol support, containment and host
+check execution. See the [acceptance runbook](CLI_ACCEPTANCE.md) and
+[check policy](CHECK_EXECUTION.md). Resume, automatic crash recovery, additional
+host platforms and broader permission policies require separate implementation
+and verification.
 
-Use deterministic fake clients for repeatable lifecycle, output, input, and
-cancellation checks. Keep real-client compatibility probes opt-in, versioned,
-and confined to disposable repositories. Validate dependency scheduling,
-detach/reconnect, supervisor crash recovery, integration conflicts, preservation
-of user changes, and uncertain effects as those components are implemented.
+## Deterministic capability assignment
 
-Keep terminal mechanics in transport, protocol interpretation in adapters,
-scheduling independent of presentation, and policy in configuration. This makes
-another CLI client or UI a contained change. Native Windows support, distributed
-ownership, and stricter OS isolation require separate architectural work.
+Version-3 graphs opt into routing by omitting a profile pin and optionally naming
+an ordered `client_candidates` allowlist. `adapters/selection.py` filters resolved
+profiles through registered adapter preflight, required protocol capabilities and
+verified execution-boundary guarantees, then chooses the first eligible profile.
+An explicit profile stays pinned. Capacity remains a dispatch gate and does not
+participate in selection. Version-1 tasks and version-2 graphs keep their existing
+pinned policy and fingerprint normalization.
+
+Admission persists selection evidence with the graph in one transaction, before
+attempts, sessions or workspaces exist. Declared capabilities, effective protocol
+support and containment evidence remain distinct. Preparation reads the selected
+profile from that record and rejects configuration changes; the execution backend
+checks the admitted identity and revalidates runtime version at launch. Missing or
+changed runtimes fail without a new selection. Start deduplication happens before
+runtime discovery, so repeated identities return the original durable decision.
+Migration 008 preserves existing submissions and adds selection records. Offline
+history reads those records when present without discovering clients or migrating.
+
+
+## Inspection presentation and control
+
+The backend owns inspection state and input delivery; CLI attachments remain
+observers with optional exclusive, session-bound claims through the supervisor.
+IPC v2 separates inspection decisions, manual writes and completion confirmation
+from v1's acknowledged recognized input. EOF releases claims while once-only
+input delivery intent remains durable. A manual write reports uncertain client
+consumption and cannot be replayed by a reconnecting attachment.
+
+The supervisor continues draining output and cancellation while a CLI reads hidden
+input. Waiting attempts retain capacity and cleanup fences. Operator completion
+intent cannot accept artifacts or override checks, denial, live writers or unknown
+cleanup. Codex exec and Claude print disable manual control; the separately registered
+[supervised Claude adapter](CLAUDE_INTERACTIVE.md) provides bounded named actions.
+
+Read-only history supplies client/profile/version labels, routing and capabilities,
+inspection/delivery/operator evidence and bounded omission metadata to CLI/IPC and
+schema-2 run reports. Runtime labels come from engine-owned launch evidence;
+historical missing versions remain unknown. Durable event schema v1 is unchanged.
+Offline history requires neither runtime discovery nor schema writes. See
+[IPC schemas](SUPERVISOR_IPC.md#inspection-controls-v2).
+
+## Capacity and admission
+
+Only one nonterminal run is admitted per state directory. The default session
+limit is two. Preparation, input/inspection waits, cancellation and unconfirmed
+cleanup retain capacity. Uncertain cleanup fences all new launches even when a
+slot appears free. Detaching an observer releases its input claim while the
+session and reservation remain owned.
+
+Version-1 specs submit a single task; version-2 graphs use pinned profiles;
+version-3 graphs additionally support deterministic capability selection.
+Graph admission precedes launch. Workers receive only verified declared artifact
+snapshots from accepted dependencies, rather than another worker's source edits.
+Integration applies accepted changes serially in a run-owned repository and
+checks the exact final commit. Conflicts preserve task results and unapplied
+bundles, and prevent aggregate success. No user-branch merge or publishing occurs.

@@ -1,4 +1,4 @@
-# Supervisor IPC v1
+# Supervisor IPC v1 and v2
 
 The local service belongs to one trusted OS user. Its private directory/socket
 permissions are the access boundary; it is not a remote or multiuser API.
@@ -29,7 +29,7 @@ a timed-out start may still execute and must be retried with the original ID.
 | Method | Exact parameters | Result |
 |---|---|---|
 | `status` | `{}` | Service instance/config digest, configured/effective capacity, reservation state counts, live/occupied sessions and cleanup/reconciliation/stopping flags |
-| `start` | `{"spec": TASK_SPEC}` | Version 1: launched `run_id`/`attempt_id`; version 2: durable graph admission |
+| `start` | `{"spec": TASK_SPEC}` | Version 1: launched `run_id`/`attempt_id`; versions 2/3: durable graph admission |
 | `list` | `{"after": ""}` or last run UUID | At most 64 run records with `counts.tasks`/`counts.sessions` by state, additionally bounded by frame size; ordered by UUID |
 | `inspect` | `{"run_id": UUID}` | Run plus bounded task, attempt, session, artifact, and input records |
 | `subscribe` | `{"run_id": UUID, "after": EVENT_ID}` | Subscription acknowledgement, then one committed event per response frame |
@@ -39,11 +39,11 @@ a timed-out start may still execute and must be retried with the original ID.
 | `cancel` | `{"run_id": UUID}` | Cancellation acknowledged separately from cleanup confirmation |
 | `stop` | `{}` | Shutdown requested; cleanup must complete before service exit |
 
-Task/run specs use version 1 or 2, with a 128 KiB encoded limit.
-Version-2 `start` returns `run_id`, `admitted: true`, `launched: false`;
+Task/run specs use versions 1, 2 or 3, with a 128 KiB encoded limit.
+Version-2/3 `start` returns `run_id`, `admitted: true`, `launched: false`;
 this acknowledges admission and does not assert a launch. Tasks within that run
 queue under its session limit (default two). Another nonterminal run returns
-`busy` before workspace allocation. The CLI accepts both specification versions.
+`busy` before workspace allocation. The CLI accepts all three specification versions.
 Resolve repository paths before sending; relative paths use the service's config
 base directory. List/inspect use the existing versioned persisted record format.
 Inspect also includes profiles, latest cleanup events, validation event/report
@@ -53,6 +53,15 @@ readiness and wait reasons, capacity, dispatch reservations, handoff snapshots a
 deliveries, coordinator requests, integration steps/unapplied bundles, combined
 check definitions/evidence and digest-bound report references. Private clarification
 answers and answer paths are excluded; answers remain private launch context.
+Version-3 graphs add optional ordered `client_candidates` and `requirements.usage`.
+Omitting `client_profile` opts into capability selection. Explicit pins remain
+pinned, capacity does not affect routing, and no eligible profile rejects admission
+before workspace/client allocation. Inspect adds bounded `client_selections`,
+including normalized requirements, eligible profiles, the selected profile/adapter/
+version and reason, and separate declared/protocol/containment evidence. Reusing a
+start ID cannot reroute an admitted task. Runtime drift fails the selected attempt.
+Older spec versions continue rejecting these fields. See
+[normalization and inheritance](../DEVELOPMENT.md#deterministic-client-assignment-phase-4-step-4).
 These are additive result fields under IPC envelope version 1; unsupported envelope
 versions and unknown parameters still fail. `capacity` remains the effective limit
 alias: it reports the admitted graph limit when a coordinator is present, otherwise
@@ -107,19 +116,12 @@ replaces nonterminal work. Full reconciliation remains future work.
 The [CLI](../DEVELOPMENT.md#run-commands-and-controlled-attachment) exposes these
 operations and uses the same read-only history snapshot for offline inspection.
 
-## Production graph acceptance
-
-The [Phase 3 procedure](CLI_ACCEPTANCE.md#phase-3-opt-in-graph-acceptance) proves
-concurrent real sessions and live replay through this IPC, including identical
-supervisor/attempt/session/container ownership after an observer disconnect.
-Start still acknowledges durable admission. Dependencies wait for accepted results
-and verified snapshots; every attempt starts at the same recorded source commit.
-Only declared artifacts are copied to reserved consumer input paths.
+## Graph capacity and results
 
 The effective limit includes preparation, running/input-waiting clients,
 cancellation and unconfirmed cleanup. An uncertain cleanup observation blocks all
-fresh launches even when another slot is free. Real acceptance verifies capacity
-two; larger configured limits are not advertised as tested. Coordinator context
+fresh launches even when another slot is free. The verified capacity is two;
+larger limits require separate acceptance. Coordinator context
 and live responses remain bounded to 4096 UTF-8 bytes with exact request ownership;
 Codex exec live input/resume remain unsupported.
 
@@ -128,5 +130,89 @@ For review, inspect `integrations`, `integration_steps`, `unapplied_bundles`,
 state; integration workspace paths identify separate run-owned repositories.
 Accepted tasks may coexist with failed aggregate integration/checks. Inspection
 and offline replay never resolve a conflict, retry work or clear ownership holds.
-A cancellation acknowledgement is followed by independent cleanup evidence for
-every attempt; the two-session production case verified that distinction.
+Cancellation acknowledgement must be followed by independent cleanup evidence
+for every attempt.
+
+## Inspection controls (v2)
+
+Existing v1 methods retain their acknowledgement meanings. V2 supports the same
+methods plus the following controls; select it with `Client.request(..., version=2)`.
+Responses and subscription frames use the requested supported version. A v1
+inspection operation receives `unsupported_operation`; an unknown version receives
+`unsupported_version`. Unknown methods receive `unsupported_operation`. No error
+reflects input content, and no input operation is automatically retried.
+
+Every operation below requires canonical `run_id` and `request_id` UUIDs. The
+supervisor resolves the request's exact task, attempt and session against its owned
+handle. Claims belong to the connection and survive neither release nor EOF.
+
+| Method | Additional exact parameters | Result |
+|---|---|---|
+| `inspection_claim` | None | `{"accepted":true}` after exclusive claim |
+| `inspection_release` | None | `{"accepted":true}`; no cancellation or input replay |
+| `inspection_action` | `cursor` session event ID, `action`: `wait` or `continue` | `{"accepted":true}` after durable decision |
+| `manual_input` | `cursor`, `content` (at most 4096 UTF-8 bytes) | `{"accepted":true,"delivery":"uncertain"}`; no consumption acknowledgement |
+| `confirm_completion` | `cursor` | `{"accepted":true}` for completion intent only |
+
+Decision/input operations require the current claim owner and a cursor belonging
+to the session, between request evidence and latest committed session evidence.
+A stale request, foreign run/session, competing owner, invalid cursor, unsupported
+mode/action or repeated input fails without sending bytes. Completion intent does
+not establish artifact/check/cleanup success. Manual delivery intent is persisted
+before writing; lost replies or disconnects never permit replay.
+
+`inspect` adds `clients`, `client_selections`, `inspection_requests`,
+`input_deliveries`, `pending_interventions` and `limitations` when available.
+`clients` includes task/attempt/session, stored profile/adapter/version, verified
+manual-mode flags and declared capabilities. Historical runtime evidence may be
+unavailable; null versions do not imply verification. Selection evidence separately
+retains effective verified capabilities and routing reasons.
+`list` adds client labels and pending intervention counts. `status` adds
+`waiting_sessions` by attempt state; occupied capacity and cleanup holds retain
+existing semantics. Subscription results add a `client` label beside `event`,
+leaving the version-1 durable event schema unchanged. A supervisor-owned
+`client_identity` diagnostic records the selected runtime identity before spawn.
+
+Inspection/IPC collections are bounded and disclose omitted inspection/delivery
+records, including SQL page limits. New run report JSON uses schema version 2;
+stored report-reference envelopes and preexisting report files retain version 1.
+Response text is absent from inspection/delivery journals and control events.
+Client output may echo values and is retained privately; escaped output is not
+redacted. Offline inspection and read-only replay require no executable discovery,
+service start or schema writes. Current production Codex exec/Claude print modes
+continue to reject manual input and resume.
+
+CLI presentation separates each transcript span from the following JSON event
+with a newline, including spans ending mid-line. Transcript text can itself be
+partial JSON. Acceptance replay selects versioned event envelopes rather than
+treating every JSON-looking output line as an event; IPC event schemas are unchanged.
+
+See the [mixed-client acceptance procedure](CLI_ACCEPTANCE.md#mixed-client-acceptance)
+for production-path verification.
+
+### Supervised terminal views and staged completion
+
+The `claude-interactive` adapter adds client-scoped `manual_control_observed`
+events with `stage`, `fingerprint` and bounded named `actions`. This is terminal
+inspection evidence, not a recognized approval or completion acknowledgement.
+Consumers must understand this added event kind to use this mode; older readers
+reject unknown payload kinds explicitly. Existing methods and recognized-input
+acknowledgements retain their versions and meanings.
+
+`inspect`/schema-2 reports add bounded `manual_controls` (latest view per session)
+and append-only `manual_completion_intents`, with omission counts. No additional
+schema migration or runtime discovery is needed to read old history. The latter
+records operator identity and inspected cursor, independent of later redraws or
+claim release; terminal-view changes are attributed to the engine, not an operator.
+
+For this mode, actions require a cursor covering the current view. A new view
+resolves the earlier uncertain inspection and opens a fresh request; it never
+fabricates input consumption. Unknown views cannot pause active execution.
+Delivery resumes active timing until another supported wait is confirmed.
+
+`confirm_completion` records intent while retaining the pending idle request.
+A separate, claimed `manual_input` action named `exit` ends the client. A second
+client exit prompt gets its own request and once-only delivery. Clean exit,
+cleanup and independent validation remain mandatory. Denial and parser faults
+stop the supervised attempt; intent cannot bypass them. See the
+[mode's exact limits](CLAUDE_INTERACTIVE.md).

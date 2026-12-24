@@ -29,15 +29,6 @@ unverified host or sandbox-creation failure blocks checks before their command
 is launched. Ordinary restrictive outer sandboxes may prevent sandbox creation;
 the application does not request escalation or weaken this policy.
 
-Development validation on 2026-12-19 used temporary repositories and fake AI
-clients. Real sandboxed checks verified:
-
-- Successful read-only artifact checks and final task/run acceptance.
-- Denial of artifact writes, networking, `fork`, `posix_spawn`, and subprocess
-  creation.
-- Bounded timeout and direct-child kill/reap when graceful signals are ignored.
-- Correct recording of an explicitly expected nonzero exit code.
-
 Reproduce with the development environment activated:
 
 ```sh

@@ -15,6 +15,7 @@ from .domain.models import (
     Capability,
     ClientProfile,
     ContainerSettings,
+    CredentialLayout,
     RunLimits,
     SandboxMode,
     Support,
@@ -42,8 +43,15 @@ class ClientSettings:
     approval_policy: ApprovalPolicy = ApprovalPolicy.ON_REQUEST
     arguments: tuple[str, ...] = ()
     container: ContainerSettings | None = None
+    adapter_kind: str = "codex"
 
     def __post_init__(self) -> None:
+        if not isinstance(self.adapter_kind, str) or self.adapter_kind not in {
+            "codex",
+            "claude",
+            "claude-interactive",
+        }:
+            raise ValueError("unknown adapter kind")
         if self.container is not None and not isinstance(self.container, ContainerSettings):
             raise ConfigurationError("invalid container settings")
         v.identifier(self.id, "client id")
@@ -84,6 +92,7 @@ class ClientSettings:
             self.approval_policy,
             self.arguments,
             self.container,
+            self.adapter_kind,
         )
 
 
@@ -229,6 +238,7 @@ def _client(value: object, base: Path) -> ClientSettings:
         "approval_policy",
         "arguments",
         "container",
+        "adapter_kind",
     }
     data = _table(value, fields)
     capabilities = _table(data.get("capabilities", {}), {cap.value for cap in Capability})
@@ -246,6 +256,7 @@ def _client(value: object, base: Path) -> ClientSettings:
                 "credential_volume",
                 "python_executable",
                 "nested_sandbox",
+                "credential_layout",
             },
         )
         nested = settings.get("nested_sandbox", False)
@@ -258,6 +269,7 @@ def _client(value: object, base: Path) -> ClientSettings:
             _string(settings["credential_volume"]) if "credential_volume" in settings else None,
             _string(settings.get("python_executable", "/usr/local/bin/python3")),
             nested,
+            CredentialLayout(_string(settings.get("credential_layout", "codex"))),
         )
     return ClientSettings(
         UUID(_string(data["id"])),
@@ -274,4 +286,5 @@ def _client(value: object, base: Path) -> ClientSettings:
         ApprovalPolicy(_string(data.get("approval_policy", "on-request"))),
         _strings(data.get("arguments", []), empty=True),
         container,
+        _string(data.get("adapter_kind", "codex")),
     )

@@ -167,9 +167,27 @@ class GraphAcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "fresh state"):
             Acceptance(directory)
         replay = self.root / "replay"
-        replay.write_text('{"id": 2}\n{"id": 3}\n')
+        replay.write_text('{"version": 1, "id": 2}\n{"version": 1, "id": 3}\n')
         self.assertEqual(replay_ids(replay), [2, 3])
-        for content in ('{"id": 3}\n{"id": 2}\n', '{"id": 2}\n{"id": 2}\n', ""):
+        for content in (
+            '{"version": 1, "id": 3}\n{"version": 1, "id": 2}\n',
+            '{"version": 1, "id": 2}\n{"version": 1, "id": 2}\n',
+            "",
+        ):
             replay.write_text(content)
             with self.assertRaises(RuntimeError):
                 replay_ids(replay)
+
+    def test_replay_distinguishes_client_json_fragments_from_event_cursors(self) -> None:
+        replay = self.root / "replay"
+        replay.write_text(
+            '{"type":"assistant","content":"partial\n'
+            '{"id": 999}\n'
+            '{"version": 1, "id": 2}\n'
+            "remaining client bytes\n"
+            '{"version": 1, "id": 3}\n'
+        )
+        self.assertEqual(replay_ids(replay), [2, 3])
+        replay.write_text('{"version": 1, "id": broken\n')
+        with self.assertRaises(json.JSONDecodeError):
+            replay_ids(replay)

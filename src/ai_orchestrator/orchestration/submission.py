@@ -15,9 +15,10 @@ from uuid import UUID, uuid4
 from ai_orchestrator.adapters.codex_profile import (
     FINAL_MESSAGE_FILENAME,
     MAX_PROMPT_BYTES,
-    CodexRequirements,
-    validate_profile,
 )
+from ai_orchestrator.adapters.registry import validate_profile
+from ai_orchestrator.adapters.requirements import TaskRequirements
+from ai_orchestrator.adapters.selection import Selection, select_profile
 from ai_orchestrator.config import AppConfig, ConfigurationError
 from ai_orchestrator.domain import validation as v
 from ai_orchestrator.domain.models import (
@@ -73,6 +74,22 @@ def _file_reference(value: str) -> None:
         raise SpecificationError(
             "output/check paths cannot target reserved application or Git files"
         )
+
+
+def _profile_name(value: object, routing: bool) -> str:
+    if routing and value == "":
+        return ""
+    return _text(value)
+
+
+def _candidates(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise SpecificationError("client candidates must be an ordered array")
+    result = tuple(_text(name) for name in value)
+    v.unique_tuple(result, str, "client candidates")
+    if len(result) > 64:
+        raise SpecificationError("too many client candidates")
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,15 +211,16 @@ class TaskSpec:
     client_profile: str
     checks: tuple[CheckSpec, ...] = ()
     limits: LimitOverrides = LimitOverrides()
-    requirements: CodexRequirements = field(
-        default_factory=lambda: CodexRequirements(needs_write=True)
+    requirements: TaskRequirements = field(
+        default_factory=lambda: TaskRequirements(needs_write=True)
     )
     schema_version: int = 1
     artifact_rules: tuple[ArtifactRule, ...] = ()
+    client_candidates: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         v.integer(self.schema_version, "schema version")
-        if self.schema_version != 1:
+        if self.schema_version not in (1, 3):
             raise SpecificationError("unsupported task specification schema version")
         if not isinstance(self.repository, Path) or not self.repository.is_absolute():
             raise SpecificationError("repository must be an absolute Path")
@@ -213,7 +231,17 @@ class TaskSpec:
         v.text(self.brief, "task brief")
         if len(self.brief.encode("utf-8")) > MAX_PROMPT_BYTES:
             raise SpecificationError("task brief exceeds supported argument framing")
-        v.text(self.client_profile, "client profile")
+        v.text(self.client_profile, "client profile", empty=self.schema_version == 3)
+        v.unique_tuple(self.client_candidates, str, "client candidates")
+        if self.schema_version != 3 and (
+            self.client_candidates
+            or (isinstance(self.requirements, TaskRequirements) and self.requirements.usage)
+        ):
+            raise SpecificationError("routing fields require specification version 3")
+        if len(self.client_candidates) > 64:
+            raise SpecificationError("too many client candidates")
+        for name in self.client_candidates:
+            v.text(name, "candidate profile")
         v.unique_tuple(self.checks, CheckSpec, "checks")
         CompletionCriteria(self.artifact_paths, tuple(check.name for check in self.checks))
         for reference in self.artifact_paths:
@@ -224,7 +252,7 @@ class TaskSpec:
         ):
             raise SpecificationError("artifact rules must uniquely reference declared artifacts")
         if not isinstance(self.limits, LimitOverrides) or not isinstance(
-            self.requirements, CodexRequirements
+            self.requirements, TaskRequirements
         ):
             raise SpecificationError("invalid execution requirements or limits")
         if not self.requirements.needs_write:
@@ -233,9 +261,15 @@ class TaskSpec:
     @classmethod
     def from_mapping(cls, value: object, *, base_dir: Path) -> "TaskSpec":
         try:
+            routing = (
+                isinstance(value, Mapping)
+                and type(value.get("schema_version")) is int
+                and value.get("schema_version") == 3
+            )
             data = _object(
                 value,
-                {
+                ({"client_candidates"} if routing else set())
+                | {
                     "schema_version",
                     "repository",
                     "base_revision",
@@ -256,7 +290,8 @@ class TaskSpec:
                 raise SpecificationError("artifact rules must be an array")
             requirements = _object(
                 data.get("requirements", {}),
-                {
+                ({"usage"} if routing else set())
+                | {
                     "live_input",
                     "resume",
                     "forced_cleanup",
@@ -293,12 +328,15 @@ class TaskSpec:
                 _text(data["base_revision"]),
                 _text(data["brief"]),
                 tuple(_text(path) for path in artifacts),
-                _text(data["client_profile"]),
+                _profile_name(
+                    data.get("client_profile", "") if routing else data["client_profile"], routing
+                ),
                 tuple(CheckSpec.from_mapping(check) for check in checks),
                 LimitOverrides(active, cap),
-                CodexRequirements(needs_write=True, **options),
+                TaskRequirements(needs_write=True, **options),
                 version,
                 tuple(ArtifactRule.from_mapping(rule) for rule in rules),
+                _candidates(data.get("client_candidates", [])),
             )
         except (KeyError, TypeError, ValueError):
             raise SpecificationError(
@@ -333,7 +371,14 @@ class TaskSpec:
     def to_mapping(self) -> dict[str, object]:
         requirements = asdict(self.requirements)
         del requirements["needs_write"]
+        if self.schema_version != 3:
+            del requirements["usage"]
         return {
+            **(
+                {"client_candidates": list(self.client_candidates)}
+                if self.schema_version == 3
+                else {}
+            ),
             "schema_version": self.schema_version,
             "repository": str(self.repository),
             "base_revision": self.base_revision,
@@ -448,13 +493,27 @@ def prepare_submission(
             or store.tasks.get(dispatch.task_id).specification_digest != spec.fingerprint()
         ):
             raise SpecificationError("preparation requires the unchanged admitted reservation")
-    profile = config.select_client(spec.client_profile, needs_write=True)
-    if profile.container is None:
-        validate_profile(profile, spec.requirements)
-    else:
-        from ai_orchestrator.adapters.codex_linux import validate_linux_profile
-
-        validate_linux_profile(profile, spec.requirements)
+    selected_name = spec.client_profile
+    evidence = None
+    if dispatch is not None:
+        selected = store.db.connection.execute(
+            "SELECT evidence FROM client_selections WHERE task_id=?", (str(dispatch.task_id),)
+        ).fetchone()
+        if selected is not None:
+            evidence = json.loads(selected["evidence"])
+            selected_name = str(evidence["selected_profile"])
+    if spec.schema_version == 3 and evidence is None:
+        raise SpecificationError("version-3 execution requires its durable client selection")
+    if not selected_name:
+        raise SpecificationError("capability routing requires durable admission")
+    profile = config.select_client(selected_name, needs_write=True)
+    validate_profile(profile, spec.requirements)
+    if evidence is not None and (
+        evidence["profile_id"] != str(profile.id)
+        or evidence["adapter_kind"] != profile.adapter_kind
+        or profile.tested_versions != (evidence["tested_version"],)
+    ):
+        raise ConfigurationError("selected client profile changed after admission")
     try:
         existing = store.profiles.get(profile.id)
     except KeyError:
@@ -699,15 +758,16 @@ class RunSpec:
     combined_checks: tuple[CheckSpec, ...] = ()
     limits: LimitOverrides = LimitOverrides()
     max_sessions: int | None = None
-    requirements: CodexRequirements = field(
-        default_factory=lambda: CodexRequirements(needs_write=True)
+    requirements: TaskRequirements = field(
+        default_factory=lambda: TaskRequirements(needs_write=True)
     )
     schema_version: int = 2
     legacy: TaskSpec | None = None
+    client_candidates: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         v.integer(self.schema_version, "schema version")
-        if self.schema_version not in (1, 2) or (self.schema_version == 1) != (
+        if self.schema_version not in (1, 2, 3) or (self.schema_version == 1) != (
             self.legacy is not None
         ):
             raise SpecificationError("unsupported run specification version")
@@ -741,9 +801,19 @@ class RunSpec:
         v.text(self.base_revision, "base revision")
         if self.base_revision.startswith("-"):
             raise SpecificationError("base revision cannot be a Git option")
-        v.text(self.client_profile, "client profile")
+        v.text(self.client_profile, "client profile", empty=self.schema_version == 3)
+        v.unique_tuple(self.client_candidates, str, "client candidates")
+        if self.schema_version != 3 and (
+            self.client_candidates
+            or (isinstance(self.requirements, TaskRequirements) and self.requirements.usage)
+        ):
+            raise SpecificationError("routing fields require specification version 3")
+        if len(self.client_candidates) > 64:
+            raise SpecificationError("too many client candidates")
+        for name in self.client_candidates:
+            v.text(name, "candidate profile")
         if not isinstance(self.limits, LimitOverrides) or not isinstance(
-            self.requirements, CodexRequirements
+            self.requirements, TaskRequirements
         ):
             raise SpecificationError("invalid run policy or limits")
         if self.max_sessions is not None:
@@ -760,7 +830,9 @@ class RunSpec:
         if sum(len(task.dependencies) for task in self.tasks) > MAX_EDGES:
             raise SpecificationError("run dependency edge limit exceeded")
         for task in self.tasks:
-            if self.schema_version == 2:
+            if self.schema_version != 3 and task.execution.schema_version != 1:
+                raise SpecificationError("routing tasks require run specification version 3")
+            if self.schema_version in (2, 3):
                 task.validate_paths()
             if (task.execution.repository, task.execution.base_revision) != (
                 self.repository,
@@ -775,7 +847,7 @@ class RunSpec:
                 if binding.artifact not in by_key[binding.dependency].execution.artifact_paths:
                     raise SpecificationError("artifact binding names an undeclared output")
         self.topological_keys()
-        if self.schema_version == 2:
+        if self.schema_version in (2, 3):
             _bounded_payload(self.to_mapping())
 
     def topological_keys(self) -> tuple[str, ...]:
@@ -812,6 +884,11 @@ class RunSpec:
                     legacy=legacy,
                 )
             _bounded_payload(value)
+            routing = (
+                isinstance(value, Mapping)
+                and type(value.get("schema_version")) is int
+                and value.get("schema_version") == 3
+            )
             data = _object(
                 value,
                 {
@@ -824,9 +901,10 @@ class RunSpec:
                     "requirements",
                     "tasks",
                     "combined_checks",
-                },
+                }
+                | ({"client_candidates"} if routing else set()),
             )
-            if type(data["schema_version"]) is not int or data["schema_version"] != 2:
+            if type(data["schema_version"]) is not int or data["schema_version"] not in (2, 3):
                 raise SpecificationError("unsupported run specification version")
             tasks, checks = data["tasks"], data.get("combined_checks", [])
             if not isinstance(tasks, list) or not isinstance(checks, list):
@@ -848,11 +926,14 @@ class RunSpec:
             # Delegate execution defaults/overrides to the strict legacy execution schema.
             template = TaskSpec.from_mapping(
                 {
-                    "schema_version": 1,
+                    "schema_version": 3 if routing else 1,
+                    **({"client_candidates": data.get("client_candidates", [])} if routing else {}),
                     "repository": data["repository"],
                     "base_revision": data["base_revision"],
                     "brief": data["goal"],
-                    "client_profile": data["client_profile"],
+                    "client_profile": data.get("client_profile", "")
+                    if routing
+                    else data["client_profile"],
                     "artifact_paths": ["placeholder"],
                     "limits": limits,
                     "requirements": data.get("requirements", {}),
@@ -875,7 +956,8 @@ class RunSpec:
                         "limits",
                         "requirements",
                         "source_mode",
-                    },
+                    }
+                    | ({"client_candidates"} if routing else set()),
                 )
                 if task.get("source_mode", "run_base") != "run_base":
                     raise SpecificationError(
@@ -889,7 +971,10 @@ class RunSpec:
                     "artifact_paths": task["artifact_paths"],
                     "checks": task.get("checks", []),
                     "artifact_rules": task.get("artifact_rules", []),
-                    "client_profile": task.get("client_profile", template.client_profile),
+                    "client_profile": task.get(
+                        "client_profile",
+                        "" if routing and "client_candidates" in task else template.client_profile,
+                    ),
                     "limits": limits
                     | _object(
                         task.get("limits", {}),
@@ -902,13 +987,18 @@ class RunSpec:
                     "requirements": {
                         key: option
                         for key, option in asdict(template.requirements).items()
-                        if key != "needs_write"
+                        if key != "needs_write" and (routing or key != "usage")
                     }
                     | _object(
                         task.get("requirements", {}),
-                        set(asdict(template.requirements)) - {"needs_write"},
+                        set(asdict(template.requirements))
+                        - ({"needs_write"} if routing else {"needs_write", "usage"}),
                     ),
                 }
+                if routing:
+                    execution["client_candidates"] = task.get(
+                        "client_candidates", list(template.client_candidates)
+                    )
                 parsed.append(
                     GraphTaskSpec(
                         _key(task["key"]),
@@ -928,6 +1018,8 @@ class RunSpec:
                 template.limits,
                 max_sessions,
                 template.requirements,
+                schema_version=3 if routing else 2,
+                client_candidates=template.client_candidates,
             )
         except (KeyError, TypeError, ValueError, RecursionError):
             raise SpecificationError(
@@ -964,8 +1056,15 @@ class RunSpec:
             return self.legacy.to_mapping()
         requirements = asdict(self.requirements)
         del requirements["needs_write"]
+        if self.schema_version != 3:
+            del requirements["usage"]
         return {
-            "schema_version": 2,
+            **(
+                {"client_candidates": list(self.client_candidates)}
+                if self.schema_version == 3
+                else {}
+            ),
+            "schema_version": self.schema_version,
             "goal": self.goal,
             "repository": str(self.repository),
             "base_revision": self.base_revision,
@@ -1050,15 +1149,18 @@ def admit_submission(
     if prior is not None:
         return prior
     profiles: dict[UUID, ClientProfile] = {}
+    selections: dict[str, Selection] = {}
     for task in spec.tasks:
-        profile = config.select_client(task.execution.client_profile, needs_write=True)
-        if profile.container is None:
-            validate_profile(profile, task.execution.requirements)
-        else:
-            from ai_orchestrator.adapters.codex_linux import validate_linux_profile
-
-            validate_linux_profile(profile, task.execution.requirements)
-        profiles[profile.id] = profile
+        selection = select_profile(
+            config,
+            task.execution.client_profile,
+            task.execution.client_candidates,
+            task.execution.requirements,
+            verify_native=spec.schema_version == 3,
+            validator=validate_profile,
+        )
+        selections[task.key] = selection
+        profiles[selection.profile.id] = selection.profile
     snapshot = inspect_repository(spec.repository, spec.base_revision)
     now = datetime.now(UTC)
     limits = spec.limits.apply(config.limits)
@@ -1141,4 +1243,10 @@ def admit_submission(
                 for index, (task, entry) in enumerate(zip(tasks, spec.tasks, strict=True))
             ),
         )
+        for record_task, entry in zip(tasks, spec.tasks, strict=True):
+            selection = selections[entry.key]
+            store.db.connection.execute(
+                "INSERT INTO client_selections(task_id,payload_version,evidence) VALUES (?,1,?)",
+                (str(record_task.id), json.dumps(selection.to_mapping(), allow_nan=False)),
+            )
     return AdmittedSubmission(run, tasks, snapshot.commit, request_id)

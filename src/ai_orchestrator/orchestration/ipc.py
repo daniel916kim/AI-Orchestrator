@@ -210,14 +210,15 @@ class Client:
         params: dict[str, object] | None = None,
         *,
         request_id: UUID | None = None,
+        version: int = VERSION,
     ) -> dict[str, object]:
         identity = str(request_id or uuid4())
         await send(
             self.writer,
-            {"version": VERSION, "id": identity, "method": method, "params": params or {}},
+            {"version": version, "id": identity, "method": method, "params": params or {}},
         )
         response = await receive(self.reader)
-        if response.get("version") != VERSION or response.get("id") != identity:
+        if response.get("version") != version or response.get("id") != identity:
             raise ProtocolError("mismatched response")
         return response
 

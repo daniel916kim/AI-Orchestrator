@@ -1,5 +1,6 @@
 """Typed observations and versioned durable events with strict JSON boundaries."""
 
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime
@@ -169,6 +170,43 @@ class Diagnostic:
 
 
 @dataclass(frozen=True, slots=True)
+class ManualControlObserved:
+    """A terminal view needing operator inspection, never an approval or completion."""
+
+    stage: str
+    fingerprint: str
+    actions: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if self.stage not in {
+            "theme",
+            "notes",
+            "trust",
+            "write",
+            "idle",
+            "exit-confirm",
+            "unknown",
+        }:
+            raise ValueError("unknown manual stage")
+        if not re.fullmatch(r"[0-9a-f]{64}", self.fingerprint):
+            raise ValueError("invalid terminal fingerprint")
+        v.unique_tuple(self.actions, str, "manual actions")
+        if len(self.actions) > 4 or any(
+            a
+            not in {
+                "theme-default",
+                "continue-notes",
+                "trust-workspace",
+                "deny",
+                "approve-once",
+                "exit",
+            }
+            for a in self.actions
+        ):
+            raise ValueError("unknown manual action")
+
+
+@dataclass(frozen=True, slots=True)
 class UsageReported:
     usage: Usage
 
@@ -297,6 +335,7 @@ type Payload = (
     | ArtifactRecorded
     | OutputRecorded
     | Diagnostic
+    | ManualControlObserved
     | UsageReported
     | ClientSessionObserved
     | CommandOutcomeObserved
@@ -322,6 +361,7 @@ class EventKind(StrEnum):
     ARTIFACT_RECORDED = "artifact_recorded"
     OUTPUT_RECORDED = "output_recorded"
     DIAGNOSTIC = "diagnostic"
+    MANUAL_CONTROL_OBSERVED = "manual_control_observed"
     USAGE_REPORTED = "usage_reported"
     CLIENT_SESSION_OBSERVED = "client_session_observed"
     COMMAND_OUTCOME_OBSERVED = "command_outcome_observed"
@@ -352,6 +392,7 @@ _KINDS: dict[type[object], EventKind] = {
     ArtifactRecorded: EventKind.ARTIFACT_RECORDED,
     OutputRecorded: EventKind.OUTPUT_RECORDED,
     Diagnostic: EventKind.DIAGNOSTIC,
+    ManualControlObserved: EventKind.MANUAL_CONTROL_OBSERVED,
     UsageReported: EventKind.USAGE_REPORTED,
     ClientSessionObserved: EventKind.CLIENT_SESSION_OBSERVED,
     CommandOutcomeObserved: EventKind.COMMAND_OUTCOME_OBSERVED,
@@ -407,7 +448,13 @@ class Observation:
         if (
             isinstance(
                 self.payload,
-                (ProcessStateChanged, OutputRecorded, ClientSessionObserved, CleanupObserved),
+                (
+                    ProcessStateChanged,
+                    OutputRecorded,
+                    ClientSessionObserved,
+                    CleanupObserved,
+                    ManualControlObserved,
+                ),
             )
             and self.scope.session_id is None
         ):
@@ -476,6 +523,8 @@ def validate_event_order(events: Iterable[Event], *, after_id: int = 0) -> None:
 
 
 def _encode(value: object) -> object:
+    if isinstance(value, tuple):
+        return [_encode(item) for item in value]
     if isinstance(value, (UUID, StrEnum)):
         return str(value)
     if is_dataclass(value) and not isinstance(value, type):
@@ -565,6 +614,15 @@ def _decode_payload(kind: EventKind, value: object) -> Payload:
     if kind is EventKind.DIAGNOSTIC:
         data = _record(value, {"code", "message"})
         return Diagnostic(_text(data["code"]), _text(data["message"]))
+    if kind is EventKind.MANUAL_CONTROL_OBSERVED:
+        data = _record(value, {"stage", "fingerprint", "actions"})
+        if not isinstance(data["actions"], list):
+            raise ValueError("manual actions must be an array")
+        return ManualControlObserved(
+            _text(data["stage"]),
+            _text(data["fingerprint"]),
+            tuple(_text(a) for a in data["actions"]),
+        )
     if kind is EventKind.USAGE_REPORTED:
         data = _record(_record(value, {"usage"})["usage"], set(Usage.__dataclass_fields__))
         return UsageReported(

@@ -193,12 +193,10 @@ for a reported client launch failure, and 2 for harness configuration/input erro
 Otherwise the harness returns the client process status, which does not establish
 task acceptance.
 
-The [Codex compatibility report](docs/CODEX_COMPATIBILITY.md) records the Step 3
-real-client findings, supported invocation, evidence, and open capability limits.
-The tested exec mode provides structured completion under the PTY, but rejects
-human approval requests; full interactive input and forced tool-process cleanup
-remain unresolved. The production stream adapter is now implemented; the
-execution backend now connects it to durable lifecycle records.
+The [Codex compatibility reference](docs/CODEX_COMPATIBILITY.md) describes the
+registered invocation, structured completion and capability limits. Codex exec
+rejects live human approval responses. Container execution supplies a separate
+cleanup boundary; native arbitrary-tool cleanup remains unverified.
 
 To explicitly repeat the bounded real-client artifact checks:
 
@@ -657,18 +655,15 @@ spike console keeps its existing commands and import names as a thin wrapper.
 
 Automated state, transcripts, and artifacts live in temporary directories and
 are removed by the tests. For retained evidence, use the manual harness with an
-explicit output directory. Real-client evidence locations and reproduction
-commands are in [the compatibility report](docs/CODEX_COMPATIBILITY.md#reproduction-and-evidence).
+explicit output directory. Compatibility limits and reproduction
+commands are in [the compatibility reference](docs/CODEX_COMPATIBILITY.md#reproduction).
 Do not commit raw captures. Automated tests submit no real AI tasks. Optional container client checks invoke
 only version and local sandbox-helper commands.
 
-Phase 1 and Phase 2 are complete for the registered Linux Codex container
-configuration on the tested macOS host. Real coding/check/review, live
-CLI detach/reconnect and both cancellation cases passed; see
-[the evidence and supported limits](docs/CLI_ACCEPTANCE.md#verified-production-cli-results-2026-12-20).
-Native Codex out-of-group cleanup remains UNKNOWN and blocked. Codex exec live
-human input and resume remain unsupported. Phase 3 starts concurrency, dependency
-scheduling and integration; automatic crash recovery remains deferred.
+The registered container profiles support production execution through the shared
+backend and supervisor. See [acceptance scope](docs/CLI_ACCEPTANCE.md#acceptance-scope).
+Native arbitrary-tool cleanup, Codex exec live input and resume remain unsupported
+or unverified; automatic crash recovery remains future work.
 
 ## Run commands and controlled attachment
 
@@ -797,38 +792,17 @@ Tests skip socket integration if an outer sandbox denies local Unix sockets;
 run them in a local environment that permits socket binding. No test uses a real
 AI client or upgrades the unresolved Codex tool-cleanup capability.
 
-## Phase 2 real acceptance status
+## Production invocation evidence
 
-Steps 1–7 are implemented. Step 8 provides the
-[production-CLI acceptance runbook](docs/CLI_ACCEPTANCE.md) and
-`scripts/prepare_cli_acceptance.py`. The preparation command creates private,
-disposable coding/cancellation fixtures, exact artifact criteria, a deterministic
-single-process check, and a source-preservation baseline. `--check-cli-gate`
-verifies the native profile's rejection through the production CLI without submitting a real
-AI task. Exit 2 records blocked prerequisites; preparation is never task success.
+The backend retains private `invocations/SESSION_ID.json` after adapter validation
+and before spawn. It records exact argv/cwd, explicit environment overrides,
+dimensions, version/profile and ownership IDs. A prepared record is not proof of
+launch; correlate process/submission/client-session observations. Existing evidence
+cannot be overwritten and operator responses are not recorded.
 
-The 2026-12-19 gate audit used the recorded Codex build on macOS 26.3/arm64.
-The CLI rejected before allocating any run, attempt, session, or workspace;
-source contents/index/branch were preserved and the dedicated supervisor stopped.
-Local evidence is retained at `/private/tmp/ao-phase2-20261219/` until OS cleanup.
-This is new gate-rejection evidence, not new real coding/cancellation evidence;
-the compatibility capability matrix remains unchanged.
-
-The production backend now retains private `invocations/SESSION_ID.json` after
-adapter validation and before spawn. It records exact argv/cwd, explicit environment
-overrides, dimensions, version/profile and ownership IDs. A prepared record is
-not proof of launch; correlate process/submission/client-session observations.
-Existing evidence cannot be overwritten and operator responses are not recorded.
-
-Phase 2 real acceptance passed on 2026-12-20 for the registered Linux container
-profile on macOS 26.3 arm64. The accepted coding task, live detach/reconnect,
-graceful cancellation and forced Codex SIGKILL cases all preserved source changes
-and confirmed cleanup. See [the case results](docs/CLI_ACCEPTANCE.md#verified-production-cli-results-2026-12-20)
-for exact identities, timing, failed attempts and private evidence locations.
-The full suite passed 227 tests, including opt-in native checker and controlled
-container tests. Native macOS cleanup remains UNKNOWN; the default requirement
-stays enabled. Phase 3 concurrency/scheduling/integration and automatic recovery
-are not implemented by these results.
+Use the [acceptance runbook](docs/CLI_ACCEPTANCE.md) for opt-in disposable cases.
+The native-profile preparer can audit rejection without submitting a real task;
+preparation is never real acceptance. Keep all captures and results outside Git.
 
 ## Container execution and Linux Codex
 
@@ -1268,50 +1242,341 @@ live tasks with a queued dependent, filtered ordered replay/reconnect, exact
 input selection and competing claims, pre-dispatch clarification, cancellation,
 and completed offline history. This adds no real-client concurrency evidence.
 
-## Phase 3 production acceptance and closure (step 8)
+## Graph acceptance procedures
 
-Phase 3 passed production acceptance on 2026-12-21 for the registered Linux Codex
-container image/version on macOS 26.3 arm64. The two-producer/one-consumer graph
-proved actual container/session overlap, live detach/reconnect, digest-verified
-artifact inputs, serial integration and combined validation against the final
-checkpoint. Separate conflicting-edit and two-session cancellation cases retained
-accurate task/run outcomes, cleanup and unchanged source snapshots. Exact run IDs,
-failed driver attempts, policies, checks and private evidence locations are in
-[CLI acceptance](docs/CLI_ACCEPTANCE.md#verified-phase-3-production-results-2026-12-21).
+`scripts.prepare_graph_acceptance` prepares three private disposable cases with
+registered profiles and source-preservation baselines. It launches no client.
+`scripts.run_graph_acceptance` requires `--run-real-clients`, submits through the
+production CLI using a retained request UUID, observes live ownership and checks
+reports, provenance and cleanup. Used case state cannot be restarted. Its
+`--verify-only` mode writes a separate offline receipt and preserves original results.
+See the [full procedure](docs/CLI_ACCEPTANCE.md#graph-acceptance).
 
-`scripts.prepare_graph_acceptance` validates the registered profile and prepares
-three disposable repositories with private graphs/configuration and deliberate
-dirty-source baselines; it launches no client. `scripts.run_graph_acceptance`
-requires `--run-real-clients`, submits through the production CLI with a retained
-request UUID, observes live ownership, records ordered replay and checks durable
-reports/provenance/cleanup. A case cannot be restarted in used state. Its
-`--verify-only` mode audits retained evidence offline into a separate file, leaving
-original results intact. Follow [the full opt-in procedure](docs/CLI_ACCEPTANCE.md#phase-3-opt-in-graph-acceptance).
-Test discovery never submits these model tasks. `tests/test_graph_acceptance.py`
-checks fixture policies, deterministic checks, private evidence, preservation,
-bounded tool identity, explicit opt-in, replay and failure cleanup without clients.
+Test discovery does not submit these tasks. Deterministic tests cover preparation,
+explicit opt-in, event replay, preservation and driver cleanup. Real-client
+capabilities require separate evidence. Recovery and broader platform support
+remain future work.
 
-Version-2 graph syntax and commands remain as documented in
-[step 7](#phase-3-graph-cli-observation-and-control-step-7) and
-[the example](examples/run-graph.json). A task's dependency list orders execution;
-only explicit bindings materialize inputs under `.ai-orchestrator-inputs/`.
-Every attempt starts from the recorded commit, excluding dirty source changes.
-Coordinator clarification and supported live responses are limited to 4096 UTF-8
-bytes; actual Codex live input/resume remain unsupported. Preparation reservations,
-starting/running/waiting/cancelling clients and unresolved cleanup consume session
-capacity. Uncertain cleanup fences all new launches. Two sessions are verified;
-higher limits require their own acceptance.
+## Claude compatibility probe (Phase 4 step 1)
 
-Review the private integration repository/branch, immutable bundles, ordered
-checkpoints and the digest-bound run report. A successful task is separate from
-successful integration and aggregate success. Conflicts preserve the last verified
-checkpoint, unmerged paths and unapplied work. No user-branch merge, retry, push or
-deployment is automatic. Phase 4 starts with a second client adapter and protocol
-resilience; Phase 5 reconciliation/export/cleanup remains future work. Native
-macOS tool cleanup, alternate images/hosts and Linux host checks gain no support
-from this evidence.
+The opt-in `python -m scripts.probe_claude_compatibility --help` command uses the
+shared PTY, bounded private captures and disposable repositories. Authenticated
+one-shot protocol limits and reproduction commands are in [Claude compatibility](docs/CLAUDE_COMPATIBILITY.md).
+Native protocol probes do not establish arbitrary-tool cleanup. Production Claude
+uses the registered container boundary; live input belongs to the separate
+supervised adapter. Test discovery never launches Claude or reads login
+credentials. Run `python -m unittest discover -s tests -p test_claude_probe.py -v`
+for deterministic probe checks and sanitized selected-field capture replay.
 
-Closure validation passed all 333 tests with native checker and controlled
-container cases enabled (no skips), Ruff lint/format, strict mypy for application
-and tests/scripts, dependency consistency and CLI help/version. The private
-acceptance summary and evidence hashes are linked from the acceptance record.
+## Claude permission and containment profile (Phase 4 step 2)
+
+Claude now has a separately registered Linux image/version and file-only
+Read/Write/Edit preflight. Its registered permission and cleanup limits are
+documented in [Claude compatibility](docs/CLAUDE_COMPATIBILITY.md#registered-configuration).
+[Build/login instructions](containers/claude-linux/README.md) use an independent
+client-managed credential volume; the [example](examples/claude-container.toml)
+now selects the production adapter explicitly with `adapter_kind = "claude"`.
+No host credentials are copied, no native cleanup guarantee is promoted, and no
+shell, delegation or live input is enabled by the normal profile.
+
+`credential_layout` is a bounded container setting: `codex` remains the legacy
+default; Claude explicitly selects `claude`. Storage reads old container profiles
+with the Codex default. The shared boundary now also verifies required client
+environment, exact executable arguments/working directory, CPU and tmpfs limits
+and private IPC before starting. Unknown cleanup still fences replacement work.
+
+```sh
+python -m unittest discover -s tests -p test_claude_profile.py -v
+python -m unittest discover -s tests -p test_container.py -v
+```
+
+## Claude production adapter and registry (Phase 4 step 3)
+
+Profiles select protocols with `adapter_kind = "codex"` or `"claude"`; the legacy
+omitted default is Codex. Profile names remain arbitrary labels. The
+[Claude container example](examples/claude-container.toml) supplies the registered
+file-only profile. Version-1 tasks and version-2 graphs select its configured name
+via `client_profile`, using the existing `run start --spec PATH` command.
+
+Admission and backend construction use the bounded adapter registry, with shared
+`TaskRequirements` and adapter-owned preflight/invocations. The backend verifies
+the owned guest version before spawning. Claude completion requires structured
+submission/result evidence, EOF, successful exit and cleanup; independent
+artifacts/checks/review still decide acceptance. Its final answer stays in the
+transcript; Codex retains its final-message file and historical references.
+
+See [parser limits and deterministic validation](docs/CLAUDE_COMPATIBILITY.md#production-parser).
+Tests never launch real Claude or read login credentials. Capability-based
+assignment is implemented below; manual inspection and real mixed-client acceptance
+remain later steps.
+
+
+## Deterministic client assignment (Phase 4 step 4)
+
+`run start --spec PATH` accepts version-3 graphs using the existing IPC envelope.
+Versions 1 and 2 preserve pinned selection, normalization, fingerprints and strict
+unknown-field rejection. Version 3 keeps the version-2 graph/check/artifact model
+and adds these routing controls at run and task level:
+
+- `client_profile`: an explicit pin, which never falls back to another profile.
+- `client_candidates`: an ordered allowlist of configured names for opt-in routing.
+  An omitted or empty array uses configuration order. All named profiles must exist;
+  missing executables or incompatible profiles are filtered before admission.
+- `requirements.usage`: require reliable usage observations when true; defaults to
+  false. Existing completion, input/resume, cleanup, write and network/read policy
+  gates remain enforced. Unknown support cannot satisfy a requirement.
+
+Omit `client_profile` (normalized to an empty string) to select by capabilities.
+Tasks inherit run defaults. A task's candidate policy replaces the inherited
+profile pin unless the task explicitly supplies its own pin. With both a task pin
+and candidates, the pin wins. Candidate ordering is independent of session capacity;
+waiting for capacity cannot change the choice. See [the example](examples/run-routed.json).
+Configure both names using the client entries from
+[the Codex configuration](examples/orchestrator-container.toml) and
+[the Claude configuration](examples/claude-container.toml), with one shared state
+location and each client's existing authentication. Executing these examples is
+an explicit real-client operation; tests only use deterministic fixtures.
+
+Every admitted task has an atomic `client_selections` record with normalized
+requirements, candidate order, eligible names, selected profile ID/name, adapter,
+tested version and selection reason. Configured capability settings are stored
+separately from effective protocol evidence and execution-boundary cleanup
+support. Container containment does not promote a client's `forced_cleanup`
+capability. Schema migration 008 widens the graph envelope and adds this record;
+prior migration files remain unchanged. Populated databases migrate atomically,
+with foreign-key validation before commit and enforcement restored before use.
+
+Version-3 admission resolves executables and checks registered builds/images and
+policy; native version checks run before admission. Container guest/version and
+ownership verification still requires an owned scope and happens at launch.
+Preparation checks the persisted profile identity/settings; the backend checks the
+admitted choice and revalidates the selected runtime. A changed or missing selected
+runtime fails that attempt explicitly, without another selection, retry, or policy
+change. Repeated start IDs return their original result without runtime discovery;
+a changed routing policy or requirement conflicts with the original fingerprint.
+Offline `run inspect` includes bounded `client_selections` evidence without needing
+executables or migrations, including histories created before selection records.
+
+Deterministic tests cover routing order, pins, invalid candidates/policies,
+unknown support, usage requirements, independent containment evidence, version
+drift, atomic admission, populated migration/rollback, and offline history. A mixed
+fixture graph runs two sessions through the production supervisor/backend and
+holds its consumer until both producer results and immutable snapshots are
+accepted. This does not establish real mixed-client or manual-input acceptance.
+
+
+## Durable inspection and manual control (Phase 4 step 5)
+
+The backend distinguishes client-sourced confirmed input from supervisor-owned
+inspection. Unknown prompts and ambiguous live completion create a request bound
+to the exact run, task, attempt and session. Schema migration 009 adds
+`inspection_requests` and `input_deliveries`; migration 008 and earlier files are
+unchanged. Requests retain a reason and committed session evidence cursor. Operator
+decisions retain the inspected cursor and operator ID, including after release.
+Events identify the request and source; response text is never stored in the journal.
+
+`waiting_for_inspection` is a distinct task/attempt state. Starting, running or
+input-waiting attempts may enter it. Explicit inspection may return the attempt
+to running; verified new protocol completion may also resolve it. Cancellation,
+failure, interruption and process exit close pending requests. Terminal attempts
+cannot return to inspection or running, and late output cannot change their outcome.
+An inspection wait retains the session reservation, drains output and permits
+cancellation. Independent tasks and their validation continue; dependents still
+require accepted producer evidence. Ambiguity and silence do not pause active
+time. Only confirmed client waits or an explicit operator `wait` decision pause it.
+
+A trusted adapter can supply `Invocation.manual_input = ManualInputMode(...)`
+only for a verified mode; the selected profile must also support `LIVE_INPUT`.
+This is an adapter contract, not a task/configuration switch. Invocation evidence
+records these gates. Neither registered Codex exec nor Claude print enables this
+mode. Unknown production output therefore retains an unavailable-inspection reason
+and an interrupted/unaccepted result; it never enables live input or continuation.
+
+The concrete `PtyExecutionHandle` control API is:
+
+- `claim_inspection(request_id, operator)` and `release_inspection(...)`: claim
+  one exact current session request; release never cancels execution or replays input.
+- `inspect(request_id, operator, cursor=..., action=...)`: `wait` confirms a supported
+  wait, `continue` resolves uncertainty without establishing completion, and
+  `confirm_completion` records intent only when that tested mode permits it.
+- `submit_manual_input(UserInput(...), cursor=...)`: bounded adapter-framed input
+  through the owner thread. It returns `"uncertain"`, meaning a write was accepted
+  without acknowledged client consumption. This differs from `submit_input`, which
+  still requires a real matching `InputAcknowledged` observation.
+
+All actions require an explicit claim and valid session evidence cursor. There is
+no raw-keystroke or generic-shell interface. Writes commit a once-only delivery
+intent before touching the PTY. Partial writes, missing acknowledgements and owner
+disconnects cannot authorize replay or transfer an in-flight response. An explicit
+inspection decision or fresh verified observation must resolve uncertainty before
+another request can receive input. A released claim may be reclaimed for inspection,
+but its delivery journal still rejects a second write. Missing client acknowledgements
+enter inspection only in supported modes; other modes interrupt conservatively.
+
+Manual completion confirmation does not stop a live writer or accept artifacts.
+The backend continues observing until exit, requires exit status zero and verified
+cleanup, and preserves client failures and permission denials. Artifact capture,
+project checks and final acceptance still run through independent validation.
+Step 6 exposes these backend APIs through versioned IPC and attachment controls;
+attachment remains read-only by default and retains its input gates.
+
+Production-backend fixture tests use real local PTYs, without invoking an AI client.
+They cover unknown live prompts, genuine input, competing claims, stale ownership,
+uncertain delivery, disconnect during a write, journal/write faults, explicit time
+pausing, late completion after cancellation, process exit during inspection, and
+manual completion with failed cleanup. Pool tests retain an inspection session's
+slot while an independent producer finishes and its consumer remains blocked.
+Populated version-8 migration, rollback, older history and foreign keys are checked.
+These fixtures establish no real-client manual-input compatibility claim.
+
+
+## Inspection CLI, IPC and reports (Phase 4 step 6)
+
+`run start --spec PATH` retains pinned clients and version-3 capability routing.
+`run list` adds client profile/adapter labels and pending counts for recognized
+input, inspection and coordinator clarification. `run inspect RUN_ID` includes
+stored client identities/versions, declared capabilities, routing evidence,
+inspection reasons/claims/decisions/cursors, input-delivery states and limitations.
+Missing historical runtime versions remain null. Neither offline inspection nor
+saved replay discovers executables or migrates the database.
+
+`run attach RUN_ID` follows escaped output, with profile, adapter, version and
+run/task/attempt/session event scope. `--task KEY_OR_UUID` filters one task;
+`--after EVENT_ID` reconnects using globally ordered committed history.
+`--no-follow` replays saved evidence. Closing an observer detaches and leaves
+execution, pending requests and capacity reservations intact.
+
+Recognized client input still uses `--input --request REQUEST_ID`; responses are
+hidden and acknowledgement requires the adapter's matching client observation.
+Coordinator clarification acknowledgements mean context was saved for dispatch.
+Inspection actions use a distinct flag and must select an exact current request
+and the session evidence cursor the operator inspected:
+
+```sh
+ai-orchestrator run inspect RUN_ID
+ai-orchestrator run attach RUN_ID --request REQUEST_ID --evidence-cursor EVENT_ID --inspection-action wait
+ai-orchestrator run attach RUN_ID --request REQUEST_ID --evidence-cursor EVENT_ID --inspection-action continue
+ai-orchestrator run attach RUN_ID --request REQUEST_ID --evidence-cursor EVENT_ID --inspection-action input
+ai-orchestrator run attach RUN_ID --request REQUEST_ID --evidence-cursor EVENT_ID --inspection-action confirm_completion
+```
+
+These are controls for an adapter-verified manual mode. Current registered Codex
+exec and Claude print modes do not enable them. Unsupported/unknown live output
+retains an unavailable-inspection record and an interrupted result. Configuration
+cannot turn that record into a live terminal or enable continuation.
+
+`wait` records a confirmed wait; `continue` clears ambiguity without establishing
+completion. `input` claims the request before reading one bounded hidden line and
+uses adapter framing. Its reply says client consumption is **uncertain**; the
+once-only delivery journal prevents replay after disconnect or claim transfer.
+`confirm_completion` is a separate operation, conditional on verified mode support;
+it records intent and still requires stopped writers, successful exit, verified
+cleanup, artifacts, checks and review. Selectors and cursors are validated before
+sensitive input is read. No response content enters control events or delivery
+records. Client output can echo sensitive values; escaped replay does not redact it.
+
+IPC v1 recognized-input acknowledgement semantics remain unchanged. Inspection
+controls require IPC v2; older operations/unsupported versions receive fixed
+explicit errors. Connection EOF releases its claims, including resolved inspection
+claims, without cancelling work or transferring an in-flight write. Output and
+cancellation continue while an attachment waits for hidden input.
+
+`supervisor status` reports occupied sessions, counts of input/inspection waits,
+and cleanup holds. `run cancel` uses the existing fences for every owned worker,
+including claimed/waiting sessions. It cannot clear unresolved ownership or cleanup.
+New report JSON uses schema version 2 and includes bounded client/selection,
+session, inspection, delivery and cleanup evidence, with explicit omission counts.
+The database's report-reference envelope remains version 1; existing report files
+are preserved. History/IPC snapshots remain under 240 KiB before their envelope,
+and report files retain the existing 8 MiB limit.
+
+Deterministic subprocess tests use real local PTYs and Unix sockets with trusted
+fixture adapters. They cover distinct client labels, exact request routing,
+competing/stale claims, hidden input, uncertain delivery without replay,
+wait/completion decisions, ordered reconnect, offline reads, controlled-session
+cancellation and retained capacity. These tests establish no new real-client
+compatibility. Use the separate real-client procedures below to verify registered
+protocols, permissions, cleanup and manual control.
+
+## Mixed-client acceptance (Phase 4 step 7)
+
+`scripts.prepare_mixed_acceptance` prepares four private disposable cases without
+launching clients, inspecting an engine or reading credentials. Supply one TOML
+configuration with the `[[clients]]` entries from
+[`orchestrator-container.toml`](examples/orchestrator-container.toml) and
+[`claude-container.toml`](examples/claude-container.toml), one top-level `state_dir`,
+the same local engine/socket, and your existing separate client login volumes.
+Profile names may differ; pass `--codex NAME --claude NAME` to the preparer.
+Both profiles must pass their own registered host/image/version/policy gates.
+No installation, image pull, login or model task runs during preparation/discovery.
+
+See [the opt-in commands](docs/CLI_ACCEPTANCE.md#mixed-client-acceptance).
+The mixed driver reuses the production graph CLI driver and validation path. It
+adds actual mixed-container overlap observations and verifies stored routing,
+launched versions, producer/artifact/input bindings and workspace bases. Claude
+uses only its registered Read/Edit/Write mode; the fixture does not grant Bash
+to create an observation window. A client finishing before overlap or reconnect
+is observed makes the case inconclusive, never successful by inference.
+
+Each result keeps `phase4_complete: false`, including a passing individual case.
+Manual attachment is `blocked`: neither registered mode can demonstrate the real
+approval/wait/input gate. Forced Claude tool cleanup is a separate explicit
+diagnostic, never inferred from this file-only production graph. Deterministic
+inspection/unknown-prompt fixtures remain separately labelled in the backend,
+supervisor and CLI suites. They cannot replace missing real-input evidence.
+The new offline verifier reads retained evidence without loading configuration,
+discovering executables, migrating state or launching a supervisor. It writes a
+separate verification record and leaves original failures intact.
+
+Attachment displays each committed transcript span separately from its versioned
+event record; client JSON fragments are not acceptance replay cursors. The mixed
+verifier reads workspace bases from run-scoped database records, since CLI
+inspection deliberately omits that collection.
+
+## Supervised Claude mode
+
+The separate `claude-interactive` adapter uses the same production backend,
+supervisor, container gates and graph acceptance rules. Configure the
+[supervised profile](examples/claude-interactive-container.toml) with the existing
+Claude login volume. Pin a task to that profile and request `live_input = true`.
+Only new declared artifact creation and the mode's named terminal actions are
+supported; interactive usage is unknown and resume is disabled.
+
+`run inspect` exposes `manual_controls` with the current stage/actions and
+session cursor. `manual_control_observed` events describe an uncertain terminal
+view needing inspection, never completion or an automatic approval. Changed
+views replace the exact request, so stale claims/responses are rejected.
+Completion intent remains separate from input: inspect the idle turn, record
+`confirm_completion`, then send `exit` through the still-pending request. An
+append-only operator event retains the decision identity and evidence cursor.
+Final acceptance still requires clean exit, cleanup, artifacts and all checks.
+See [protocol details and CLI sequence](docs/CLAUDE_INTERACTIVE.md).
+
+To reproduce production manual acceptance, combine the existing Codex and Claude
+print profiles with the supervised profile in one private configuration:
+
+```sh
+python -m scripts.prepare_manual_acceptance --config /PRIVATE/mixed.toml \
+  --output-dir /private/tmp/ao-manual-new
+python -m scripts.run_manual_acceptance \
+  --case-dir /private/tmp/ao-manual-new/concurrent --run-real-clients
+python -m scripts.run_manual_acceptance \
+  --case-dir /private/tmp/ao-manual-new/cancellation --run-real-clients
+```
+
+The driver performs no automatic trust/write approval. It publishes the exact
+pending request in private `awaiting-operator.json`. After inspection, supply a
+mode-0600 `operator.json` in that case directory containing only `request` (the
+exact UUID) and `action` (`trust-workspace`, `approve-once`, `deny` or, for the idle
+turn, `confirm_completion`). The file is consumed once before delivery. Do not
+recreate it after an uncertain result. Informational theme/security screens do
+not grant tool permissions. The cancellation case sends no file approval.
+Use `--verify-only` instead of `--run-real-clients` for a saved-evidence audit
+without client/configuration discovery or service startup.
+
+Manual acceptance allows two hours for operator participation by default;
+`--operator-timeout-seconds` accepts 60–43200 seconds. The unrelated control
+outlives that bound. This wall-clock window does not widen task permissions,
+relax active execution limits or replay uncertain input. Quiet reconnect is
+handshaken with an explicit durable wait decision, with no client input. A file
+approval is presented only after independent progress during the wait is proven.

@@ -122,11 +122,14 @@ def _decode(kind: object, value: object) -> object:
         return kind(value)
     if kind in _VALUE_TYPES and isinstance(kind, type) and is_dataclass(kind):
         if (
-            kind is models.ClientProfile
+            kind is models.ContainerSettings
             and isinstance(value, dict)
-            and set(value) == {field.name for field in fields(kind)} - {"container"}
+            and set(value) == {field.name for field in fields(kind)} - {"credential_layout"}
         ):
-            value = {**value, "container": None}
+            value = {**value, "credential_layout": models.CredentialLayout.CODEX.value}
+        if kind is models.ClientProfile and isinstance(value, dict):
+            # Profiles predating container support or adapter selection are Codex.
+            value = {"container": None, "adapter_kind": "codex", **value}
         if (
             kind is models.Task
             and isinstance(value, dict)

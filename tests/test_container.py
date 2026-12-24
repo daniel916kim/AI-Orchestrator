@@ -14,14 +14,19 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from ai_orchestrator.adapters.base import Invocation
-from ai_orchestrator.adapters.codex_linux import validate_linux_profile
+from ai_orchestrator.adapters.codex_linux import VERIFIED_LINUX_IMAGES, validate_linux_profile
 from ai_orchestrator.adapters.codex_profile import (
     OBSERVED_CAPABILITIES,
     TESTED_VERSION,
     CodexRequirements,
 )
 from ai_orchestrator.config import AppConfig, ConfigurationError
-from ai_orchestrator.domain.models import ClientProfile, ContainerSettings, SandboxMode
+from ai_orchestrator.domain.models import (
+    ClientProfile,
+    ContainerSettings,
+    CredentialLayout,
+    SandboxMode,
+)
 from ai_orchestrator.storage import codec
 from ai_orchestrator.transport.container import ContainerError, ContainerScope
 from ai_orchestrator.transport.pty import PtyConfig, PtyTransport
@@ -56,6 +61,8 @@ class SimulatedScope(ContainerScope):
             return 0, json.dumps(
                 [{"Id": IMAGE, "Os": "linux", "Config": {"Volumes": None}}]
             ).encode()
+        if command == ("volume", "inspect"):
+            return 0, json.dumps([{"Driver": "local", "Options": None}]).encode()
         if command == ("container", "create"):
             self.exists = True
             workspace = next(
@@ -71,11 +78,21 @@ class SimulatedScope(ContainerScope):
                 "Config": {
                     "Labels": {"ai-orchestrator.owner": self.token},
                     "User": f"{os.getuid()}:{os.getgid()}",
+                    "Env": [arguments[i + 1] for i, arg in enumerate(arguments) if arg == "--env"],
+                    "WorkingDir": "/workspace",
+                    "Entrypoint": [self.guest_arguments[0]],
+                    "Cmd": list(self.guest_arguments[1:]),
                 },
                 "HostConfig": {
                     "Privileged": False,
                     "PidMode": "",
                     "CgroupnsMode": "private",
+                    "IpcMode": "private",
+                    "Tmpfs": {
+                        arguments[i + 1].partition(":")[0]: arguments[i + 1].partition(":")[2]
+                        for i, arg in enumerate(arguments)
+                        if arg == "--tmpfs"
+                    },
                     "ReadonlyRootfs": True,
                     "CapDrop": ["ALL"],
                     "Init": True,
@@ -83,6 +100,7 @@ class SimulatedScope(ContainerScope):
                     "SecurityOpt": ["no-new-privileges=true"],
                     "PidsLimit": 256,
                     "Memory": 2 * 1024**3,
+                    "NanoCpus": 2 * 10**9,
                     "NetworkMode": "bridge",
                 },
                 "Mounts": [
@@ -96,6 +114,17 @@ class SimulatedScope(ContainerScope):
                 ],
                 "State": {"Running": False, "ExitCode": 0},
             }
+            if self.settings.credential_volume:
+                mounts = self.item["Mounts"]
+                assert isinstance(mounts, list)
+                mounts.append(
+                    {
+                        "Type": "volume",
+                        "Name": self.settings.credential_volume,
+                        "Destination": self.settings.credential_layout.directory,
+                        "RW": True,
+                    }
+                )
             return (1 if self.fail_create else 0), CID.encode()
         if command == ("container", "inspect"):
             if self.foreign:
@@ -204,6 +233,95 @@ class ContainerTests(TestCase):
         mapping["clients"][0]["container"]["privileged"] = True  # type: ignore[index]
         with self.assertRaises(ConfigurationError):
             AppConfig.from_mapping(mapping, base_dir=self.root)
+
+    def test_claude_layout_is_explicit_and_legacy_records_keep_codex_layout(self) -> None:
+        scope = SimulatedScope(self.root / "claude")
+        scope.settings = replace(
+            scope.settings,
+            credential_volume="claude-login",
+            credential_layout=CredentialLayout.CLAUDE,
+        )
+        with patch("os.getuid", return_value=501):
+            scope.prepare(replace(self.invocation, executable=Path("/usr/local/bin/claude")))
+        create = next(call for call in scope.calls if call[:2] == ("container", "create"))
+        self.assertIn("CLAUDE_CONFIG_DIR=/home/agent/.claude", create)
+        self.assertNotIn("CODEX_HOME=/home/agent/.codex", create)
+        self.assertIn("type=volume,src=claude-login,dst=/home/agent/.claude", create)
+        self.assertTrue(scope.close())
+        profile = ClientProfile(
+            uuid4(),
+            "legacy",
+            Path(sys.executable),
+            (TESTED_VERSION,),
+            OBSERVED_CAPABILITIES,
+            SandboxMode.WORKSPACE_WRITE,
+            container=ContainerSettings(IMAGE, Path("/engine.sock")),
+        )
+        legacy = json.loads(codec.encode(profile))
+        del legacy["record"]["container"]["credential_layout"]
+        decoded = codec.decode(ClientProfile, json.dumps(legacy))
+        self.assertEqual(decoded, profile)
+        self.assertEqual(
+            codec.decode(ClientProfile, codec.encode(replace(profile, container=scope.settings))),
+            replace(profile, container=scope.settings),
+        )
+
+    def test_engine_cannot_change_environment_cpu_or_credential_mount(self) -> None:
+        class CorruptScope(SimulatedScope):
+            mode: str
+
+            def _run(self, *arguments: str, timeout: float = 10) -> tuple[int, bytes]:
+                result = super()._run(*arguments, timeout=timeout)
+                if arguments[:2] == ("container", "create"):
+                    config, host, mounts = (
+                        self.item[k] for k in ("Config", "HostConfig", "Mounts")
+                    )
+                    assert isinstance(config, dict) and isinstance(host, dict)
+                    assert isinstance(mounts, list)
+                    if self.mode == "environment":
+                        config["Env"] = ["CLAUDE_CONFIG_DIR=/different"]
+                    elif self.mode == "cpu":
+                        host["NanoCpus"] = 1
+                    elif self.mode == "tmpfs":
+                        host["Tmpfs"] = {}
+                    elif self.mode == "command":
+                        config["Cmd"] = ["different"]
+                    else:
+                        mounts[-1]["Destination"] = "/home/agent/.codex"
+                return result
+
+        for mode in ("environment", "cpu", "mount", "tmpfs", "command"):
+            scope = CorruptScope(self.root / mode)
+            scope.mode = mode
+            scope.settings = replace(
+                scope.settings,
+                credential_volume="claude-login",
+                credential_layout=CredentialLayout.CLAUDE,
+            )
+            with patch("os.getuid", return_value=501), self.assertRaises(ContainerError):
+                scope.prepare(self.invocation)
+            self.assertFalse(any(call[:2] == ("container", "start") for call in scope.calls))
+            self.assertTrue(scope.close())
+
+    def test_unknown_credential_layout_and_codex_layout_substitution_fail_closed(self) -> None:
+        with self.assertRaises(ValueError):
+            ContainerSettings(IMAGE, Path("/engine.sock"), credential_layout="other")  # type: ignore[arg-type]
+        profile = ClientProfile(
+            uuid4(),
+            "codex",
+            Path(sys.executable),
+            (TESTED_VERSION,),
+            OBSERVED_CAPABILITIES,
+            SandboxMode.WORKSPACE_WRITE,
+            container=ContainerSettings(
+                next(iter(VERIFIED_LINUX_IMAGES)),
+                Path("/engine.sock"),
+                nested_sandbox=True,
+                credential_layout=CredentialLayout.CLAUDE,
+            ),
+        )
+        with self.assertRaises(ConfigurationError):
+            validate_linux_profile(profile, CodexRequirements())
 
 
 @skipUnless(

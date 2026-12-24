@@ -2,6 +2,7 @@
 
 import asyncio
 import concurrent.futures
+import json
 import queue
 import threading
 import time
@@ -12,9 +13,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from ai_orchestrator.adapters.base import ClientAdapter, validate_adapter_observations
-from ai_orchestrator.adapters.codex import CodexAdapter
-from ai_orchestrator.adapters.codex_linux import LinuxCodexAdapter
+from ai_orchestrator.adapters.base import (
+    ClientAdapter,
+    ManualInputMode,
+    validate_adapter_observations,
+)
+from ai_orchestrator.adapters.registry import create_adapter
 from ai_orchestrator.config import ConfigurationError
 from ai_orchestrator.domain import validation as v
 from ai_orchestrator.domain.events import (
@@ -30,6 +34,7 @@ from ai_orchestrator.domain.events import (
     ExecutionTimingObserved,
     InputAcknowledged,
     InputRequested,
+    ManualControlObserved,
     Observation,
     OutputRecorded,
     Payload,
@@ -40,6 +45,7 @@ from ai_orchestrator.domain.models import (
     Attempt,
     AttemptRef,
     AttemptResult,
+    Capability,
     Failure,
     InputKind,
     InputRequest,
@@ -63,6 +69,7 @@ from ai_orchestrator.storage.repositories import Store
 from ai_orchestrator.transport.container import ContainerScope
 from ai_orchestrator.transport.pty import PtyConfig, PtyTransport
 
+from .inspection import Inspections
 from .submission import SpecificationError, TaskSpec
 from .workspaces import write_private_json
 
@@ -113,6 +120,16 @@ class _Input:
     deadline: float = 0
 
 
+@dataclass(slots=True)
+class _Inspect:
+    request_id: UUID
+    operator: UUID
+    cursor: int
+    action: str
+    future: concurrent.futures.Future[None]
+    response: UserInput | None = None
+
+
 class PtyExecutionHandle:
     """Replay committed events without allocating a per-subscriber output queue."""
 
@@ -129,7 +146,9 @@ class PtyExecutionHandle:
         self._reason = "Cancellation requested"
         self._cancel_ack: concurrent.futures.Future[None] = concurrent.futures.Future()
         self._result: concurrent.futures.Future[AttemptResult] = concurrent.futures.Future()
-        self._commands: queue.Queue[_Input] = queue.Queue(backend.options.command_capacity)
+        self._commands: queue.Queue[_Input | _Inspect] = queue.Queue(
+            backend.options.command_capacity
+        )
         self.cleanup_confirmed = False
         self._thread = threading.Thread(target=_Worker(self).run, name=f"pty-{self.session_id}")
 
@@ -187,11 +206,78 @@ class PtyExecutionHandle:
     async def claim_input(self, request_id: UUID, owner_id: UUID) -> InputRequest:
         self._check_loop()
         request = self.backend.store.inputs.get(request_id)
-        if request.owner != self.owner or self._done.is_set():
+        self.request.profile.capabilities.require(Capability.LIVE_INPUT)
+        if (
+            request.owner != self.owner
+            or self._done.is_set()
+            or self._sealed
+            or self._cancel.is_set()
+        ):
             raise ValueError("input request does not belong to this live attempt")
         claimed = self.backend.store.inputs.claim(request_id, owner_id, at=_now())
         self._notify()
         return claimed
+
+    async def claim_inspection(self, request_id: UUID, operator: UUID) -> None:
+        self._check_loop()
+        self.request.profile.capabilities.require(Capability.LIVE_INPUT)
+        with self._control_lock:
+            if self._sealed or self._cancel.is_set() or self._done.is_set():
+                raise BackendError("execution no longer accepts control")
+            Inspections(self.backend.store).claim(request_id, self.owner, self.session_id, operator)
+        self._notify()
+
+    async def release_inspection(self, request_id: UUID, operator: UUID) -> None:
+        self._check_loop()
+        inspections = Inspections(self.backend.store)
+        request = inspections.get(request_id)
+        if request.owner != self.owner or request.session_id != self.session_id:
+            raise ValueError("inspection belongs to another execution")
+        inspections.release(request_id, operator)
+        self._notify()
+
+    async def inspect(self, request_id: UUID, operator: UUID, *, cursor: int, action: str) -> None:
+        """Explicit decisions: continue observing, confirm a wait, or confirm completion.
+
+        Completion remains conditional on a clean exit, cleanup and independent checks.
+        """
+        if action not in {"continue", "wait", "confirm_completion"}:
+            raise ValueError("unsupported inspection action")
+        await self._inspection_command(
+            _Inspect(request_id, operator, cursor, action, concurrent.futures.Future())
+        )
+
+    async def submit_manual_input(self, response: UserInput, *, cursor: int) -> str:
+        """An accepted write is uncertain consumption; callers must never replay it."""
+        if response.owner != self.owner:
+            raise ValueError("manual input belongs to another execution")
+        try:
+            if len(response.content.encode("utf-8")) > 4096:
+                raise ValueError("manual input exceeds the bounded input size")
+        except UnicodeError:
+            raise ValueError("manual input must be valid UTF-8") from None
+        await self._inspection_command(
+            _Inspect(
+                response.request_id,
+                response.input_owner_id,
+                cursor,
+                "input",
+                concurrent.futures.Future(),
+                response,
+            )
+        )
+        return "uncertain"
+
+    async def _inspection_command(self, command: _Inspect) -> None:
+        self._check_loop()
+        with self._control_lock:
+            if self._sealed or self._cancel.is_set():
+                raise BackendError("execution no longer accepts control")
+            try:
+                self._commands.put_nowait(command)
+            except queue.Full:
+                raise BackendBusy("control command queue is full") from None
+        await asyncio.shield(asyncio.wrap_future(command.future))
 
     async def submit_input(self, response: UserInput) -> None:
         self._check_loop()
@@ -234,7 +320,7 @@ class PtyExecutionHandle:
         return await asyncio.shield(asyncio.wrap_future(self._result))
 
 
-def _codex_adapter(request: ExecutionRequest) -> ClientAdapter:
+def _registered_adapter(request: ExecutionRequest) -> ClientAdapter:
     metadata = request.workspace.path.parent / "metadata"
     if metadata.is_symlink() or (metadata / "spec.json").is_symlink():
         raise BackendError("prepared task metadata cannot use symlinks")
@@ -244,15 +330,19 @@ def _codex_adapter(request: ExecutionRequest) -> ClientAdapter:
         and specification.fingerprint() != request.task.specification_digest
     ):
         raise BackendError("prepared task specification changed after authorization")
+    profile_allowed = (
+        specification.client_profile == request.profile.name
+        if specification.client_profile
+        else not specification.client_candidates
+        or request.profile.name in specification.client_candidates
+    )
     if (
-        specification.client_profile != request.profile.name
+        not profile_allowed
         or specification.artifact_paths != request.task.criteria.artifact_paths
         or tuple(check.name for check in specification.checks) != request.task.criteria.check_names
     ):
         raise BackendError("prepared task specification does not match execution records")
-    if request.profile.container is not None:
-        return LinuxCodexAdapter(specification.requirements)
-    return CodexAdapter(specification.requirements)
+    return create_adapter(request.profile, specification.requirements)
 
 
 class PtyExecutionBackend:
@@ -268,7 +358,7 @@ class PtyExecutionBackend:
         store: Store,
         *,
         options: BackendOptions | None = None,
-        adapter_factory: Callable[[ExecutionRequest], ClientAdapter] = _codex_adapter,
+        adapter_factory: Callable[[ExecutionRequest], ClientAdapter] = _registered_adapter,
         boundary_factory: Callable[[ExecutionRequest, Store], ContainerScope] | None = None,
     ) -> None:
         self.store = store
@@ -355,6 +445,25 @@ class PtyExecutionBackend:
                     raise BackendError("launch requires a live coordinator reservation")
                 if request.session.id in self._handles:
                     raise BackendBusy("attempt already launched")
+            selection = self.store.db.connection.execute(
+                "SELECT evidence FROM client_selections WHERE task_id=?", (str(request.task.id),)
+            ).fetchone()
+            if graph and selection is None:
+                submission = self.store.db.connection.execute(
+                    "SELECT specification_version FROM run_submissions WHERE run_id=?",
+                    (str(request.task.run_id),),
+                ).fetchone()
+                if submission is not None and submission["specification_version"] == 3:
+                    raise BackendError("version-3 execution requires its durable client selection")
+            if selection is not None:
+                evidence = json.loads(selection["evidence"])
+                if (
+                    evidence["profile_id"] != str(request.profile.id)
+                    or evidence["selected_profile"] != request.profile.name
+                    or evidence["adapter_kind"] != request.profile.adapter_kind
+                    or evidence["tested_version"] != request.client_version
+                ):
+                    raise BackendError("execution differs from the admitted client selection")
             for repository, record in (
                 (self.store.tasks, request.task),
                 (self.store.attempts, request.attempt),
@@ -484,6 +593,10 @@ class _Worker:
         self.usage = Usage()
         self.failure: Failure | None = None
         self.inflight: _Input | None = None
+        self.manual_completion = False
+        self.manual_mode: ManualInputMode | None = None
+        self.manual_control: ManualControlObserved | None = None
+        self.finishing = False
         self.cleanup_owner = uuid4()
         self.output_offset = 0
         self.output_truncated = False
@@ -632,6 +745,7 @@ class _Worker:
             )
         self.adapter = self.handle.backend.adapter_factory(adapter_request)
         invocation = self.adapter.prepare(adapter_request)
+        self.manual_mode = invocation.manual_input
         self.prepared = True
         if (
             invocation.cwd.resolve() != self.request.workspace.path.resolve()
@@ -680,7 +794,28 @@ class _Worker:
                 "columns": invocation.size.columns,
                 "environment_overrides": dict(invocation.environment),
                 "requires_process_exit": invocation.requires_process_exit,
+                "manual_input_verified": self.manual_mode is not None,
+                "manual_completion_confirmation": bool(
+                    self.manual_mode and self.manual_mode.completion_confirmation
+                ),
             },
+        )
+        self._observe(
+            Diagnostic(
+                "client_identity",
+                json.dumps(
+                    {
+                        "profile": self.request.profile.name,
+                        "adapter": self.request.profile.adapter_kind,
+                        "version": self.request.client_version,
+                        "manual_input_verified": self.manual_mode is not None,
+                        "manual_completion_confirmation": bool(
+                            self.manual_mode and self.manual_mode.completion_confirmation
+                        ),
+                    },
+                    ensure_ascii=True,
+                ),
+            )
         )
         output = self.store.db.paths.directory("transcripts") / str(self.handle.session_id)
         config = PtyConfig.from_invocation(
@@ -706,7 +841,7 @@ class _Worker:
             self._io_deadline()
             self._commands()
             if self.inflight is not None and time.monotonic() >= self.inflight.deadline:
-                raise _Abort("input_delivery_uncertain")
+                self._uncertain_input()
             self.transport.deadline = self._io_deadline()
             self.transport.pump(self.options.poll_seconds)
             self._refresh_process()
@@ -715,7 +850,11 @@ class _Worker:
             if self.callback_error:
                 raise _Abort("adapter_error")
             self._apply()
-            if self.attempt.completion is CompletionState.AMBIGUOUS:
+            if (
+                self.attempt.completion is CompletionState.AMBIGUOUS
+                and self.attempt.state is not AttemptState.WAITING_FOR_INSPECTION
+                and not self.manual_completion
+            ):
                 raise _Abort("ambiguous_completion")
             self._output()
             if time.monotonic() - self.last_timing >= 30 and self.timing_events < 64:
@@ -781,6 +920,27 @@ class _Worker:
                     if self.terminal or self.task.state is TaskState.CANCELLED:
                         self._observe(Diagnostic("late_input_ignored", "Execution is terminating."))
                         continue
+                    if (
+                        not payload.confirmed
+                        or payload.kind is InputKind.UNKNOWN
+                        or self.request.profile.capabilities.live_input is not Support.SUPPORTED
+                    ):
+                        self.store.events.append(
+                            replace(
+                                observation,
+                                payload=Diagnostic(
+                                    "unrecognized_or_unsupported_input",
+                                    "Retained prompt needs inspection.",
+                                ),
+                            )
+                        )
+                        self._inspection("unrecognized_or_unsupported_input")
+                        continue
+                    if self.attempt.state is AttemptState.WAITING_FOR_INSPECTION:
+                        self._observe(
+                            Diagnostic("input_during_inspection", "Resolve inspection first.")
+                        )
+                        continue
                     request = InputRequest(
                         payload.request_id,
                         self.handle.owner,
@@ -805,7 +965,39 @@ class _Worker:
                     continue
                 else:
                     self.store.events.append(observation)
-                    if isinstance(payload, SubmissionObserved) and not self.terminal:
+                    if isinstance(payload, ManualControlObserved) and not self.terminal:
+                        if not self.manual_mode or not self.manual_mode.staged_completion:
+                            raise BackendError(
+                                "adapter supplied unsupported terminal control state"
+                            )
+                        if self.session.state is not ProcessState.RUNNING:
+                            continue  # Terminal teardown redraws cannot revive execution.
+                        if self.finishing and payload.stage == "unknown":
+                            continue
+                        preserved_intent = (
+                            self.manual_completion and payload.stage == "exit-confirm"
+                        )
+                        inspections = Inspections(self.store)
+                        old_inspection = inspections.current(self.session.id)
+                        if old_inspection is not None:
+                            inspections.resolve(
+                                old_inspection,
+                                "new_terminal_observation",
+                                inspections.cursor(self.session.id),
+                            )
+                        self.manual_control = payload
+                        if self.clock.waiting_request_id is not None:
+                            now = time.monotonic()
+                            self.clock = replace(
+                                self.clock,
+                                last_observed=now,
+                                active_since=now,
+                                waiting_request_id=None,
+                            )
+                            self._timing()
+                        self._inspection(f"terminal:{payload.stage}:{payload.fingerprint}")
+                        self.manual_completion = preserved_intent
+                    elif isinstance(payload, SubmissionObserved) and not self.terminal:
                         if payload.state is SubmissionState.NOT_SUBMITTED:
                             raise BackendError("client cannot undo the uncertain spawn boundary")
                         state = self.attempt.state
@@ -818,7 +1010,20 @@ class _Worker:
                             replace(self.attempt, state=state, submission=payload.state)
                         )
                     elif isinstance(payload, CompletionObserved) and not self.terminal:
-                        if self.attempt.completion is not CompletionState.AMBIGUOUS:
+                        if payload.state is CompletionState.AMBIGUOUS:
+                            self._update_attempt(replace(self.attempt, completion=payload.state))
+                            if not (
+                                self.manual_completion and self.session.state is ProcessState.EXITED
+                            ):
+                                self._inspection("ambiguous_completion")
+                        elif self.attempt.state is AttemptState.WAITING_FOR_INSPECTION:
+                            # New, verified protocol evidence may resolve uncertainty.
+                            if payload.state is CompletionState.CONFIRMED:
+                                self._resume_inspection("protocol_completion")
+                                self._update_attempt(
+                                    replace(self.attempt, completion=payload.state)
+                                )
+                        elif self.attempt.completion is not CompletionState.AMBIGUOUS:
                             self._update_attempt(replace(self.attempt, completion=payload.state))
                     elif isinstance(payload, ClientSessionObserved):
                         if self.session.client_session_id not in (None, payload.client_session_id):
@@ -830,13 +1035,18 @@ class _Worker:
                         self.usage = payload.usage
                     elif isinstance(payload, ClientFailureObserved):
                         self.failure = self.failure or payload.failure
+                        if self.manual_mode and self.manual_mode.staged_completion:
+                            raise _Abort("supervised_client_failure")
                     elif isinstance(payload, InputAcknowledged) and not self.terminal:
                         self._ack_input(payload)
             if isinstance(payload, InputRequested) and payload.confirmed:
                 self.clock = self.clock.pause_for_input(request, time.monotonic())
                 self._timing()
-            if isinstance(payload, InputAcknowledged) and not self.terminal:
-                assert self.inflight is not None
+            if (
+                isinstance(payload, InputAcknowledged)
+                and not self.terminal
+                and self.inflight is not None
+            ):
                 resolved = self.store.inputs.get(payload.request_id)
                 if self.clock.waiting_request_id is not None:
                     self.clock = self.clock.resume(resolved, time.monotonic())
@@ -847,8 +1057,21 @@ class _Worker:
 
     def _ack_input(self, payload: InputAcknowledged) -> None:
         if self.inflight is None or self.inflight.response.request_id != payload.request_id:
+            if self.store.db.connection.execute(
+                "SELECT 1 FROM input_deliveries WHERE request_id=? AND session_id=? "
+                "AND state='uncertain'",
+                (str(payload.request_id), str(self.session.id)),
+            ).fetchone():
+                self._observe(
+                    Diagnostic("late_input_acknowledgement", "Retained without resumption.")
+                )
+                return
             raise BackendError("unexpected client input acknowledgement")
         response = self.inflight.response
+        self.store.db.connection.execute(
+            "UPDATE input_deliveries SET state='acknowledged' WHERE request_id=?",
+            (str(response.request_id),),
+        )
         resolved = self.store.inputs.resolve(
             response.request_id, response.input_owner_id, InputStatus.RESPONDED, at=_now()
         )
@@ -857,13 +1080,31 @@ class _Worker:
 
     def _commands(self) -> None:
         assert self.adapter is not None and self.transport is not None
-        while not self.handle._commands.empty():
-            command = self.handle._commands.get_nowait()
+        for _ in range(self.options.command_capacity):
             try:
+                command = self.handle._commands.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(command, _Inspect):
+                self._inspect_command(command)
+                continue
+            try:
+                if self.handle._cancel.is_set() or self.terminal:
+                    raise ValueError("execution is terminating")
                 if self.inflight is not None:
                     raise ValueError("response is already in flight")
                 request = self.store.inputs.get(command.response.request_id)
                 command.response.validate_for(request, self.request.profile)
+                if (
+                    self.attempt.pending_input_id != request.id
+                    or self.session.state is not ProcessState.RUNNING
+                    or self.transport.returncode is not None
+                ):
+                    raise ValueError("input is no longer live")
+                if self.store.db.connection.execute(
+                    "SELECT 1 FROM input_deliveries WHERE request_id=?", (str(request.id),)
+                ).fetchone():
+                    raise ValueError("response delivery already attempted")
                 if not request.confirmed or request.kind is InputKind.UNKNOWN:
                     raise ValueError("unknown prompts cannot receive automatic responses")
                 data = self.adapter.encode_input(command.response)
@@ -873,6 +1114,22 @@ class _Worker:
                 command.future.set_exception(
                     ValueError("input response is stale, unsupported, or unowned")
                 )
+                continue
+            # Commit intent before crossing the irreversible PTY write boundary.
+            try:
+                with self.store.db.transaction():
+                    current = self.store.inputs.get(command.response.request_id)
+                    command.response.validate_for(current, self.request.profile)
+                    self.store.db.connection.execute(
+                        "INSERT INTO input_deliveries VALUES (?,?,?,'started')",
+                        (
+                            str(current.id),
+                            str(self.session.id),
+                            str(command.response.input_owner_id),
+                        ),
+                    )
+            except Exception:
+                command.future.set_exception(BackendError("delivery intent could not be committed"))
                 continue
             self.inflight = command
             command.deadline = time.monotonic() + self.options.input_ack_seconds
@@ -886,7 +1143,231 @@ class _Worker:
             try:
                 self.transport.send(data)
             except Exception:
-                raise _Abort("input_delivery_uncertain") from None
+                self._uncertain_input()
+
+    def _uncertain_input(self) -> None:
+        assert self.inflight is not None
+        command = self.inflight
+        self.store.db.connection.execute(
+            "UPDATE input_deliveries SET state='uncertain' WHERE request_id=?",
+            (str(command.response.request_id),),
+        )
+        command.future.set_exception(BackendError("input consumption is uncertain; never replay"))
+        self.inflight = None
+        if self.manual_mode is None:
+            raise _Abort("input_delivery_uncertain")
+        with self.store.db.transaction():
+            self._inspection("input_delivery_uncertain")
+
+    def _inspection(self, reason: str) -> None:
+        assert self.transport is not None
+        live = (
+            not self.terminal
+            and not self.handle._cancel.is_set()
+            and self.session.state is ProcessState.RUNNING
+            and self.transport.returncode is None
+            and not self.transport.closed
+            and self.manual_mode is not None
+            and self.request.profile.capabilities.live_input is Support.SUPPORTED
+        )
+        self.manual_completion = False
+        self._output(force=True)
+        inspections = Inspections(self.store)
+        inspections.open(self.handle.owner, self.session.id, reason, live=live)
+        if not live:
+            self.failure = self.failure or Failure(
+                "inspection_unsupported_or_not_live",
+                "Manual input is unsupported or ownership ended.",
+            )
+            self._update_attempt(replace(self.attempt, completion=CompletionState.AMBIGUOUS))
+            return
+        if self.attempt.state is AttemptState.WAITING_FOR_INSPECTION:
+            return
+        if self.attempt.pending_input_id is not None:
+            request = self.store.inputs.get(self.attempt.pending_input_id)
+            owner = request.input_owner_id or self.cleanup_owner
+            if request.input_owner_id is None:
+                self.store.inputs.claim(request.id, owner, at=_now())
+            self.store.inputs.resolve(request.id, owner, InputStatus.DECLINED, at=_now())
+        self._update_attempt(self.attempt.transition(AttemptState.WAITING_FOR_INSPECTION))
+        self.task = self.store.tasks.transition(
+            self.task, TaskState.WAITING_FOR_INSPECTION, at=_now()
+        )
+        # Ambiguity alone never pauses the active clock.
+        if self.clock.waiting_request_id is not None:
+            now = time.monotonic()
+            self.clock = replace(
+                self.clock, last_observed=now, active_since=now, waiting_request_id=None
+            )
+
+    def _resume_inspection(self, decision: str, cursor: int | None = None) -> None:
+        inspections = Inspections(self.store)
+        request = inspections.current(self.session.id)
+        if request is None:
+            raise ValueError("inspection no longer current")
+        inspections.resolve(
+            request, decision, cursor if cursor is not None else inspections.cursor(self.session.id)
+        )
+        self._update_attempt(self.attempt.transition(AttemptState.RUNNING))
+        self.task = self.store.tasks.transition(self.task, TaskState.RUNNING, at=_now())
+        if self.clock.waiting_request_id is not None:
+            now = time.monotonic()
+            self.clock = replace(
+                self.clock, last_observed=now, active_since=now, waiting_request_id=None
+            )
+        self._timing()
+
+    def _inspect_command(self, command: _Inspect) -> None:
+        assert self.transport is not None and self.adapter is not None
+        inspections = Inspections(self.store)
+        previous_clock = self.clock
+        previous_completion_intent = self.manual_completion
+        try:
+            if (
+                self.manual_mode is None
+                or self.transport.returncode is not None
+                or self.transport.closed
+                or self.handle._cancel.is_set()
+            ):
+                raise ValueError("manual control is unsupported or no longer live")
+            self.request.profile.capabilities.require(Capability.LIVE_INPUT)
+            with self.store.db.transaction():
+                request = inspections.active(command.request_id, self.handle.owner, self.session.id)
+                inspections.inspected(request, command.operator, command.cursor)
+                if self.manual_mode.staged_completion:
+                    latest = self.store.db.connection.execute(
+                        "SELECT coalesce(max(id),0) FROM events WHERE session_id=? "
+                        "AND kind='manual_control_observed'",
+                        (str(self.session.id),),
+                    ).fetchone()[0]
+                    if command.cursor < latest or self.manual_control is None:
+                        raise ValueError("terminal view changed after inspection")
+                if command.action == "input":
+                    assert command.response is not None
+                    if (
+                        self.manual_mode.staged_completion
+                        and command.response.content == "exit"
+                        and not self.manual_completion
+                    ):
+                        raise ValueError("confirm completion separately before requesting exit")
+                    data = self.adapter.encode_input(command.response)
+                    if not isinstance(data, bytes) or not 0 < len(data) <= 4096:
+                        raise ValueError("invalid bounded input framing")
+                    self.store.db.connection.execute(
+                        "INSERT INTO input_deliveries VALUES (?,?,?,'started')",
+                        (str(request.id), str(self.session.id), str(command.operator)),
+                    )
+                    self._observe(
+                        Diagnostic(
+                            "manual_delivery_started",
+                            "Consumption cannot be acknowledged; never replay.",
+                        )
+                    )
+                elif command.action == "wait":
+                    if self.manual_mode.staged_completion and not (
+                        self.manual_control and self.manual_control.actions
+                    ):
+                        raise ValueError("unknown terminal state cannot pause active execution")
+                    # Explicit inspection confirms a supported wait; silence cannot do this.
+                    if self.clock.active_since is not None:
+                        now = time.monotonic()
+                        self.clock = replace(
+                            self.clock,
+                            elapsed=self.clock.seconds(now),
+                            last_observed=now,
+                            active_since=None,
+                            waiting_request_id=request.id,
+                        )
+                    self.store.db.connection.execute(
+                        "UPDATE inspection_requests SET decision='wait',inspected_cursor=?, "
+                        "decision_owner_id=? WHERE id=?",
+                        (command.cursor, str(command.operator), str(request.id)),
+                    )
+                    inspections.event(request, "inspection_wait_confirmed", operator=True)
+                    self._timing()
+                else:
+                    if command.action == "confirm_completion":
+                        if not self.manual_mode.completion_confirmation:
+                            raise ValueError("manual completion is unsupported")
+                        if self.manual_mode.staged_completion:
+                            if (
+                                self.manual_control is None
+                                or self.manual_control.stage != "idle"
+                                or self.attempt.submission is not SubmissionState.SUBMITTED
+                                or self.failure is not None
+                            ):
+                                raise ValueError(
+                                    "completion intent requires an inspected idle turn"
+                                )
+                            self.store.db.connection.execute(
+                                "UPDATE inspection_requests SET decision='confirm_completion', "
+                                "inspected_cursor=?,decision_owner_id=? WHERE id=?",
+                                (command.cursor, str(command.operator), str(request.id)),
+                            )
+                            self.store.events.append(
+                                Observation(
+                                    EventScope.for_attempt(self.handle.owner, self.session.id),
+                                    Diagnostic(
+                                        "manual_completion_intent",
+                                        json.dumps(
+                                            {
+                                                "request_id": str(request.id),
+                                                "operator_id": str(command.operator),
+                                                "cursor": command.cursor,
+                                            }
+                                        ),
+                                    ),
+                                    _now(),
+                                    EventSource.OPERATOR,
+                                )
+                            )
+                            self.manual_completion = True
+                    if not (
+                        self.manual_mode.staged_completion
+                        and command.action == "confirm_completion"
+                    ):
+                        self._resume_inspection(command.action, command.cursor)
+                        self.manual_completion = command.action == "confirm_completion"
+                        # Continuing clears ambiguity, never establishes completion.
+                        self._update_attempt(
+                            replace(self.attempt, completion=CompletionState.NOT_OBSERVED)
+                        )
+            if command.action == "input":
+                if self.manual_mode.staged_completion and self.clock.waiting_request_id is not None:
+                    now = time.monotonic()
+                    self.clock = replace(
+                        self.clock, last_observed=now, active_since=now, waiting_request_id=None
+                    )
+                    self._timing()
+                if (
+                    self.manual_mode.staged_completion
+                    and command.response
+                    and command.response.content == "exit"
+                ):
+                    self.finishing = True
+                self.transport.deadline = self._io_deadline()
+                try:
+                    self.transport.send(data)
+                finally:
+                    self.store.db.connection.execute(
+                        "UPDATE input_deliveries SET state='uncertain' WHERE request_id=?",
+                        (str(command.request_id),),
+                    )
+                    self._observe(
+                        Diagnostic(
+                            "manual_delivery_uncertain",
+                            "Write attempted; client consumption is unknown.",
+                        )
+                    )
+            command.future.set_result(None)
+        except Exception:
+            command.future.set_exception(
+                BackendError("inspection action rejected or delivery uncertain")
+            )
+            self.clock = previous_clock
+            self.manual_completion = previous_completion_intent
+            self._reload()
+        self.handle._notify()
 
     def _cancel_acknowledged(self) -> None:
         if self.handle._cancel.is_set() and not self.handle._cancel_ack.done():
@@ -910,6 +1391,7 @@ class _Worker:
             )
         )
         with self.store.db.transaction():
+            Inspections(self.store).close(self.session.id)
             if self.attempt.pending_input_id is not None:
                 request = self.store.inputs.get(self.attempt.pending_input_id)
                 owner = request.input_owner_id
@@ -926,7 +1408,11 @@ class _Worker:
                 )
             )
             self.task = self.store.tasks.get(self.task.id)
-            if self.task.state in (TaskState.RUNNING, TaskState.WAITING_FOR_INPUT):
+            if self.task.state in (
+                TaskState.RUNNING,
+                TaskState.WAITING_FOR_INPUT,
+                TaskState.WAITING_FOR_INSPECTION,
+            ):
                 self.task = self.store.tasks.transition(
                     self.task, TaskState(target.value), at=_now()
                 )
@@ -1019,8 +1505,13 @@ class _Worker:
                 "Cancellation requested; partial effects may remain.",
                 self.spawn_attempted,
             )
-        if self.inflight is not None and self.failure is None:
-            self.failure = Failure(
+        if self.inflight is not None:
+            self.store.db.connection.execute(
+                "UPDATE input_deliveries SET state='uncertain' WHERE request_id=? "
+                "AND state='started'",
+                (str(self.inflight.response.request_id),),
+            )
+            self.failure = self.failure or Failure(
                 "input_delivery_uncertain", "Client did not confirm response delivery."
             )
         transport = self.transport
@@ -1054,6 +1545,18 @@ class _Worker:
                 "cleanup_uncertain",
                 "Owned tool cleanup is unverified; replacement execution is blocked.",
             )
+        if (
+            self.manual_completion
+            and cleanup.confirmed
+            and self.failure is None
+            and self.session.state is ProcessState.EXITED
+            and self.session.exit_code == 0
+        ):
+            if self.manual_mode and self.manual_mode.staged_completion:
+                request = Inspections(self.store).current(self.session.id)
+                if request is not None:
+                    self._resume_inspection("confirm_completion")
+            self._update_attempt(replace(self.attempt, completion=CompletionState.CONFIRMED))
         if self.failure is None and (
             self.attempt.submission is not SubmissionState.SUBMITTED
             or self.attempt.completion is not CompletionState.CONFIRMED
@@ -1065,6 +1568,8 @@ class _Worker:
                 "Execution ended without sufficient completion/process evidence.",
                 self.spawn_attempted,
             )
+        if self.attempt.state is AttemptState.WAITING_FOR_INSPECTION and self.failure is None:
+            self.failure = Failure("inspection_unresolved", "Client exited during inspection.")
         self._terminate()
         self._output(force=True)
         self.clock = self.clock.stop(time.monotonic())

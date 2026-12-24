@@ -229,6 +229,19 @@ class ValidationTests(ValidationFixture):
         with Database(self.db.state_dir) as reopened:
             self.assertEqual(Store(reopened).attempts.get(owner.attempt_id).result, report.result)
 
+    async def test_claude_transcript_result_does_not_require_codex_final_file(self) -> None:
+        # The injected fixture supplies lifecycle evidence; real parsing is tested
+        # through the default registry separately in test_backend.
+        self.profile = replace(self.profile, id=uuid4(), adapter_kind="claude")
+        self.store.profiles.add(self.profile)
+        owner, workspace, _ = await self.execute()
+        (workspace.path / FINAL_MESSAGE).unlink()
+        report = await ResultValidator(self.store, runner=StubChecks()).validate(owner)
+        self.assertTrue(report.accepted)
+        saved = json.loads(report.report_path.read_text())
+        self.assertIsNone(saved["final_message"])
+        self.assertEqual(saved["final_message_source"], "client_transcript")
+
     async def test_success_is_idempotent_without_repeating_checks(self) -> None:
         owner, _, _ = await self.execute()
         runner = StubChecks()

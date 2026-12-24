@@ -433,11 +433,16 @@ class Coordinator:
                     "SELECT cancelled FROM coordinators WHERE run_id=?", (str(self.run_id),)
                 ).fetchone()[0]
             )
-            if cancelled and task.state in (TaskState.RUNNING, TaskState.WAITING_FOR_INPUT):
+            if cancelled and task.state in (
+                TaskState.RUNNING,
+                TaskState.WAITING_FOR_INPUT,
+                TaskState.WAITING_FOR_INSPECTION,
+            ):
                 failure = "cancelled"
             if failure is not None and task.state in (
                 TaskState.RUNNING,
                 TaskState.WAITING_FOR_INPUT,
+                TaskState.WAITING_FOR_INSPECTION,
             ):
                 self.store.tasks.transition(task, TaskState(failure), at=at)
             self.db.connection.execute(
@@ -543,6 +548,7 @@ class Coordinator:
                     TaskState.BLOCKED,
                     TaskState.RUNNING,
                     TaskState.WAITING_FOR_INPUT,
+                    TaskState.WAITING_FOR_INSPECTION,
                 ):
                     self.store.tasks.transition(item.task, TaskState.CANCELLED, at=at)
             self.db.connection.execute(

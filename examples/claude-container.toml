@@ -1,0 +1,29 @@
+# Phase 4 Claude production profile. Replace the socket/volume for your deliberate login;
+# changing the image/version requires new evidence and source registration.
+state_dir = ".ai-orchestrator"
+
+[[clients]]
+adapter_kind = "claude"
+id = "10000000-0000-4000-8000-000000000003"
+name = "claude-linux"
+executable = "docker"
+tested_versions = ["2.1.319 (Claude Code)"]
+sandbox = "workspace-write"
+approval_policy = "on-request"
+arguments = []
+
+[clients.capabilities]
+completion = "supported"
+usage = "supported"
+live_input = "unsupported"
+resume = "unsupported"
+forced_cleanup = "unknown"
+
+[clients.container]
+image = "sha256:5de777b78d8de0635821bd838fdb5163a5b737ec8423a99f0030de5ea94e3c53"
+socket = "~/.docker/run/docker.sock"
+client_executable = "/usr/local/bin/claude"
+python_executable = "/usr/local/bin/python3"
+credential_volume = "YOUR_CLAUDE_LOGIN_VOLUME"
+credential_layout = "claude"
+nested_sandbox = false

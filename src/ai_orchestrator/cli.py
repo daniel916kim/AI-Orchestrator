@@ -77,7 +77,7 @@ def _parser() -> argparse.ArgumentParser:
     attachment.add_argument("--after", type=_cursor, default=0, help="Replay events after this ID")
     attachment.add_argument("--task", help="Show one task by exact key or canonical UUID")
     attachment.add_argument(
-        "--request", type=_uuid, help="Answer this exact request; requires --input"
+        "--request", type=_uuid, help="Select an exact request for --input or --inspection-action"
     )
     attachment.add_argument(
         "--no-follow", action="store_true", help="Replay saved history and exit"
@@ -87,6 +87,12 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Claim confirmed supported input; read hidden responses from stdin",
     )
+    attachment.add_argument(
+        "--inspection-action",
+        choices=("wait", "continue", "input", "confirm_completion"),
+        help="Act on an exact inspection request; requires --request and --evidence-cursor",
+    )
+    attachment.add_argument("--evidence-cursor", type=_cursor, help="Inspected session event ID")
     cancel = commands.add_parser("cancel", help="Request cancellation; cleanup is separate")
     cancel.add_argument("run_id", type=_uuid)
     for command in (start, listing, inspect, attachment, cancel):
@@ -113,6 +119,8 @@ def _result(response: dict[str, object]) -> object:
             "request_id_conflict",
             "cleanup_unresolved",
             "storage_unavailable",
+            "unsupported_operation",
+            "unsupported_version",
         }
         raise Rejected(str(code) if code in known else "request_rejected")
     if "result" not in response:
@@ -200,7 +208,7 @@ async def _execute(args: argparse.Namespace, config: AppConfig, config_path: Pat
                     stream_client = await _existing(config, config_path)
                 except (FileNotFoundError, ConnectionRefusedError):
                     pass  # Completed history remains replayable without a service.
-            if args.input:
+            if args.input or args.inspection_action:
                 if stream_client is None:
                     raise ConnectionError("input requires a running supervisor")
                 control = await _existing(config, config_path)
@@ -214,6 +222,8 @@ async def _execute(args: argparse.Namespace, config: AppConfig, config_path: Pat
                 control=control,
                 task_selector=args.task,
                 request_id=args.request,
+                inspection_action=args.inspection_action,
+                evidence_cursor=args.evidence_cursor,
             )
         finally:
             for connection in (stream_client, control):
@@ -273,8 +283,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.group == "run" and args.command == "attach" and args.input and args.no_follow:
         parser.error("--input requires follow mode")
-    if args.group == "run" and args.command == "attach" and args.request and not args.input:
-        parser.error("--request requires --input")
+    if (
+        args.group == "run"
+        and args.command == "attach"
+        and args.request
+        and not (args.input or args.inspection_action)
+    ):
+        parser.error("--request requires --input or --inspection-action")
+    if args.group == "run" and args.command == "attach":
+        if args.inspection_action and (
+            args.input or args.no_follow or args.request is None or args.evidence_cursor is None
+        ):
+            parser.error("--inspection-action requires follow, --request, --evidence-cursor")
+        if args.evidence_cursor is not None and not args.inspection_action:
+            parser.error("--evidence-cursor requires --inspection-action")
     config_path: Path | None = getattr(args, "config", None)
     try:
         try:

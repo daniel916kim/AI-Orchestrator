@@ -31,6 +31,18 @@ class ConfigTests(unittest.TestCase):
         binary.chmod(0o700)
         return binary
 
+    def test_explicit_adapter_kind_is_independent_of_profile_label(self) -> None:
+        binary = self.executable()
+        for kind in ("codex", "claude"):
+            client = {**self.client, "adapter_kind": kind}
+            config = AppConfig.from_mapping({"clients": [client]}, base_dir=self.root)
+            profile = config.select_client("fixture", search_path=str(binary.parent))
+            self.assertEqual(profile.adapter_kind, kind)
+        with self.assertRaises(ConfigurationError):
+            AppConfig.from_mapping(
+                {"clients": [{**self.client, "adapter_kind": "unknown"}]}, base_dir=self.root
+            )
+
     def test_defaults_do_not_read_user_configuration(self) -> None:
         with patch.object(Path, "open", side_effect=AssertionError("unexpected read")):
             config = load_config(base_dir=self.root)

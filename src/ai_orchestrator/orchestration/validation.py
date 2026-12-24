@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from ai_orchestrator.adapters.registry import registration
 from ai_orchestrator.domain import validation as v
 from ai_orchestrator.domain.events import (
     CheckObserved,
@@ -44,7 +45,7 @@ from ai_orchestrator.storage.repositories import Store
 from .artifacts import FileEvidence, verify_file
 from .checks import CheckExecution, CheckRunner, MacReadOnlyChecks
 from .review import capture_changes
-from .submission import FINAL_MESSAGE, TaskSpec
+from .submission import TaskSpec
 from .workspaces import write_private_json
 
 
@@ -323,9 +324,12 @@ class ResultValidator:
                     }
                 )
             final: FileEvidence | None = None
-            if eligible and failure is None:
+            final_filename = registration(
+                store.profiles.get(attempt.profile_id)
+            ).final_message_filename
+            if eligible and failure is None and final_filename is not None:
                 try:
-                    final = verify_file(root, FINAL_MESSAGE, None, cancel, deadline, 1024 * 1024)
+                    final = verify_file(root, final_filename, None, cancel, deadline, 1024 * 1024)
                 except (OSError, ValueError, TimeoutError):
                     failure = Failure(
                         "final_message_invalid",
@@ -439,9 +443,10 @@ class ResultValidator:
                             False,
                         )
             if final is not None:
+                assert final_filename is not None
                 try:
                     if (
-                        verify_file(root, FINAL_MESSAGE, None, cancel, deadline, 1024 * 1024)
+                        verify_file(root, final_filename, None, cancel, deadline, 1024 * 1024)
                         != final
                     ):
                         raise ValueError("final message changed")
@@ -526,6 +531,7 @@ class ResultValidator:
                     "checks": check_rows,
                     "check_runner": type(runner).__name__,
                     "final_message": asdict(final) if final else None,
+                    "final_message_source": "file" if final_filename else "client_transcript",
                     "usage": asdict(original.usage),
                     "failure": asdict(failure) if failure else None,
                     "review": review,

@@ -6,10 +6,10 @@ not rely on capability/version declarations supplied by configuration alone.
 
 import platform
 import subprocess
-from dataclasses import dataclass
 from pathlib import Path
 
 from ai_orchestrator.adapters.base import Invocation
+from ai_orchestrator.adapters.requirements import TaskRequirements
 from ai_orchestrator.config import ConfigurationError
 from ai_orchestrator.domain import validation as v
 from ai_orchestrator.domain.models import (
@@ -34,24 +34,9 @@ OBSERVED_CAPABILITIES = Capabilities(
 )
 
 
-@dataclass(frozen=True, slots=True)
-class CodexRequirements:
-    """Requested guarantees; tool execution requires cleanup unless explicitly bounded.
-
-    Disabling forced_cleanup does not establish cleanup support or permission to
-    run arbitrary tools. It is reserved for explicitly bounded configurations.
-    """
-
-    needs_write: bool = False
-    live_input: bool = False
-    resume: bool = False
-    forced_cleanup: bool = True
-    repository_only_reads: bool = False
-    deny_network: bool = False
-
-    def __post_init__(self) -> None:
-        for name in self.__dataclass_fields__:
-            v.boolean(getattr(self, name), name)
+# Compatibility alias for existing callers.
+CodexRequirements = TaskRequirements
+_DEFAULT_REQUIREMENTS = TaskRequirements()
 
 
 def validate_profile(profile: ClientProfile, requirements: CodexRequirements) -> None:
@@ -115,7 +100,7 @@ def verify_version(profile: ClientProfile) -> str:
 def prepare_invocation(
     profile: ClientProfile,
     *,
-    requirements: CodexRequirements = CodexRequirements(),
+    requirements: CodexRequirements = _DEFAULT_REQUIREMENTS,
     prompt: str,
     cwd: Path,
     final_message: Path,

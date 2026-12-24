@@ -87,6 +87,47 @@ class GraphTests(unittest.TestCase):
             request_id=identity or uuid4(),
         )
 
+    def test_explicit_mixed_profiles_use_registry_preflight(self) -> None:
+        from ai_orchestrator.adapters.claude_profile import (
+            OBSERVED_CAPABILITIES as CLAUDE_CAPABILITIES,
+        )
+        from ai_orchestrator.adapters.claude_profile import TESTED_VERSION as CLAUDE_VERSION
+        from ai_orchestrator.domain.models import ContainerSettings, CredentialLayout
+
+        claude = replace(
+            self.config.clients[0],
+            id=uuid4(),
+            name="second-client",
+            adapter_kind="claude",
+            tested_versions=(CLAUDE_VERSION,),
+            capabilities=CLAUDE_CAPABILITIES,
+            container=ContainerSettings(
+                "sha256:5de777b78d8de0635821bd838fdb5163a5b737ec8423a99f0030de5ea94e3c53",
+                self.root / "engine.sock",
+                "/usr/local/bin/claude",
+                "fixture-login",
+                credential_layout=CredentialLayout.CLAUDE,
+            ),
+        )
+        self.config = replace(self.config, clients=(*self.config.clients, claude))
+        mapping = self.mapping()
+        mapping["tasks"][0]["client_profile"] = claude.name
+        with (
+            patch("platform.system", return_value="Darwin"),
+            patch("platform.machine", return_value="arm64"),
+            patch("platform.mac_ver", return_value=("26.3", (), "")),
+        ):
+            admitted = self.admit(self.parse(mapping))
+        self.assertEqual(len(admitted.tasks), 2)
+        profile = self.store.profiles.get(claude.id)
+        self.assertEqual(profile.adapter_kind, "claude")
+        self.assertEqual(
+            self.db.connection.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 0
+        )
+        self.assertEqual(
+            self.db.connection.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0], 0
+        )
+
     def assert_empty(self) -> None:
         for table in (
             "runs",
@@ -143,7 +184,7 @@ class GraphTests(unittest.TestCase):
             cases.append(self.mapping() | {"tasks": task_value})
         for field, value in (
             ("schema_version", True),
-            ("schema_version", 3),
+            ("schema_version", 4),
             ("goal", ""),
             ("unknown", True),
             ("limits", {"max_sessions": None}),
@@ -370,6 +411,8 @@ class GraphTests(unittest.TestCase):
             "DROP TABLE coordinator_work; DROP TABLE dispatch_reservations; "
             "DROP TABLE task_gates; DROP TABLE coordinators; "
             "DROP TABLE submitted_tasks; DROP TABLE run_submissions; "
+            "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
+            "DROP TABLE client_selections; "
             "DELETE FROM schema_migrations WHERE version>=3; PRAGMA user_version=2;"
         )
         with Database(self.config.state_dir, read_only=True) as database:
@@ -394,6 +437,8 @@ class GraphTests(unittest.TestCase):
             "DROP TABLE coordinator_work; DROP TABLE dispatch_reservations; "
             "DROP TABLE task_gates; DROP TABLE coordinators; "
             "DROP TABLE submitted_tasks; DROP TABLE run_submissions; "
+            "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
+            "DROP TABLE client_selections; "
             "DELETE FROM schema_migrations WHERE version>=3; PRAGMA user_version=2;"
         )
         resource = files("ai_orchestrator.storage").joinpath("migrations/003_graph_admission.sql")

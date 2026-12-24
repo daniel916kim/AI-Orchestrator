@@ -1,19 +1,31 @@
-# Production CLI acceptance (Phases 2 and 3)
+# Production CLI acceptance
 
-Phase 2 real acceptance passed on 2026-12-20 for the registered Linux Codex
-container image on the tested macOS host. The results below cover the production
-CLI, real coding/check/review, live detach/reconnect, graceful cancellation, and
-forced-client-death cleanup. Native macOS Codex tool cleanup remains UNKNOWN;
-the default cleanup requirement stays enabled and the native gate stays blocked.
+This runbook covers opt-in acceptance through the production CLI, supervisor,
+client adapters, PTY transport, artifact handoffs, integration and independent
+checks. Phase 4 is complete for the registered macOS 26.3 arm64/container
+configurations. Recovery and broader platform support remain future work.
 
-The exact image/version and enforced process boundary are documented in
-[process containment](PROCESS_CONTAINMENT.md). The original
-[native compatibility observations](CODEX_COMPATIBILITY.md) remain historical
-native evidence, not Linux capability declarations. The fixture preparer below
-still prepares the native profile and can audit that profile's unchanged rejection.
-It does not automatically submit real tasks or certify container acceptance.
+See [process containment](PROCESS_CONTAINMENT.md) and the
+[Codex](CODEX_COMPATIBILITY.md), [Claude print](CLAUDE_COMPATIBILITY.md) and
+[supervised Claude](CLAUDE_INTERACTIVE.md) references for exact compatibility gates.
+Codex exec and Claude print do not support live input or resume. Native tool
+cleanup remains unverified and blocked by the default cleanup requirement.
 
-## Prepare disposable fixtures and audit the block
+## Evidence storage
+
+Keep raw transcripts, databases, result files, dated run narratives and session
+summaries outside Git. The ignored `.ai-orchestrator/compatibility/` directory is
+available for local evidence; use short private temporary paths when Unix socket
+length limits require them. These files may contain account details or secrets.
+Sanitized protocol fixtures and reusable procedures belong in Git.
+
+Each case must retain exact runtime identity, invocation, source-preservation
+baseline, event cursors, cleanup evidence, artifact/check reports and original
+results. Preserve failed or inconclusive attempts. Offline verification writes a
+separate receipt and must not replace the original result. One passing case does
+not certify the entire acceptance set.
+
+## Native-profile rejection audit
 
 From the repository root, using the activated development environment:
 
@@ -39,8 +51,8 @@ approval policy, lowers requirements, retries a submission, or signals saved PID
 Omit the option to prepare fixtures without starting a supervisor.
 
 Exit 2 means the real acceptance prerequisites are blocked; 1 means preparation or
-the negative audit failed. Exit 0 would mean ready for manual acceptance, **not**
-Phase 2 passed. Every preparation report sets `phase2_complete` and
+the negative audit failed. Exit 0 means preparation succeeded, **not** real
+acceptance passed. Every preparation report sets `phase2_complete` and
 `real_acceptance_run` to false and records real cases as `not_run`.
 
 | Retained file | Purpose |
@@ -57,221 +69,7 @@ baseline. Compare its entire result after the real cases, including staged and
 working diffs, HEAD/branch, and file contents. A retained CLI request UUID is the
 only submission identity to retry after a lost reply.
 
-## Prerequisites for real runs
-
-Keep real tasks a deliberate manual action using existing Codex authentication.
-Before running the following procedure, establish tool ownership/containment that
-covers out-of-group sessions and survives forced client death. Verify that its
-lifetime is independent of the PTY leader, that shutdown removes owned tools, and
-that an unrelated control process remains untouched. Changes to the capability
-matrix require reviewed real evidence and corresponding production enforcement.
-Do not merely change UNKNOWN to SUPPORTED. The container boundary now supports controlled forced-death cleanup tests.
-The registered Linux image/profile and real forced-death results are recorded
-below; the native PTY path remains blocked.
-
-Use the exact evidence-backed client/host, workspace-write and on-request policy,
-24×80 PTY, and TERM=dumb. Live input, implicit continuation, repository-only reads,
-and tool network-denial claims stay disabled. The supported project checker is the
-separately verified read-only/no-fork macOS runner; unavailable native isolation
-must fail closed. A repository and a prompt are not isolation mechanisms.
-
-Use separate fresh state for coding and cancellation, and retain raw captures
-outside Git. Do not reuse an interrupted/uncertain attempt or adopt saved PIDs.
-A supervisor that refuses shutdown because cleanup is unknown is a blocked result,
-not permission to kill recorded processes or launch a replacement.
-
-## Real coding and live detach/reconnect
-
-After those prerequisites have been resolved, prepare fresh evidence again,
-without the negative-audit option. In a shell with `umask 077`, select the generated
-configuration and submit only through the production CLI:
-
-```sh
-umask 077
-python -m ai_orchestrator --config /private/tmp/my-phase2-acceptance/config.toml \
-  run start --spec /private/tmp/my-phase2-acceptance/coding-task.json
-```
-
-Capture stdout (run UUID) and stderr (start-request UUID). Admission is not success.
-Do not resubmit under a different request ID after a timeout or lost reply.
-
-1. Inspect the run and capture supervisor status. The first tool records `tool.json`
-   in the attempt workspace and runs for twenty seconds so live observation can be
-   established. Read workspace/session IDs from inspection and private metadata.
-   Record the durable client-session observation, attempt/session IDs, and actual
-   process state. If the task finishes before a live checkpoint, mark this case
-   inconclusive; completed-history replay alone is not live detach evidence.
-2. Attach in another terminal with `run attach RUN_ID` using the same config.
-   While execution is observably live, record the last displayed durable event ID,
-   then close the submitting CLI and detach the attachment with Ctrl-C. Do not use
-   `run cancel`. The submitting CLI normally exits immediately after admission.
-3. Launch new CLI processes for `supervisor status`, `run inspect RUN_ID`, and
-   `run attach RUN_ID --after EVENT_ID`. Retain their outputs. Require the same
-   supervisor instance, run, attempt, PTY session, and client-session ID, with
-   strictly increasing replay IDs and subsequent live progress. Final IDs matching
-   without a live checkpoint do not prove session continuity.
-4. Follow to completion. Require run/task/attempt success, client exit 0, validated
-   completion, independently verified artifacts, the declared check PASSED with
-   its actual expected exit code, and confirmed cleanup. Preserve the validation
-   report, binary patch, untracked inventory, final-message file, and raw/display
-   transcripts. Neither agent prose nor a completion marker is acceptance.
-5. Compare `calculator.py` and `result.txt` in the owned workspace to the declared
-   exact contents. Compare the source snapshot to `source-before.json`; staged,
-   unstaged, and untracked changes must survive. Review the patch against the
-   recorded base; do not commit, merge, push, or deploy worker edits.
-
-The engine records exact prepared executable/argv/cwd, dimensions, explicit
-environment overrides, version/profile binding, and ownership IDs at
-`state/invocations/SESSION_ID.json`. This is a **prepared-before-spawn** record;
-correlate it with durable process-start/submission/client-session observations to
-prove a launch. It is not a copy of the inherited environment or credentials, and
-it never records later operator responses. Older attempts may lack this file;
-missing launch evidence cannot be invented retrospectively.
-
-## Separate real cancellation and forced-death cases
-
-Use a fresh state directory override with the same config and cancellation spec.
-Capture run/attempt/client-session and supervisor identity before cancelling. Wait
-until the current attempt's `tool.json` contains the fixture token and the tool
-is observably active. Record PID/group/session identities and compare the tool's
-group/session with the PTY anchor; if no out-of-group tool is observed, that part
-of the test is inconclusive. Do not infer the launch state from a stale file.
-
-Request `run cancel RUN_ID` while the tool is active. An acknowledgement is not
-cleanup. Capture subsequent lifecycle/cleanup events and inspect the final result.
-Require cancellation/interruption with no late success, closed descriptors, reaped
-client/anchor, and verified absence of every owned tool. Retain partial artifacts
-and uncertainty. If disappearance is observed only after the tool's twenty-second
-self-expiry, it does not prove cancellation removed it. Saved PID existence checks
-are passive observations; PID reuse makes a present PID uncertain, not a target
-for signalling.
-
-A separate forced-client-death run must use the new ownership/containment mechanism
-and an unrelated-process control. The current CLI has no safe force-kill command
-for escaped tools. Do not substitute `kill` on an inspected PID or the existing
-spike's graceful cancellation. Record how the owned client was forcibly terminated,
-why signalling authority was valid, how escaped tools were removed, and that the
-control process remained alive. For the selected container path, use the scope's full container identity and
-ownership checks; never use a saved PID. Controlled fixture proof is implemented,
-and the real Linux Codex result is recorded below. The deliberate fault injection
-verified the live engine, full container ID, owner label, image and workspace,
-then opened a process handle inside that exact private PID namespace. It did not
-adopt the recorded scope for cleanup; the live production backend retained that
-authority throughout.
-
-## Acceptance evidence to retain
-
-Retain exact version, host, policy, prepared invocation and observed launch, base
-revision, before/detached/reconnected checkpoints, ordered events, artifact/check
-reports, diffs, source preservation, cancellation timing, and process/descriptor
-cleanup evidence. Record failed, blocked, and inconclusive cases explicitly. A
-changed binary/host requires new compatibility evidence.
-
-Phase 2 closes only after real coding/checks, live detach/reconnect, graceful
-cancellation, and out-of-group forced-death cleanup all pass. Until then, keep the
-phase incomplete and defer Phase 3 concurrency/integration. Automated fake-client
-and native checker success verifies implementation paths, not these real gates.
-
-## Verified production CLI results, 2026-12-20
-
-Private evidence is retained at `/private/tmp/ao-cli-20261220/` until OS cleanup.
-`acceptance-summary.json` closes the overall checklist; `evidence-sha256.json`
-records hashes of the retained specifications, results, transcripts and reviews.
-Each case used a fresh source repository, state directory and request UUID.
-`production-config.toml` and `production-task.json` are the actual accepted Linux
-configuration/specification; the original native preparer's `preflight.json` and
-`config.toml` remain historical preparation records and were not used to launch
-these runs. The private `run_case.py`, `force_owned_client.py` and source fixtures
-retain the exact operator procedure. Raw transcripts and credentials are not
-committed to this repository.
-
-| Case | Evidence directory | Durable run ID | Result |
-|---|---|---|---|
-| Coding, independent check and review | `coding5/` | `78b77769-123e-4c9c-91b6-2beb3c614207` | Succeeded, guest exit 0 |
-| Live detach/reconnect | `coding5/` | Same coding run | Same live supervisor/attempt/PTY/client; ordered replay |
-| Graceful cancellation | `graceful/` | `7cbaa620-582b-464e-bbd5-865854368d69` | Cancelled, cleanup confirmed |
-| Forced Codex death | `forced/` | `fecac40d-0735-45d3-9ecc-4b99522db1b3` | Interrupted, guest exit 137, cleanup confirmed |
-
-All used `codex-cli 0.179.0-alpha.5.1` in image
-`sha256:7f96df7a00fe7258f919fe345cf880fc52160271ebf0d8c69e9923b56482184f`,
-macOS 26.3 arm64, Python 3.12.13, Docker Desktop's Linux 29.9.2 engine with
-cgroup v2, and the fixed 24×80/TERM=dumb/on-request/workspace-write invocation.
-No required cleanup capability or sandbox policy was weakened.
-
-Coding verified the exact two-line addition fix and nine-byte `42\ncafé\n`
-result independently. The read-only native `addition-and-result` check returned
-its expected exit 0. The accepted validation report retains the binary tracked
-patch, hashed untracked inventory, final message, usage and cleanup proof. Review
-confirmed only the requested tracked addition change. Native source branch,
-HEAD, staged/unstaged diffs and untracked files were preserved in every passed case.
-
-During the twenty-second live tool, attachment was interrupted with Ctrl-C and a
-new CLI reconnected after event 25. Replay continued at 26 through 57, with no
-repeated/out-of-order IDs and subsequent tool/validation progress. Supervisor
-`a8a4ba0c-791c-4a5a-a691-564cc240e1fc`, attempt
-`640c6eec-1c9a-4360-aa15-1a94143d8e7b`, PTY session
-`86068943-9491-4de6-be78-ea59e23b82b6` and Codex session
-`01a295bb-e2fe-7333-b13e-75ec702d2aa7` matched before detach, while reconnected
-and after completion. Reissuing the completed start request UUID also returned
-the same run with one attempt/session and no new events or model task.
-
-Both cancellation fixtures created a `setsid()` child in a different group/session
-from its parent, ignored INT/TERM/HUP, wrote live heartbeats and self-expired after
-twenty seconds. Host and guest monotonic clocks were treated as separate clock
-domains. Graceful cancellation reached terminal state in about 0.23 seconds;
-forced death in about 0.64 seconds. Both stopped heartbeats before self-expiry,
-removed the exact owned container, closed descriptors and reaped the local
-client/anchor group. Separate unrelated live control processes survived. All
-dedicated supervisors subsequently stopped and removed their sockets.
-
-The forced-death operator helper verified the current engine and container
-identity against the live attempt's invocation, owner label, image and mount.
-Inside the private container PID namespace it opened a pidfd for the unique
-matching Codex exec process, rechecked process incarnation/executable, and sent
-SIGKILL through that handle. The tool still had approximately 19.48 seconds
-before self-expiry. Saved numeric PIDs were not signalling authority. The
-production backend performed cleanup and recorded interruption, with no late
-success.
-
-Earlier attempts remain failed: `coding/` had a cross-clock driver assertion;
-`coding2/` had an incorrect inspection-field lookup; `coding3/` proved live
-continuity but failed because linked-worktree Git metadata was inaccessible in
-the guest; `coding4/` passed artifacts/checks but review rejected its independent
-Git metadata. Their supervisors were stopped before fresh attempts. The two
-production defects were fixed with portable container checkouts and review of
-the controller-recorded Git directory identity, then covered by regression tests.
-Failed attempts were not relabelled or automatically resumed.
-
-- [x] Register the exact verified Linux image/version.
-- [x] Complete real coding with artifacts, independent checks, review and source preservation.
-- [x] Prove live detach/reconnect with unchanged identities and ordered progress.
-- [x] Verify graceful cancellation and forced-death cleanup with unrelated controls.
-- [x] Retain passing and failed evidence and distinguish native limitations.
-
-These close the real-client exit gates for this configuration. Live Codex input,
-resume, native macOS out-of-group cleanup, network-denial/repository-only-read
-claims, automatic crash recovery, concurrency and integration remain unsupported
-or deferred. Phase 3 starts with dependency scheduling and integration; it does
-not inherit support for these unverified capabilities.
-
-Regression validation: all 227 tests passed with native checker and real controlled
-container checks enabled. Ruff lint/format, strict mypy, dependency consistency,
-CLI help/version and `git diff --check` also passed. Automated tests submitted no
-model tasks. The retained full-suite log is `full-checks.log` in the evidence root.
-
-## Phase 3 step 7 automated CLI scope
-
-Graph CLI submission, inspection, filtered attachment, exact request selection,
-run cancellation and supervisor capacity reporting are implemented. Subprocess
-fixtures exercise two live tasks plus a queued dependent, competing input claims,
-pre-dispatch clarification, ordered replay, cancellation during execution and
-integration, and offline report inspection. See
-[graph commands and exit behavior](../DEVELOPMENT.md#phase-3-graph-cli-observation-and-control-step-7).
-These deterministic fake-client results add no real Codex capability evidence.
-Step 8 subsequently proved these real-client gates for the registered configuration;
-see [the Phase 3 results](#verified-phase-3-production-results-2026-12-21).
-
-## Phase 3 opt-in graph acceptance
+## Graph acceptance
 
 The fixture preparer and driver exercise the production CLI, supervisor, pool,
 backend, handoffs, integration and check runner. They require the registered
@@ -356,75 +154,185 @@ The deterministic uncertain-cleanup gate is separately exercised by
 lost-owner tests in the full suite. Those fixtures establish refusal behavior,
 not additional real Codex capabilities.
 
-## Verified Phase 3 production results, 2026-12-21
+## Mixed-client acceptance
 
-Real acceptance passed for the same registered image
-`sha256:7f96df7a00fe7258f919fe345cf880fc52160271ebf0d8c69e9923b56482184f`,
-`codex-cli 0.179.0-alpha.5.1`, macOS 26.3 arm64, Python 3.12.13 and local Docker
-Linux engine 29.9.2 with cgroup v2. Invocation remained 24×80, TERM=dumb,
-workspace-write/on-request, one fresh ephemeral session per attempt and no
-subagents. No required cleanup guarantee or permission policy was lowered.
+Prepare a configuration containing both independently registered profiles, as
+described in [development setup](../DEVELOPMENT.md#mixed-client-acceptance-phase-4-step-7).
+Use the tested macOS host, already installed immutable images, one explicit local
+engine/socket and existing separate client-managed login volumes. No installation,
+authentication or client execution is implicit in preparation. Choose a fresh,
+short absolute evidence path outside Git with an existing parent:
 
-| Case | Private evidence directory | Durable run ID | Result |
-|---|---|---|---|
-| Concurrent producers, live reconnect, artifact consumer, combined checks | `/private/tmp/ao-p3b-20261221/concurrent/` | `93c9ab23-e070-4b19-b213-5ee5626c0270` | Succeeded |
-| Conflicting edits | `/private/tmp/ao-p3-20261221/conflict/` | `f64ce071-9da8-4f65-99c8-fc448f1068eb` | Both tasks succeeded; integration conflicted; run failed |
-| Two-session cancellation | `/private/tmp/ao-p3-20261221/cancellation/` | `4e221d43-1e07-4719-a1b0-ccb607f696bb` | Cancelled; all cleanup confirmed |
+```sh
+umask 077
+python -m scripts.prepare_mixed_acceptance \
+  --config /private/path/mixed.toml --output-dir /private/tmp/ao-p4
+python -m scripts.run_mixed_acceptance \
+  --case-dir /private/tmp/ao-p4/concurrent --run-real-clients
+python -m scripts.run_mixed_acceptance \
+  --case-dir /private/tmp/ao-p4/routing --run-real-clients
+python -m scripts.run_mixed_acceptance \
+  --case-dir /private/tmp/ao-p4/conflict --run-real-clients
+python -m scripts.run_mixed_acceptance \
+  --case-dir /private/tmp/ao-p4/cancellation --run-real-clients
+```
 
-The concurrent graph identity is
-`8e701fc48e2d856c97a495363cfb46f4681d9aa06d48c8f13f6b20b9966a19ca`,
-base `3ca3f6a6b3e593c71b97780fff8e07caca39f33a`. The two live PTYs
-`c844c6ef-9965-4a87-ae01-99c73fdff02a` and
-`025db7ca-a2cb-43e9-8e26-cf611dcb72bf` retained their respective attempts,
-Codex sessions and full container identities across reconnect. Supervisor
-`30b29c09-d9ac-4a40-873d-1e2c3f877bcb` stayed unchanged. Attachment detached
-after event 62 and replayed 63 through 207 with no repeated/out-of-order IDs.
+`concurrent` pins the left producer to Codex and right producer to Claude, with
+disjoint edits, exact `19\n`/`23\n` artifacts and independent checks. The dependent
+Codex consumer receives only declared immutable inputs and creates the Unicode
+summary. `routing` repeats that graph with task-level ordered candidate lists,
+alternating first preference so both adapters execute. The verifier requires both
+candidates eligible, the first selected, matching launched profile/adapter/version
+and recorded reasons; it does not infer routing from output labels.
 
-Right acceptance/snapshots were events 100/103–104; left acceptance/snapshots
-were 125/128–129. Consumer dispatch was event 135. Its two copies matched the
-three-byte producer snapshot digests; the final Unicode artifact was nineteen
-bytes. Integration followed specification order even though right finished first:
-`9f114b5994eb66d0150cb68b96270608bbade6f3`,
-`01dbdf01724a949f1e2a3ee76c78a841ac5ca146`, then
-`4b8caeccfeb85f4a238812c9a511cde2b470c6b4`. The combined check passed with
-exit 0 against that last checkpoint and tree
-`a5e478f356d7ad83c73612686fbaf286452a0699`.
+Both cases require submitted live client sessions, distinct attempts/workspaces/
+containers, matching image and owner labels, and one engine response showing both
+containers running. Engine identity/version and host details are retained. The
+observer detaches and reconnects with increasing event IDs while the same live
+identities continue. Claude uses Read/Edit/Write only, with no policy widening or
+shell probe. If it finishes too early for overlap/reconnect observation, the case
+is inconclusive and fails; capacity settings alone never prove overlap. Codex's
+bounded probe supplies an observation window without granting Claude new tools.
 
-Conflict graph identity
-`310ed70add8c250d6e569a465828b1b563e6b3b84b7527d5f9750ea26bef577e`
-and cancellation identity
-`490c2d2ee502e3ec68bd9d84bd05ee94f8df185e1e0b997b4058ba92c134533a`
-used base `c9ad6a4032f074050efe184701609f50aedf1a86`. Conflict preserved the
-left checkpoint `438c43fca0b60190594f6267399dd25541c55a93`, the unmerged
-`shared.txt` evidence and the unapplied right bundle. Both accepted task results
-remain reviewable and the required combined check records `integration_conflicted`.
-Cancellation completed in approximately 0.93 seconds, with almost sixty seconds
-remaining on both tools at observation. Both containers were removed, local
-client/anchor groups reaped and descriptors closed; the unrelated control survived.
-Every source baseline was preserved, including the dirty concurrent/cancellation
-sources. All dedicated supervisors stopped and removed their sockets.
+Producer acceptance and snapshot events must precede consumer launch. The driver
+verifies exact producer/artifact/input bindings, snapshot/copied bytes, recorded
+workspace bases, serialized integration order and combined checks at the final
+integrated checkpoint. `conflict` instead accepts both different `shared.txt`
+edits, retains both task results, reports conflicted integration/unapplied bundles
+and skipped combined checks. `cancellation` observes both live clients before
+cancelling and requires terminal state within twelve seconds with confirmed
+per-attempt cleanup and removed containers. Claude's file-only graph establishes
+container cleanup, not survival/removal of a shell-created tool. An unrelated
+host control must survive, dedicated supervisors stop, and branch/HEAD/index/
+diff/file snapshots must match. Concurrent, routing and cancellation sources
+include staged, unstaged and untracked operator changes.
 
-Two acceptance-driver defects were retained accurately. The first concurrent run
-`0b992300-3d77-4b4a-b7c0-bea51547fa94` stopped after a duplicate capture filename;
-it was cancelled/cleaned and remains failed. The conflict driver completed its
-real graph but misresolved a state-relative report path. Its original driver result
-remains failed; a separate offline `verification.json` confirms the retained real
-conflict evidence after correcting the verifier. No model task was resumed or
-rerun for that audit. These were capture/verifier fixes; production code and the
-registered capability matrix were unchanged.
+Run Claude's separate bounded real-tool diagnostics explicitly with fresh private
+directories. These use the previously documented diagnostic Bash variant, not a
+new production shell profile:
 
-These results close Phase 3 for this configuration. Higher session limits,
-native macOS Codex tool cleanup, live Codex input, resume, alternate images/hosts,
-Linux host checks and automatic reconciliation remain unverified or deferred.
-Phase 4 begins with the second client adapter; Phase 5 recovery/export/cleanup
-work remains open. Evidence under `/private/tmp` is retained only until OS cleanup.
+```sh
+python -m scripts.probe_container_claude --config /private/path/mixed.toml \
+  --case cancellation --output-dir /private/tmp/ao-p4-claude-cancel --run-real
+python -m scripts.probe_container_claude --config /private/path/mixed.toml \
+  --case forced --output-dir /private/tmp/ao-p4-claude-forced --run-real
+```
 
-Final regression validation passed all 333 tests with native macOS checker and
-controlled container checks enabled, with no skips or model submissions. This
-includes the deterministic uncertain-cleanup/lost-ownership refusal cases. Ruff
-lint/format, strict mypy for application and application/tests/scripts, dependency
-consistency, CLI help/version and `git diff --check` passed. The retained log is
-`/private/tmp/ao-p3-20261221/final-full-checks.log`; `acceptance-summary.json`
-records scoped closure and `evidence-sha256.json` hashes the retained evidence
-across both roots. A final engine query found no remaining orchestrator-owned
-containers.
+Retain real client/tool identities, forced live-child death, continuing heartbeat
+before scope removal, bounded cleanup and surviving unrelated host/container
+controls. These observations must pass separately; graph cancellation does not
+stand in for forced-client-death evidence.
+
+Every case has fresh state, request identity and private captures; a previously
+attempted case is refused. Failures retain evidence and request production-owned
+cancellation/shutdown. No saved PID is signalling authority and unresolved cleanup
+holds cannot be cleared by the driver. Exit 0 means only that individual case
+passed; `phase4_complete` stays false, manual attachment stays blocked and the
+separate forced-cleanup diagnostic stays `not_run` in graph results. Do not
+relabel failures or automatically retry inconclusive work.
+
+Audit retained evidence without configuration/executable discovery or service
+startup using a separate record:
+
+```sh
+python -m scripts.run_mixed_acceptance \
+  --case-dir /private/tmp/ao-p4/concurrent --verify-only
+```
+
+Keep raw transcripts, SQLite state, engine/container records, exact invocations,
+source baselines, routing, handoffs, integration/check reports and results outside
+Git. Output can contain sensitive account information. Missing required evidence
+is failure, and an offline audit never overwrites the original result. To verify the complete scope, retain passing evidence for all four graphs, both Claude cleanup
+diagnostics and a newly verified real manual mode with explicit operator input,
+single ownership, same-session wait reconnect, capacity retention, independent
+progress and cancellation. Phase 5 recovery and broader platform support remain
+deferred. No Codex compatibility claim changes with this harness.
+
+## Supervised acceptance
+
+The production `claude-interactive` adapter completes the controlled-attachment
+work through the existing registry, supervisor, IPC v2, PTY owner and independent
+validation path. Its [protocol limits](CLAUDE_INTERACTIVE.md) are separate from
+Claude print and Codex exec, which continue to disable input.
+
+Use one private configuration containing the registered `codex-linux`,
+`claude-linux` and `claude-supervised` profiles, their exact existing images,
+one explicit local engine and separate existing login volumes. Preparation submits
+no tasks, performs no authentication and grants no permissions:
+
+```sh
+umask 077
+python -m scripts.prepare_manual_acceptance --config /PRIVATE/mixed.toml \
+  --output-dir /private/tmp/ao-manual-new
+python -m scripts.run_manual_acceptance \
+  --case-dir /private/tmp/ao-manual-new/concurrent --run-real-clients
+python -m scripts.run_manual_acceptance \
+  --case-dir /private/tmp/ao-manual-new/cancellation --run-real-clients
+```
+
+The completion case pins an independent producer to Codex, a supervised producer
+to Claude, and a dependent consumer to Codex. Checks are declared before start.
+While Claude waits at its real file approval, an exclusive input attachment holds
+the claim; a competitor must be rejected without echo or delivery. Disconnect
+releases the claim without cancelling the attempt. Observer detach/reconnect
+must retain the same pending request/session and increasing event IDs. The wait
+retains capacity while the independent task completes; dependents stay blocked.
+
+The driver publishes the exact live request in private `awaiting-operator.json`.
+After inspecting it and the actual terminal view, supply a mode-0600 regular
+`operator.json` in that case directory, with only these keys:
+
+```json
+{"request":"EXACT_CURRENT_REQUEST_UUID","action":"approve-once"}
+```
+
+For a workspace trust view, use `trust-workspace` or `deny`; at the idle completed
+turn, use `confirm_completion`. These are explicit operator decisions, not
+automatic client approval. Each file is consumed once before attempting delivery.
+Do not recreate it after lost acknowledgement or uncertain consumption. Symlinks,
+public/oversized files, stale selectors and unknown actions are rejected.
+
+After explicit completion intent, a separate claimed `exit` action is sent.
+A client second-exit prompt is a new request, not replay. Acceptance requires
+clean exit zero, confirmed scope removal, exact independent artifact checks,
+verified dependent handoff and combined checks at the integrated checkpoint.
+The cancellation case grants no file approval: it cancels while an input
+attachment still owns the live request, then verifies bounded cleanup.
+
+All cases compare the source branch/HEAD, index, tracked/dirty/untracked bytes,
+retain unrelated controls and stop dedicated supervisors. Failed attempts stay
+failed with private evidence; there is no automatic retry or scope adoption.
+Each individual graph still records `phase4_complete: false`: closure requires
+the full mixed/manual/cleanup evidence set and regressions, not one passing graph.
+
+Audit saved manual cases without configuration/client discovery or service start:
+
+```sh
+python -m scripts.run_manual_acceptance \
+  --case-dir /private/tmp/ao-manual-new/concurrent --verify-only
+```
+
+The audit writes a separate receipt, preserving original results and SQLite state.
+Full startup reconciliation, recovery, resume, native cleanup and broader
+platform verification remain outside Phase 4.
+
+## Operator timing
+
+The supervised driver defaults to a two-hour operator window. Override it with
+`--operator-timeout-seconds` (60–43200). This window leaves active-task execution
+and control-I/O limits in force. Quiet reconnect is handshaken with an explicit
+wait decision. File approval is presented only after independent progress during
+the wait has been verified.
+
+## Acceptance scope
+
+The complete evidence set includes the graph concurrency/conflict/cancellation
+cases, four mixed-client cases, separate Claude real-tool cancellation and
+forced-death diagnostics, and supervised completion/cancellation. Supervised
+completion must prove exclusive input, same-session reconnect during a wait,
+capacity retention, independent progress, durable operator/cursor intent,
+verified dependent handoff and final integrated checks.
+
+Automated fixtures establish deterministic refusal and lifecycle behavior; they
+do not replace real permission, containment or live-session evidence. New hosts,
+images, versions or policies require separate verification before registration.
