@@ -61,9 +61,39 @@ page and global hold count, including unbound resources. Run inspection adds a
 bounded recovery page, also available offline. No inventory or inspection starts
 clients, Git, project checks or container commands.
 
-Cleanup verification, restored actionable requests and explicit recovery controls
-remain later Phase 5 steps. Step 1 never adopts a PTY, resumes a graph or clears
-uncertain cleanup. Unresolved holds remain fenced.
+Phase 5 step 2 adds a separate owner-only cleanup pass after inventory. Schema 11
+adds per-decision evidence to the recovery audit; schema-10 records and original
+outcomes remain intact. Current configuration must resolve to the saved profile.
+Version-2 scope journals bind the private scope directory, workspace, engine socket,
+image and credential policy. Cleanup validates those against database session,
+attempt and workspace bindings, checks the same engine identity and exact owner,
+ID, name and execution constraints, then rechecks before stop/removal. Each engine
+command remains bounded. Inspection and offline reads do not invoke this pass.
+
+Cleanup intent and discovered immutable IDs are committed before destructive I/O.
+After removal, exact ID/name lookups on the same engine must verify absence.
+Restart can finish an intent after removal without repeating deletion. An absent
+name with no saved/discovered ID cannot rule out a pending create and keeps its
+hold. Legacy, orphan, changed, foreign, malformed or unavailable evidence also
+keeps its hold. Journals remain unchanged; cleanup evidence and ordered decisions
+are durable in SQLite. Only the verified container journal hold is released, once;
+other affected resources retain their independent holds and original outcomes.
+
+Native identity records add optional host, boot and process-start diagnostics.
+Persisted identities never reconstruct a protected handle or authorize signalling.
+A missing/reused PID cannot prove all native descendants absent, so that uncertainty
+requires independent verification and remains held. No force override exists.
+
+A separate read-only Git pass verifies owned workspace/setup bindings, Git metadata,
+refs, base/checkpoint commits, recorded step ancestry and current tracked changes.
+It retains partial work, accepted producer artifacts and completed checkpoints.
+It records unverified or unrecorded effects without resetting workspaces, accepting
+results or rerunning checks. Every changed observation is retained in the recovery
+audit. Unverifiable legacy worktrees remain held.
+
+Request restoration and explicit reconciliation commands remain Step 3. No recovery
+pass adopts a PTY, resumes a graph, replays input or turns interruption into success.
+Unresolved holds remain fenced.
 
 ### Execution components
 

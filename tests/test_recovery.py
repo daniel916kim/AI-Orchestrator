@@ -166,7 +166,7 @@ class RecoveryTests(test_storage.StorageFixture):
         connection = sqlite3.connect(path)
         for table in ("recovery_events", "recovery_records", "supervisor_instances"):
             connection.execute(f"DROP TABLE {table}")
-        connection.execute("DELETE FROM schema_migrations WHERE version=10")
+        connection.execute("DELETE FROM schema_migrations WHERE version>=10")
         connection.execute("PRAGMA user_version=9")
         previous = connection.execute("SELECT payload FROM attempts").fetchone()[0]
         connection.commit()
@@ -277,7 +277,7 @@ class RecoveryTests(test_storage.StorageFixture):
         self.db.connection.executescript(
             "DROP TABLE recovery_events; DROP TABLE recovery_records; "
             "DROP TABLE supervisor_instances;"
-            "DELETE FROM schema_migrations WHERE version=10; PRAGMA user_version=9;"
+            "DELETE FROM schema_migrations WHERE version>=10; PRAGMA user_version=9;"
         )
         migration = (
             files("ai_orchestrator.storage").joinpath("migrations/010_recovery.sql").read_text()

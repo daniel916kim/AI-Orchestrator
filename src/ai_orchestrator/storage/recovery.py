@@ -125,3 +125,111 @@ class RecoveryRepository:
                 "SELECT count(*) FROM recovery_records WHERE hold=1 OR outcome IS NULL"
             ).fetchone()[0],
         }
+
+    def container_cleanup(
+        self,
+        record: RecoveryRecord,
+        *,
+        supervisor_id: str,
+        at: str,
+        verified: dict[str, object] | None = None,
+        target: dict[str, object] | None = None,
+    ) -> RecoveryRecord:
+        """Persist intent before I/O, then CAS verified completion without changing outcome.
+
+        This internal boundary only releases the exact container journal hold. It
+        cannot waive native process, workspace, input, or coordinator uncertainty.
+        """
+        if record.resource_kind != "container_journal" or record.outcome is None:
+            raise ValueError("cleanup requires a decided container inventory record")
+        with self.db.transaction() as connection:
+            current = self.get(record.id)
+            if current.cleanup is CleanupState.CONFIRMED and not current.hold:
+                return current
+            if current.revision != record.revision:
+                raise StaleRecord("cleanup revision changed")
+            evidence = json.loads(current.evidence)
+            if target is not None and evidence.get("cleanup_target") == target:
+                return current
+            if verified is None and target is None and evidence.get("cleanup_intent"):
+                return current
+            if (verified is not None or target is not None) and not evidence.get("cleanup_intent"):
+                raise ValueError("cleanup completion requires durable intent")
+            reason = (
+                "container_cleanup_verified" if verified is not None else "container_cleanup_intent"
+            )
+            if target is not None:
+                if evidence.get("cleanup_target") is not None:
+                    raise ValueError("verified cleanup identity changed")
+                evidence["cleanup_target"] = target
+                reason = "container_cleanup_identity_verified"
+            elif verified is None:
+                evidence["cleanup_intent"] = {"journal_sha256": evidence.get("sha256")}
+            else:
+                evidence["cleanup_verified"] = verified
+            connection.execute(
+                "UPDATE recovery_records SET evidence=?,cleanup=?,hold=?,reason=?,"
+                "revision=revision+1 "
+                "WHERE id=? AND revision=?",
+                (
+                    json.dumps(evidence, sort_keys=True),
+                    CleanupState.CONFIRMED if verified is not None else current.cleanup,
+                    False if verified is not None else current.hold,
+                    reason,
+                    current.id,
+                    current.revision,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO recovery_events(recovery_id,revision,supervisor_id,kind,outcome,"
+                "reason,observed_at,evidence) VALUES(?,?,?,'decision',?,?,?,?)",
+                (
+                    current.id,
+                    current.revision + 1,
+                    supervisor_id,
+                    current.outcome,
+                    reason,
+                    at,
+                    json.dumps(
+                        target
+                        if target is not None
+                        else verified
+                        if verified is not None
+                        else evidence["cleanup_intent"],
+                        sort_keys=True,
+                    ),
+                ),
+            )
+            return self.get(current.id)
+
+    def observe_git(
+        self, record: RecoveryRecord, evidence: dict[str, object], *, supervisor_id: str, at: str
+    ) -> RecoveryRecord:
+        """Append a read-only Git classification; never change outcomes or holds."""
+        with self.db.transaction() as connection:
+            current = self.get(record.id)
+            if current.revision != record.revision:
+                raise StaleRecord("Git observation revision changed")
+            saved = json.loads(current.evidence)
+            if saved.get("git_verification") == evidence:
+                return current
+            saved["git_verification"] = evidence
+            connection.execute(
+                "UPDATE recovery_records SET evidence=?,revision=revision+1 "
+                "WHERE id=? AND revision=?",
+                (json.dumps(saved, sort_keys=True), current.id, current.revision),
+            )
+            connection.execute(
+                "INSERT INTO recovery_events(recovery_id,revision,supervisor_id,kind,outcome,"
+                "reason,observed_at,evidence) "
+                "VALUES(?,?,?,'decision',?,'git_effects_inspected',?,?)",
+                (
+                    current.id,
+                    current.revision + 1,
+                    supervisor_id,
+                    current.outcome,
+                    at,
+                    json.dumps(evidence, sort_keys=True),
+                ),
+            )
+            return self.get(current.id)

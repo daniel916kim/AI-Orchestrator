@@ -1,4 +1,4 @@
-"""Startup inventory under supervisor ownership; never execute, adopt, or replay work.
+"""Owner-only recovery inventory and verified cleanup; never adopt or replay work.
 
 Recovery outcomes supplement the original lifecycle records. In particular an
 interrupted decision cannot turn an accepted result into a failure or success.
@@ -11,13 +11,18 @@ import os
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
+from ai_orchestrator.config import AppConfig
 from ai_orchestrator.domain.recovery import CleanupState, RecoveryOutcome, RecoveryRecord
 from ai_orchestrator.domain.states import SubmissionState
 from ai_orchestrator.storage.paths import require_private
 from ai_orchestrator.storage.recovery import RecoveryRepository
 from ai_orchestrator.storage.repositories import Store
+from ai_orchestrator.transport.container import AbandonedContainerScope, ContainerError
+from ai_orchestrator.transport.process import abandoned_process_evidence
+
+from .recovery_git import inspect_integration, inspect_workspace
 
 TERMINAL = "'succeeded','failed','cancelled','interrupted'"
 
@@ -184,6 +189,25 @@ class Reconciliation:
                     ).fetchone()
                     if terminal:
                         continue  # Retained accepted workspace, no unfinished preparation.
+                evidence: dict[str, object] = {
+                    name: data[name]
+                    for name in (
+                        "checkpoint",
+                        "previous_checkpoint",
+                        "resulting_commit",
+                        "evidence_path",
+                        "cleanup_uncertain",
+                        "outcome",
+                        "workspace_path",
+                        "path",
+                        "branch",
+                    )
+                    if name in data
+                }
+                if table == "sessions":
+                    process = self.store.sessions.get(UUID(identity)).process
+                    if process is not None:
+                        evidence["native_process"] = abandoned_process_evidence(process)
                 self._intent(
                     table,
                     identity,
@@ -193,21 +217,7 @@ class Reconciliation:
                     attempt_id=attempt_id,
                     session_id=session_id,
                     previous_owner_id=data.get("owner_id"),
-                    evidence={
-                        name: data[name]
-                        for name in (
-                            "checkpoint",
-                            "previous_checkpoint",
-                            "resulting_commit",
-                            "evidence_path",
-                            "cleanup_uncertain",
-                            "outcome",
-                            "workspace_path",
-                            "path",
-                            "branch",
-                        )
-                        if name in data
-                    },
+                    evidence=evidence,
                 )
         for row in self.db.connection.execute(
             "SELECT s.id,s.run_id,s.task_id,s.attempt_id,s.session_id FROM events s "
@@ -258,7 +268,7 @@ class Reconciliation:
             if not isinstance(observed, str) or len(observed) > 64:
                 raise ValueError("invalid journal phase")
             phase = observed
-            if kind == "container_journal" and value.get("version") == 1:
+            if kind == "container_journal" and value.get("version") in (1, 2):
                 evidence["command_cleanup_uncertain"] = value.get("command_cleanup_uncertain")
         except (OSError, ValueError, RecursionError):
             pass
@@ -383,3 +393,114 @@ class Reconciliation:
                 (datetime.now(UTC).isoformat(), self.supervisor_id),
             )
         return self.records.has_holds()
+
+    def reconcile_containers(self, config: AppConfig) -> None:
+        """Owner-only cleanup after inventory; current registration must match durable profile.
+
+        Failed verification leaves durable intent and the hold intact. No inspection
+        endpoint calls this path, and it never adopts sessions or restarts work.
+        """
+        if self.db.connection.in_transaction:
+            raise ValueError("cleanup requires independent committed transactions")
+        registered = {client.id: client for client in config.clients}
+        rows = self.db.connection.execute(
+            "SELECT id FROM recovery_records WHERE resource_kind='container_journal' "
+            "AND hold=1 AND outcome IS NOT NULL ORDER BY rowid"
+        ).fetchall()
+        for row in rows:
+            record = self.records.get(row[0])
+            if not record.session_id or not record.attempt_id:
+                continue
+            try:
+                session = self.store.sessions.get(UUID(record.session_id))
+                attempt = self.store.attempts.get(UUID(record.attempt_id))
+                profile = self.store.profiles.get(attempt.profile_id)
+                workspace = self.store.workspaces.get(attempt.workspace_id)
+                if (
+                    session.owner != attempt.owner
+                    or workspace.owner != attempt.owner
+                    or str(attempt.owner.run_id) != record.run_id
+                    or str(attempt.owner.task_id) != record.task_id
+                    or profile.id not in registered
+                    or registered[profile.id].resolve(config.base_dir) != profile
+                    or profile.container is None
+                ):
+                    continue
+                evidence = json.loads(record.evidence)
+                directory = self.db.paths.root / record.resource_id
+                if directory.name != "scope.json":
+                    continue
+                parts = directory.relative_to(self.db.paths.root).parts
+                if len(parts) < 3 or parts[:2] != ("containers", record.session_id):
+                    continue
+                expected_workspace = (
+                    self.db.paths.root
+                    / "runs"
+                    / record.run_id
+                    / "attempts"
+                    / record.attempt_id
+                    / "workspace"
+                )
+                if workspace.path != expected_workspace:
+                    continue
+                scope = AbandonedContainerScope(
+                    profile.executable,
+                    profile.container,
+                    directory.parent,
+                    workspace.path,
+                    state_dir=self.db.paths.root,
+                    expected_digest=evidence["sha256"],
+                    saved_container_id=evidence.get("cleanup_target", {}).get("container_id"),
+                )
+                record = self.records.container_cleanup(
+                    record,
+                    supervisor_id=self.supervisor_id,
+                    at=datetime.now(UTC).isoformat(),
+                )
+                scope.discover()
+                if scope.container_id is not None:
+                    record = self.records.container_cleanup(
+                        record,
+                        supervisor_id=self.supervisor_id,
+                        at=datetime.now(UTC).isoformat(),
+                        target={"engine_id": scope.engine_id, "container_id": scope.container_id},
+                    )
+                if scope.close():
+                    self.records.container_cleanup(
+                        record,
+                        supervisor_id=self.supervisor_id,
+                        at=datetime.now(UTC).isoformat(),
+                        verified={
+                            "engine_id": scope.engine_id,
+                            "container_id": scope.container_id,
+                            "journal_sha256": scope.journal_digest,
+                            "absent": True,
+                        },
+                    )
+            except (OSError, ValueError, KeyError, ContainerError):
+                continue  # Missing, contradictory, foreign, or changed evidence retains the hold.
+
+    def inspect_git_effects(self) -> None:
+        """Preserve partial Git effects independently of execution cleanup."""
+        if self.db.connection.in_transaction:
+            raise ValueError("Git inspection requires independent committed transactions")
+        for row in self.db.connection.execute(
+            "SELECT id FROM recovery_records "
+            "WHERE resource_kind IN ('integrations','workspaces') AND hold=1"
+        ).fetchall():
+            record = self.records.get(row[0])
+            assert record.run_id is not None
+            try:
+                evidence = (
+                    inspect_integration(self.store, record.run_id)
+                    if record.resource_kind == "integrations"
+                    else inspect_workspace(self.store, record.resource_id)
+                )
+            except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                evidence = {
+                    "classification": "ownership_or_content_unverified",
+                    "validation": "incomplete_not_rerun",
+                }
+            self.records.observe_git(
+                record, evidence, supervisor_id=self.supervisor_id, at=datetime.now(UTC).isoformat()
+            )

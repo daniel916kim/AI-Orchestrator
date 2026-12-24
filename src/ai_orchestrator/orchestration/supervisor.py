@@ -101,7 +101,10 @@ class Supervisor:
         self.pool: RunPool | None = None
         self.admitting = False
         self.recovery = Reconciliation(store, self.instance_id)
-        self.reconciliation_required = self.recovery.startup()
+        self.recovery.startup()
+        self.recovery.reconcile_containers(config)
+        self.recovery.inspect_git_effects()
+        self.reconciliation_required = self.recovery.records.has_holds()
 
         try:
             self.backend.require_capacity()

@@ -24,13 +24,35 @@ translation before exec. Engine configuration is private and inherited Docker
 endpoint/context overrides are removed. Images are never pulled automatically.
 
 The scope journals creation before any workload start and captures the full ID
-and owner token before attachment. Failed create replies are resolved only by the
-same live scope's random name/token, never from a restored record. The attach CLI
+and owner token before attachment. Failed create replies are resolved by the live scope or the separately verified
+abandoned-scope path described below, using the exact random name/token and full
+immutable identity. The attach CLI
 may die without invalidating the container handle. Stop/removal targets the exact
 verified container; a successful engine query must confirm absence afterward.
 A changed/unavailable engine or unverified removal yields unresolved cleanup and
-blocks replacement. Scope journals remain beside run history for explicit
-reconciliation; there is no automatic adoption after supervisor loss.
+blocks replacement. Scope journals remain beside run history. After supervisor loss, an owner-only
+cleanup pass can remove a verified abandoned container, without adopting execution.
+
+Version-2 journals record the exact private directory/workspace and socket/policy
+bindings. The cleanup pass requires matching database session/attempt/workspace
+ownership and unchanged current client registration. It reads private bounded files
+without following symlinks, verifies engine identity and the full launch constraints,
+and checks owner labels, immutable ID and exact name before each destructive action.
+Lookups use only an exact random name or immutable ID; broad label/prefix deletion
+is unsupported. Version-1 or unbound journals remain inspectable and held.
+
+SQLite records cleanup intent and any discovered ID before stop/removal. The scope
+journal stays unchanged. Same-engine absence checks confirm completion; repeated
+startup returns saved completion without repeating removal. A pending create with
+no saved ID and an absent name stays held because a late create cannot be excluded.
+Engine loss/change, foreign labels, name reuse, changed constraints, malformed
+metadata and contradictory observations retain the hold. Other process, workspace,
+request and coordinator holds are not waived by container removal.
+
+Native signalling still requires the live protected handle. Host identity and,
+where available through Linux procfs, boot/process-start evidence are diagnostic.
+Neither missing nor reused PIDs prove escaped descendants absent. Native uncertainty
+requires independent verification; there is no generic force flag.
 
 The backend cleans the execution boundary even on persistence/adapter failure,
 requires its cleanup proof independently of the client's capability declarations,

@@ -301,11 +301,19 @@ class ProcessIdentity:
     group_id: int
     os_session_id: int
     start_token: str
+    host_id: str | None = None
+    boot_id: str | None = None
+    process_start: str | None = None
+    anchor_start: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("pid", "group_id", "os_session_id"):
             v.integer(getattr(self, name), name, minimum=1)
         v.text(self.start_token, "process start token")
+        for name in ("host_id", "boot_id", "process_start", "anchor_start"):
+            value = getattr(self, name)
+            if value is not None:
+                v.text(value, name)
 
 
 @dataclass(frozen=True, slots=True)

@@ -80,7 +80,13 @@ coordinator owner when known, affected entity IDs, last durable phase, submissio
 state, cleanup evidence, revision, outcome, reason and hold. An `interrupted`
 recovery outcome supplements the original lifecycle record. Original success,
 failure, checkpoints and input history remain intact. Intent/decision events are
-stored in increasing SQLite order. Unresolved recovery holds fence launch.
+stored in increasing SQLite order. Schema 11 adds per-decision cleanup/Git audit
+evidence. After inventory the supervisor owner can clean exactly verified
+abandoned containers and separately inspect retained Git effects. A verified
+container record reports `cleanup=confirmed` and `hold=false` without rewriting its
+original recovery outcome. Other uncertain resources keep their own holds.
+Inspection remains read-only and never invokes cleanup or engines. Unresolved
+recovery holds fence launch.
 For list pagination, supply the last returned `record.id` as `after`; an empty
 page ends pagination. Inspect collections currently cap at 64 records; graph admission bounds tasks
 to that limit and dispatch creates at most one attempt per task. Raw transcripts and reports remain private file
@@ -124,7 +130,8 @@ Observe persisted lifecycle, cleanup, and validation events. A graceful stop
 cancels live work and waits for cleanup. If cleanup remains uncertain, shutdown
 is refused (`cleanup_unresolved` for a later stop), the service keeps inspection
 available, and new execution is blocked. Restart never adopts persisted PIDs or
-replaces nonterminal work. Full reconciliation remains future work.
+replaces nonterminal work. Verified container cleanup is automatic during startup;
+explicit recovery resolution and lost-request restoration remain Step 3.
 The [CLI](../DEVELOPMENT.md#run-commands-and-controlled-attachment) exposes these
 operations and uses the same read-only history snapshot for offline inspection.
 

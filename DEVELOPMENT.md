@@ -7,13 +7,26 @@ Phase 5 step 1 adds schema-10 startup recovery inventory. Use supervisor `status
 to see the bounded recovery page and global hold count; `run inspect` includes
 recovery records for that run, including in offline mode. Recovery outcomes are
 recorded separately from the original lifecycle evidence. Lost work remains
-interrupted and uncertain cleanup keeps execution fenced. Ownership verification,
-explicit resolution commands and input restoration remain subsequent steps. See
+interrupted and uncertain cleanup keeps execution fenced. Step 2 adds owner-only
+verified abandoned-container cleanup and separate read-only Git inspection. Schema
+11 preserves each cleanup/Git observation. Version-2 journals require matching
+private paths, durable bindings, current registration, engine, ID/name/owner and
+launch constraints. Legacy/unbound/contradictory evidence and native descendant
+uncertainty remain held. Explicit resolution commands and input restoration are
+Step 3; cleanup never resumes interrupted work or upgrades its outcome. See
 [recovery semantics](docs/ARCHITECTURE.md#startup-recovery-inventory-phase-5-step-1).
 Step 1 validation on 2026-12-24 ran 441 tests successfully (seven opt-in tests
 skipped), including 13 recovery cases. Ruff lint/format, both mypy scopes,
 dependency consistency and CLI help/version checks passed. This adds deterministic
 recovery evidence without extending the registered platform/client guarantees.
+
+Step 2 validation on 2026-12-24: the full deterministic suite ran 456 tests
+successfully (45 skipped in this execution environment), including 15 new abandoned
+cleanup/Git cases. Ruff lint/format, both mypy scopes, dependency consistency,
+CLI help/version and schema-10 offline-read/schema-11 migration checks passed.
+The focused recovery suites also pass with a canonical state-directory binding
+through an existing parent-path alias. Real-engine/client acceptance and additional
+platform guarantees were not run or extended.
 
 Use Python 3.12 or newer on macOS or Linux. The `.python-version` file selects
 3.12 for tools that support it; pip does not install Python or read that file.
