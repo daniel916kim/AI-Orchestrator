@@ -28,7 +28,7 @@ from ai_orchestrator.orchestration.submission import (
     admit_submission,
     prepare_submission,
 )
-from ai_orchestrator.storage.database import Database
+from ai_orchestrator.storage.database import SCHEMA_VERSION, Database
 from ai_orchestrator.storage.history import inspect_run
 from ai_orchestrator.storage.repositories import Store
 
@@ -389,6 +389,8 @@ class SelectionTests(unittest.TestCase):
         self.db.connection.executescript(
             "BEGIN; DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
             "DROP TABLE client_selections; "
+            "DROP TABLE recovery_events; DROP TABLE recovery_records; "
+            "DROP TABLE supervisor_instances; "
             + ddl
             + "INSERT INTO run_submissions_old SELECT * FROM run_submissions; "
             "DROP TABLE run_submissions; "
@@ -420,7 +422,9 @@ class SelectionTests(unittest.TestCase):
         with Database(self.config.state_dir, read_only=True) as db:
             self.assertEqual(Store(db).tasks.get(admitted.tasks[0].id), admitted.tasks[0])
         with Database(self.config.state_dir) as db:
-            self.assertEqual(db.connection.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(
+                db.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
+            )
             self.assertEqual(db.connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(db.connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
             with self.assertRaises(sqlite3.IntegrityError):

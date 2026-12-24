@@ -414,6 +414,8 @@ class GraphTests(unittest.TestCase):
             "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
             "DROP TABLE client_selections; "
             "DELETE FROM schema_migrations WHERE version>=3; PRAGMA user_version=2;"
+            "DROP TABLE recovery_events; DROP TABLE recovery_records; "
+            "DROP TABLE supervisor_instances; "
         )
         with Database(self.config.state_dir, read_only=True) as database:
             self.assertEqual(database.connection.execute("PRAGMA user_version").fetchone()[0], 2)
@@ -440,6 +442,8 @@ class GraphTests(unittest.TestCase):
             "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
             "DROP TABLE client_selections; "
             "DELETE FROM schema_migrations WHERE version>=3; PRAGMA user_version=2;"
+            "DROP TABLE recovery_events; DROP TABLE recovery_records; "
+            "DROP TABLE supervisor_instances; "
         )
         resource = files("ai_orchestrator.storage").joinpath("migrations/003_graph_admission.sql")
         with patch("ai_orchestrator.storage.database.files") as mocked:

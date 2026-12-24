@@ -446,6 +446,8 @@ class IntegrationTests(IntegrationFixture):
             "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
             "DROP TABLE client_selections; "
             "DELETE FROM schema_migrations WHERE version>=6; PRAGMA user_version=5;"
+            "DROP TABLE recovery_events; DROP TABLE recovery_records; "
+            "DROP TABLE supervisor_instances; "
         )
         with Database(self.config.state_dir, read_only=True) as database:
             self.assertEqual(Store(database).attempts.get(dispatches[0].attempt_id), attempt)

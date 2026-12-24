@@ -259,6 +259,10 @@ class Coordinator:
             )
 
     def _active(self) -> None:
+        from ai_orchestrator.storage.recovery import RecoveryRepository
+
+        if RecoveryRepository(self.db).has_holds():
+            raise OwnershipError("durable recovery holds block coordinator execution")
         self._owned()
         if self.db.connection.execute(
             "SELECT cancelled FROM coordinators WHERE run_id=?", (str(self.run_id),)

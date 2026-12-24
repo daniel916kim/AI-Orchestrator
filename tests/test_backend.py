@@ -78,7 +78,7 @@ from ai_orchestrator.orchestration.backend import (
 from ai_orchestrator.orchestration.inspection import InspectionRequest, Inspections
 from ai_orchestrator.orchestration.submission import TaskSpec
 from ai_orchestrator.orchestration.workspaces import write_private_json
-from ai_orchestrator.storage.database import Database
+from ai_orchestrator.storage.database import SCHEMA_VERSION, Database
 from ai_orchestrator.storage.repositories import EventRepository, Store
 from ai_orchestrator.transport.container import ContainerScope
 from ai_orchestrator.transport.pty import PtyConfig, PtyTransport
@@ -1529,7 +1529,9 @@ class BackendTests(IsolatedAsyncioTestCase):
         request = self.request()
         self.db.connection.executescript(
             "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
-            "DELETE FROM schema_migrations WHERE version=9; PRAGMA user_version=8;"
+            "DROP TABLE recovery_events; DROP TABLE recovery_records; "
+            "DROP TABLE supervisor_instances; "
+            "DELETE FROM schema_migrations WHERE version>=9; PRAGMA user_version=8;"
         )
         with Database(self.db.state_dir, read_only=True) as old:
             self.assertEqual(
@@ -1558,7 +1560,9 @@ class BackendTests(IsolatedAsyncioTestCase):
                 Store(upgraded).attempts.get(request.attempt.owner.attempt_id), request.attempt
             )
             self.assertEqual(upgraded.connection.execute("PRAGMA foreign_key_check").fetchall(), [])
-            self.assertEqual(upgraded.connection.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(
+                upgraded.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
+            )
 
     async def test_manual_confirmation_cannot_override_client_permission_failure(self) -> None:
         class Denied(ManualFixtureAdapter):

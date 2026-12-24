@@ -30,6 +30,43 @@ infrastructure, hosted operation, and recursive worker delegation are deferred.
 
 ## Components and data flow
 
+### Startup recovery inventory (Phase 5 step 1)
+
+Before accepting work, the supervisor inventories durable state under the exclusive
+state-directory lock. Schema 10 adds supervisor instances, typed recovery records
+and ordered intent/decision events. Migration changes only SQLite. Earlier schemas
+remain readable offline without migration.
+
+`orchestration/reconciliation.py` inventories unfinished admission, tasks,
+reservations, coordinator work, attempts, sessions, workspace preparation,
+input/inspection requests and uncertain deliveries, integration checkpoints,
+combined checks, unfinished task validation, and container journals including probe
+scopes. Orphan workspace directories and scope files without database bindings are
+included. Unreadable or unsafe paths retain a hold. Filesystem reads happen outside
+write transactions; journal contents grant no authority to signal or delete.
+
+Recovery decisions supplement original lifecycle records. Lost work receives an
+`interrupted` recovery outcome while retaining its last phase, result, requests,
+checkpoint and output. The original lifecycle state can still say `running`.
+Legacy `not_submitted` observations cannot prove a crash preceded submission, so
+recovery uses `unknown` unless submission was confirmed. Terminal outcomes with
+confirmed cleanup are preserved; a terminal task alone never proves cleanup.
+Uncertain ownership and incomplete operations retain launch holds enforced by the
+backend, coordinator, task validation and combined validation.
+
+Each resource has a stable recovery identity. Inventory commits intent before a
+separate compare-and-set decision; restart completes surviving intents and returns
+saved decisions without repeating mutations. Status includes a bounded recovery
+page and global hold count, including unbound resources. Run inspection adds a
+bounded recovery page, also available offline. No inventory or inspection starts
+clients, Git, project checks or container commands.
+
+Cleanup verification, restored actionable requests and explicit recovery controls
+remain later Phase 5 steps. Step 1 never adopts a PTY, resumes a graph or clears
+uncertain cleanup. Unresolved holds remain fenced.
+
+### Execution components
+
 The production CLI and execution engine share these components:
 
 ```mermaid

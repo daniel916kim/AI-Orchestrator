@@ -82,7 +82,11 @@ class RunPool:
                     self.integration_done.set()
 
     def _finalize_worker(self) -> None:
+        from ai_orchestrator.storage.recovery import RecoveryRepository
+
         with Database(self.config.state_dir) as db:
+            if RecoveryRepository(db).has_holds():
+                return
             validator = RunValidator(
                 Coordinator(Store(db), self.coordinator.run_id, self.coordinator.owner_id),
                 self.integration_cancel,

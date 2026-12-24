@@ -3,6 +3,18 @@
 See [Architecture](docs/ARCHITECTURE.md) for component responsibilities, execution
 semantics, and the distinction between the target design and current probes.
 
+Phase 5 step 1 adds schema-10 startup recovery inventory. Use supervisor `status`
+to see the bounded recovery page and global hold count; `run inspect` includes
+recovery records for that run, including in offline mode. Recovery outcomes are
+recorded separately from the original lifecycle evidence. Lost work remains
+interrupted and uncertain cleanup keeps execution fenced. Ownership verification,
+explicit resolution commands and input restoration remain subsequent steps. See
+[recovery semantics](docs/ARCHITECTURE.md#startup-recovery-inventory-phase-5-step-1).
+Step 1 validation on 2026-12-24 ran 441 tests successfully (seven opt-in tests
+skipped), including 13 recovery cases. Ruff lint/format, both mypy scopes,
+dependency consistency and CLI help/version checks passed. This adds deterministic
+recovery evidence without extending the registered platform/client guarantees.
+
 Use Python 3.12 or newer on macOS or Linux. The `.python-version` file selects
 3.12 for tools that support it; pip does not install Python or read that file.
 

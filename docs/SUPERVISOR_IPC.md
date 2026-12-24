@@ -69,6 +69,18 @@ the legacy single-session limit.
 `configured_capacity` reports the configuration default. `occupied_sessions` includes
 preparation reservations and cleanup waits; `live_sessions` counts persisted starting
 or running processes, including clients whose attempts are waiting for input.
+Schema-10 startup adds `recovery` and `recovery_hold_count` to `status`.
+`recovery` contains at most 64 records within a 128 KiB record budget, `has_more`,
+`next_cursor`, and the global `hold_count`. It includes orphan resources without
+a run binding. Run inspection and offline history include the same `recovery`
+shape filtered to that run. Paginated recovery commands and explicit resolution
+controls remain Phase 5 step 3 work.
+Records include stable recovery/resource identity, supervisor identity, prior
+coordinator owner when known, affected entity IDs, last durable phase, submission
+state, cleanup evidence, revision, outcome, reason and hold. An `interrupted`
+recovery outcome supplements the original lifecycle record. Original success,
+failure, checkpoints and input history remain intact. Intent/decision events are
+stored in increasing SQLite order. Unresolved recovery holds fence launch.
 For list pagination, supply the last returned `record.id` as `after`; an empty
 page ends pagination. Inspect collections currently cap at 64 records; graph admission bounds tasks
 to that limit and dispatch creates at most one attempt per task. Raw transcripts and reports remain private file

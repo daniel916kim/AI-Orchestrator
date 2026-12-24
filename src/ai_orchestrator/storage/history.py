@@ -138,6 +138,10 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
             row[0]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
+        if "recovery_records" in tables:
+            from .recovery import RecoveryRepository
+
+            result["recovery"] = RecoveryRepository(store.db).inspect(run_id=str(run_id))
         result["pending_interventions"] = interventions(store, run_id)
         result["clients"] = [
             {

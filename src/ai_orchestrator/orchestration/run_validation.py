@@ -84,6 +84,10 @@ class RunValidator:
         return commit, tree
 
     def validate(self) -> None:
+        from ai_orchestrator.storage.recovery import RecoveryRepository
+
+        if RecoveryRepository(self.db).has_holds():
+            raise OwnershipError("durable recovery holds block combined checks")
         coordinator = self.coordinator
         if not all(t.task.state in TERMINAL_TASKS for t in coordinator._tasks()):
             if not coordinator._capacity().cleanup_hold:

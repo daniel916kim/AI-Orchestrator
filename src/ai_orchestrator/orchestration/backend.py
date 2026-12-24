@@ -373,6 +373,10 @@ class PtyExecutionBackend:
         self._require_capacity()
 
     def _require_capacity(self, *, graph: bool = False) -> None:
+        from ai_orchestrator.storage.recovery import RecoveryRepository
+
+        if RecoveryRepository(self.store.db).has_holds():
+            raise BackendBusy("durable recovery holds block execution")
         if self._active is not None and not graph:
             if not self._active._done.is_set() or not self._active.cleanup_confirmed:
                 raise BackendBusy("execution or cleanup is unresolved")

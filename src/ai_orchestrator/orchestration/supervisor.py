@@ -1,4 +1,4 @@
-"""Single-owner detached execution service. Crash reconciliation is deliberately manual."""
+"""Single-owner detached execution service with durable startup recovery inventory."""
 
 import argparse
 import asyncio
@@ -41,6 +41,7 @@ from .ipc import (
     send,
 )
 from .pool import RunPool
+from .reconciliation import Reconciliation
 from .submission import (
     MAX_SPEC_BYTES,
     PreparedSubmission,
@@ -99,20 +100,8 @@ class Supervisor:
         self.handle: PtyExecutionHandle | None = None
         self.pool: RunPool | None = None
         self.admitting = False
-        self.reconciliation_required = bool(
-            store.db.connection.execute(
-                f"SELECT 1 FROM runs WHERE state NOT IN ({TERMINAL_RUNS}) LIMIT 1"
-            ).fetchone()
-            or store.db.connection.execute(
-                "SELECT 1 FROM start_requests WHERE response IS NULL "
-                "UNION ALL SELECT 1 FROM dispatch_reservations WHERE state!='released' "
-                "UNION ALL SELECT 1 FROM coordinator_work WHERE released=0 "
-                "UNION ALL SELECT 1 FROM integrations "
-                "WHERE state IN ('preparing','running','interrupted') "
-                "UNION ALL SELECT 1 FROM run_validations WHERE state IN ('running','interrupted') "
-                "UNION ALL SELECT 1 FROM coordinators WHERE ownership_lost=1 LIMIT 1"
-            ).fetchone()
-        )
+        self.recovery = Reconciliation(store, self.instance_id)
+        self.reconciliation_required = self.recovery.startup()
 
         try:
             self.backend.require_capacity()
@@ -361,6 +350,8 @@ class Supervisor:
                 ),
                 "active": self.job is not None and not self.job.done(),
                 "reconciliation_required": self.reconciliation_required,
+                "recovery_hold_count": self.recovery.records.inspect()["hold_count"],
+                "recovery": self.recovery.records.inspect(),
                 "stopping": self.stopping.is_set(),
             }
         elif method == "list":

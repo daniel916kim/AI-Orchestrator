@@ -296,6 +296,8 @@ class CoordinatorTests(unittest.TestCase):
             "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
             "DROP TABLE client_selections; "
             "DELETE FROM schema_migrations WHERE version>=4; PRAGMA user_version=3;"
+            "DROP TABLE recovery_events; DROP TABLE recovery_records; "
+            "DROP TABLE supervisor_instances; "
         )
         with Database(self.config.state_dir, read_only=True) as database:
             self.assertEqual(Store(database).runs.get(coordinator.run_id).state, RunState.PENDING)
@@ -460,6 +462,8 @@ class CoordinatorTests(unittest.TestCase):
             "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
             "DROP TABLE client_selections; "
             "DELETE FROM schema_migrations WHERE version>=5; PRAGMA user_version=4;"
+            "DROP TABLE recovery_events; DROP TABLE recovery_records; "
+            "DROP TABLE supervisor_instances; "
         )
         with Database(self.config.state_dir, read_only=True) as database:
             self.assertEqual(database.connection.execute("PRAGMA user_version").fetchone()[0], 4)

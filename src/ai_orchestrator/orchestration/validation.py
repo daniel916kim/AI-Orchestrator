@@ -126,6 +126,10 @@ class ResultValidator:
         self.runner = runner
 
     async def validate(self, owner: AttemptRef) -> ValidationReport:
+        from ai_orchestrator.storage.recovery import RecoveryRepository
+
+        if RecoveryRepository(self.store.db).has_holds():
+            raise ValidationError("durable recovery holds block project checks")
         if self.store.db.connection.in_transaction:
             raise ValidationError("validation cannot run inside an outer transaction")
         cancel = threading.Event()
