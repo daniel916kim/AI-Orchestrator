@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -141,6 +142,40 @@ class SimulatedScope(ContainerScope):
 
 
 class ContainerTests(TestCase):
+    def test_live_startup_guard_blocks_launch_and_does_not_block_cleanup_commands(self) -> None:
+        scope = ContainerScope(
+            Path(sys.executable),
+            ContainerSettings(IMAGE, Path("/engine.sock")),
+            self.root / "guarded",
+        )
+        cancel = threading.Event()
+        cancel.set()
+        scope.limit_launches(time.monotonic() - 1, cancel)
+        with patch("ai_orchestrator.transport.container.subprocess.Popen") as launch:
+            with self.assertRaises(ContainerError):
+                scope._run("container", "create")
+            launch.assert_not_called()
+        self.assertTrue(scope.close())
+        scope.prefix = (sys.executable, "-c", "pass")
+        self.assertEqual(scope._run()[0], 0)
+
+    def test_startup_deadline_bounds_engine_command_and_preserves_mutation_uncertainty(
+        self,
+    ) -> None:
+        scope = ContainerScope(
+            Path(sys.executable),
+            ContainerSettings(IMAGE, Path("/engine.sock")),
+            self.root / "deadline",
+        )
+        scope.prefix = (sys.executable, "-c", "import time; time.sleep(10)")
+        scope.limit_launches(time.monotonic() + 0.05, threading.Event())
+        started = time.monotonic()
+        with self.assertRaises(ContainerError):
+            scope._run("container", "create")
+        self.assertLess(time.monotonic() - started, 2.5)
+        self.assertTrue(scope._command_uncertain)
+        self.assertFalse(scope.close())
+
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(temporary.cleanup)

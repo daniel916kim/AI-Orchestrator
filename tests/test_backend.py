@@ -85,6 +85,58 @@ from ai_orchestrator.transport.pty import PtyConfig, PtyTransport
 
 
 class BackendTests(IsolatedAsyncioTestCase):
+    async def test_cancel_after_version_probe_prevents_boundary_preparation(self) -> None:
+        entered, release = threading.Event(), threading.Event()
+
+        class Boundary(ContainerScope):
+            exit_code = None
+
+            def __init__(self) -> None:
+                self.prepared = False
+
+            def verify_version(self, expected: str, workspace: Path) -> None:
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("probe barrier expired")
+
+            def prepare(self, invocation: Invocation) -> Invocation:
+                self.prepared = True
+                return invocation
+
+            def close(self) -> bool:
+                return True
+
+        scope = Boundary()
+        profile = replace(
+            self.profile,
+            id=uuid4(),
+            container=ContainerSettings(
+                "sha256:" + "a" * 64, Path("/engine.sock"), str(self.profile.executable)
+            ),
+        )
+        backend = PtyExecutionBackend(
+            self.store,
+            options=self.options,
+            adapter_factory=lambda request: BackendFakeAdapter("complete"),
+            boundary_factory=lambda request, store: scope,
+        )
+        self.addAsyncCleanup(backend.aclose)
+        handle = await backend.start(self.request(profile=profile))
+        cancellation: asyncio.Task[None] | None = None
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+            cancellation = asyncio.create_task(handle.cancel("probe cancellation"))
+            while not handle._cancel.is_set():
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+        assert cancellation is not None
+        await asyncio.wait_for(cancellation, 5)
+        result = await self.result(handle)
+        self.assertFalse(scope.prepared)
+        self.assertEqual(result.submission, SubmissionState.NOT_SUBMITTED)
+        self.assertTrue(handle.cleanup_confirmed)
+
     async def test_staged_completion_ack_requires_committed_intent(self) -> None:
         from fixtures.backend_adapter import StagedManualFixture
 

@@ -1,6 +1,7 @@
 """Live graph ownership. Reservations are consumed once and never replayed."""
 
 import asyncio
+import json
 import threading
 from datetime import UTC, datetime
 from uuid import UUID
@@ -124,6 +125,7 @@ class RunPool:
         work: UUID | None = None
         preparation_clean = True
         preparation_reason = "preparation_failed"
+        validation_slot = False
         try:
             async with self.git:
                 if self.cancelled:
@@ -164,9 +166,17 @@ class RunPool:
             if self.cancelled:
                 await handle.cancel("operator cancellation during client startup")
             result = await handle.collect_result()
-            self.coordinator.finish(
-                dispatch.id, cleanup_confirmed=handle.cleanup_confirmed, at=now()
+            # Keep the session slot through validation. Otherwise
+            # a queued client can launch while checks still execute for this task.
+            validation_slot = (
+                handle.cleanup_confirmed
+                and not self.cancelled
+                and self.store.attempts.get(dispatch.attempt_id).state is AttemptState.RUNNING
             )
+            if not validation_slot:
+                self.coordinator.finish(
+                    dispatch.id, cleanup_confirmed=handle.cleanup_confirmed, at=now()
+                )
             if not handle.cleanup_confirmed or self.cancelled:
                 return
             if proven_startup_failure(result.submission, result.failure):
@@ -216,6 +226,16 @@ class RunPool:
                     self.validations.add(task)
                     try:
                         report = await self.validator.validate(handle.owner)
+                        self.coordinator.finish(
+                            dispatch.id,
+                            cleanup_confirmed=handle.cleanup_confirmed
+                            and not (
+                                report.result.failure is not None
+                                and report.result.failure.code == "validation_cleanup_uncertain"
+                            ),
+                            at=now(),
+                        )
+                        validation_slot = False
                         if report.accepted and not self.cancelled:
                             try:
                                 snapshot = asyncio.create_task(
@@ -278,6 +298,23 @@ class RunPool:
                 self._interrupt()
             # A failed preparation has no live transport. Unknown Git cleanup holds capacity.
         finally:
+            if validation_slot:
+                assert handle is not None
+                cleanup = self.store.db.connection.execute(
+                    "SELECT payload FROM events WHERE attempt_id=? AND kind='cleanup_observed' "
+                    "ORDER BY id DESC LIMIT 1",
+                    (str(dispatch.attempt_id),),
+                ).fetchone()
+                evidence = json.loads(cleanup[0]) if cleanup else {}
+                self.coordinator.finish(
+                    dispatch.id,
+                    cleanup_confirmed=handle.cleanup_confirmed
+                    and all(
+                        evidence.get(key) is True
+                        for key in ("group_absent", "descriptors_closed", "tool_cleanup_verified")
+                    ),
+                    at=now(),
+                )
             if handle is None:
                 if self.cancelled:
                     try:

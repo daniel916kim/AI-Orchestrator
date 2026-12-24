@@ -89,6 +89,8 @@ class _ProcessEvidence:
 
 
 def _run(config: PtyConfig, cancel: threading.Event) -> _ProcessEvidence:
+    if cancel.is_set():
+        return _ProcessEvidence(None, False, True, False, False)
     transport = PtyTransport(config)
     timed_out = False
     try:
@@ -134,6 +136,8 @@ class MacReadOnlyChecks:
     def _verify(
         self, workspace: Path, directory: Path, cancel: threading.Event, seconds: float
     ) -> bool:
+        if cancel.is_set() or seconds <= 0:
+            return False
         if self._verified is not None:
             return self._verified
         self._verified = False
@@ -181,6 +185,14 @@ class MacReadOnlyChecks:
         remaining_seconds: float,
     ) -> CheckExecution:
         start = time.monotonic()
+        if cancel.is_set() or remaining_seconds <= 0:
+            return CheckExecution(
+                CheckResult(
+                    check.name, CheckStatus.SKIPPED, expected_exit_code=check.expected_exit_code
+                ),
+                True,
+                reason="validation_cancelled_or_expired",
+            )
         cwd = workspace if check.cwd == "." else workspace / check.cwd
         if not cwd.is_dir() or not cwd.resolve().is_relative_to(workspace.resolve()):
             return CheckExecution(

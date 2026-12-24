@@ -259,7 +259,11 @@ class ResultValidator:
                     "Completion, process, timing, or cleanup evidence is insufficient.",
                 )
             started = time.monotonic()
-            deadline = started + max(0, run.limits.active_seconds_per_task - (prior_seconds or 0))
+            deadline = started + (
+                max(0, run.limits.active_seconds_per_task - prior_seconds)
+                if prior_seconds is not None
+                else 0
+            )
             specification: TaskSpec | None = None
             try:
                 metadata = root.parent / "metadata"
@@ -277,8 +281,10 @@ class ResultValidator:
                 specification = loaded
                 if graph is not None:
                     effective = loaded.limits.apply(run.limits)
-                    deadline = started + max(
-                        0, effective.active_seconds_per_task - (prior_seconds or 0)
+                    deadline = started + (
+                        max(0, effective.active_seconds_per_task - prior_seconds)
+                        if prior_seconds is not None
+                        else 0
                     )
             except (OSError, ValueError):
                 eligible = False
@@ -619,12 +625,13 @@ class ResultValidator:
                     )
                 if cleanup_uncertain:
                     _engine(store, owner, CleanupObserved(False, False, False), session.id)
-                _engine(
-                    store,
-                    owner,
-                    ExecutionTimingObserved(
-                        (prior_seconds or 0) + time.monotonic() - started, stopped=True
-                    ),
-                )
+                if prior_seconds is not None:
+                    _engine(
+                        store,
+                        owner,
+                        ExecutionTimingObserved(
+                            prior_seconds + time.monotonic() - started, stopped=True
+                        ),
+                    )
                 _engine(store, owner, ValidationFinished(validation_id, report_reference, accepted))
             return ValidationReport(validation_id, report_path, accepted, result)

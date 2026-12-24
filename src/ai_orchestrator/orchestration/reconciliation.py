@@ -95,7 +95,11 @@ class Reconciliation:
         evidence: dict[str, object] | None = None,
     ) -> None:
         submission = SubmissionState.UNKNOWN
+        evidence = dict(evidence or {})
         if attempt_id:
+            from ai_orchestrator.storage.accounting import elapsed_checkpoint
+
+            evidence["active_time"] = elapsed_checkpoint(self.store, attempt_id, owner_lost=True)
             row = self.db.connection.execute(
                 "SELECT payload FROM attempts WHERE id=?", (attempt_id,)
             ).fetchone()

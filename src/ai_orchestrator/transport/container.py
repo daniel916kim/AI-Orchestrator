@@ -11,6 +11,7 @@ import re
 import selectors
 import stat
 import subprocess
+import threading
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -71,6 +72,25 @@ class ContainerScope:
         self._failed_commands: list[subprocess.Popen[bytes]] = []
         self.journal = directory / "scope.json"
         self._workspace: Path | None = None
+        self._launch_deadline: float | None = None
+        self._cancel: threading.Event | None = None
+        self._closing = False
+
+    def limit_launches(self, deadline: float, cancel: threading.Event) -> None:
+        """Bound live startup commands; cleanup keeps its independent deadlines."""
+        self._launch_deadline = deadline
+        self._cancel = cancel
+
+    def _command_deadline(self, timeout: float) -> float:
+        deadline = time.monotonic() + timeout
+        if not self._closing:
+            if self._cancel is not None and self._cancel.is_set():
+                raise ContainerError("container startup cancelled")
+            if self._launch_deadline is not None:
+                deadline = min(deadline, self._launch_deadline)
+        if deadline <= time.monotonic():
+            raise ContainerError("container engine command timed out")
+        return deadline
 
     def _record(self, state: str) -> None:
         write_private_json(
@@ -101,6 +121,7 @@ class ContainerScope:
         )
 
     def _run(self, *arguments: str, timeout: float = 10) -> tuple[int, bytes]:
+        deadline = self._command_deadline(timeout)
         environment = {
             key: value for key, value in os.environ.items() if not key.startswith("DOCKER_")
         }
@@ -119,8 +140,9 @@ class ContainerScope:
             output = bytearray()
             os.set_blocking(process.stdout.fileno(), False)
             selector.register(process.stdout, selectors.EVENT_READ)
-            deadline = time.monotonic() + timeout
             while selector.get_map():
+                if not self._closing and self._cancel is not None and self._cancel.is_set():
+                    raise ContainerError("container startup cancelled")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ContainerError("container engine command timed out")
@@ -132,8 +154,20 @@ class ContainerScope:
                     output.extend(chunk)
                     if len(output) > MAX_REPLY:
                         raise ContainerError("container engine reply exceeded limit")
-            return process.wait(timeout=max(0.001, deadline - time.monotonic())), bytes(output)
+            while process.poll() is None:
+                if not self._closing and self._cancel is not None and self._cancel.is_set():
+                    raise ContainerError("container startup cancelled")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ContainerError("container engine command timed out")
+                try:
+                    process.wait(timeout=min(0.1, remaining))
+                except subprocess.TimeoutExpired:
+                    pass
+            return process.returncode, bytes(output)
         except BaseException:
+            if arguments[:2] in (("container", "create"), ("container", "start")):
+                self._command_uncertain = True  # A daemon mutation can finish after CLI death.
             try:
                 process.kill()  # This live, unreaped engine CLI only; never a container PID.
                 process.wait(timeout=2)
@@ -432,6 +466,8 @@ class ContainerScope:
 
     def verify_version(self, expected: str, workspace: Path) -> None:
         probe = ContainerScope(self.executable, self.settings, self.directory / "version-probe")
+        if self._launch_deadline is not None and self._cancel is not None:
+            probe.limit_launches(self._launch_deadline, self._cancel)
         self._probes.append(probe)
         try:
             invocation = probe.prepare(
@@ -450,6 +486,7 @@ class ContainerScope:
                 raise ContainerError("version probe cleanup is unresolved")
 
     def close(self) -> bool:
+        self._closing = True
         if self.removed:
             return True
         if not all(probe.close() for probe in self._probes):

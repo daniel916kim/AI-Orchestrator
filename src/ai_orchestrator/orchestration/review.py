@@ -56,6 +56,7 @@ def capture_changes(
                 timeout=min(30, deadline - time.monotonic()),
                 config=config,
                 allowed_codes=codes,
+                cancel=cancel,
             )
 
         if (
@@ -85,6 +86,7 @@ def capture_changes(
                 source,
                 ("rev-parse", "--path-format=absolute", "--git-common-dir"),
                 timeout=min(30, max(0.001, deadline - time.monotonic())),
+                cancel=cancel,
             ).strip()
         if (
             common != expected

@@ -486,13 +486,15 @@ and silence do not. Backend startup and input-acknowledgement deadlines default
 to 15 and 5 seconds, bounded control writes to 1 second, and each cancellation
 escalation stage to 1.5 seconds. Timing snapshots record startup, confirmed waits,
 resumption, periodic progress, and stop. Declared project-check deadlines remain
-stored in the specification; project-check execution belongs to Step 5.
+stored in the specification and consume the task's remaining active-time budget.
+See [operating limits and accounting](docs/ARCHITECTURE.md#capacity-and-admission).
 
 Submission becomes unknown immediately before PTY launch because argument
 submission may already have effects. Missing startup/turn confirmation cannot
 prove that nothing ran. Preflight and owner-thread creation failures before any
-client launch are recorded separately as known pre-submission failures. There
-are no automatic retries. Protocol ambiguity interrupts work without guessing
+client launch are recorded separately as known pre-submission failures. Only
+[proven pre-submission startup failures](docs/ARCHITECTURE.md#startup-retries)
+permit one automatic retry in an owned graph. Protocol ambiguity interrupts work without guessing
 success, and cancellation freezes terminal state before cleanup output is applied.
 
 The pending-observation buffer defaults to 256 records, the client-event budget
@@ -1005,14 +1007,16 @@ committed observations with attempt/session provenance.
 
 Whole-run cancellation commits the dispatch fence before acknowledging IPC,
 then cancels every owned client and validation worker. Preparation is joined and
-its late result cannot launch. Shutdown waits for all owned work and refuses
-unconfirmed cleanup. Restart observes unresolved runs, reservations and work
+its late result cannot launch. Shutdown keeps inspection available while joining
+owned work under the [shutdown bounds](docs/ARCHITECTURE.md#process-ownership-cancellation-and-recovery)
+and refuses unconfirmed cleanup. Restart observes unresolved runs, reservations and work
 leases as reconciliation holds; it never replays a saved launch or adopts a PID.
 Live input selection uses the request's exact attempt owner.
 
 ```sh
 python -m unittest discover -s tests -p test_pool.py -v
 python -m unittest discover -s tests -p test_supervisor.py -v
+python -m unittest discover -s tests -p test_operating_limits.py -v
 ```
 
 ## Verified handoffs and clarification

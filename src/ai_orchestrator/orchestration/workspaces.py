@@ -4,6 +4,7 @@ import json
 import os
 import selectors
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -36,8 +37,11 @@ def bounded_git(
     allowed_codes: tuple[int, ...] = (0,),
     index_file: Path | None = None,
     isolated_config: bool = False,
+    cancel: threading.Event | None = None,
 ) -> bytes:
     """Run explicit local Git operations without hooks or inherited Git overrides."""
+    if timeout <= 0 or (cancel is not None and cancel.is_set()):
+        raise WorkspaceError("Git operation cancelled or expired before launch")
     environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     environment.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
     if index_file is not None:
@@ -77,6 +81,8 @@ def bounded_git(
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ)
             while selector.get_map():
+                if cancel is not None and cancel.is_set():
+                    raise WorkspaceError("Git operation cancelled")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise WorkspaceError("Git operation exceeded its deadline")
@@ -88,14 +94,25 @@ def bounded_git(
                         raise WorkspaceError("Git output exceeded its configured limit")
                     else:
                         data.extend(chunk)
-        code = process.wait(timeout=max(0.001, deadline - time.monotonic()))
+        while process.poll() is None:
+            if cancel is not None and cancel.is_set():
+                raise WorkspaceError("Git operation cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise WorkspaceError("Git operation exceeded its deadline")
+            try:
+                process.wait(timeout=min(0.1, remaining))
+            except subprocess.TimeoutExpired:
+                pass
+        code = process.returncode
         if code not in allowed_codes:
             raise WorkspaceError("Git operation failed")
         return bytes(data)
     except subprocess.TimeoutExpired:
         raise WorkspaceError("Git operation exceeded its deadline") from None
     finally:
-        if process.poll() is None:
+        forced = process.poll() is None
+        if forced:
             process.kill()  # This unreaped direct Popen child owns its PID.
         process.stdout.close()
         try:
@@ -104,6 +121,12 @@ def bounded_git(
             raise WorkspaceError(
                 "Git cleanup could not be confirmed", cleanup_uncertain=True
             ) from None
+        if forced:
+            # Git can invoke helpers. Reaping its direct child after interruption
+            # cannot prove those helpers absent; preserve the ownership fence.
+            raise WorkspaceError(
+                "Interrupted Git helper cleanup is uncertain", cleanup_uncertain=True
+            )
 
 
 @dataclass(frozen=True, slots=True)

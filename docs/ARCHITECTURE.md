@@ -254,6 +254,30 @@ and descriptor closure. Verify tool descendants separately when a client places
 them in other groups or sessions. The PTY anchor reserves its group identity. The supervisor also requires
 container-boundary cleanup for registered client tools outside that group.
 
+Cancellation commits the coordinator fence before acknowledgement, wakes retry
+backoff, and prevents dependent dispatch and late preparation/admission results
+from launching. Live owned clients and checks stop through their protected handles.
+Accepted task artifacts and integration checkpoints survive cancellation; they do
+not imply aggregate success. Acknowledgement remains separate from verified cleanup.
+
+Shutdown keeps IPC status, inspection, cancellation and subscriptions available
+while owned work joins. A shutdown attempt waits at most 60 seconds; exceeding that
+deadline records `shutdown_cleanup_unresolved`, blocks admission and leaves cleanup
+running under the same owner. The service remains available for inspection and a
+later stop request. An unresolved cleanup cannot release capacity. PTY escalation
+defaults to 1.5 seconds per stage; project checks use 0.3 seconds. Engine commands
+have individual deadlines (normally 10 seconds, stop/removal 5 seconds) and up to
+2 seconds for direct engine-CLI reaping. Engine loss retains the cleanup hold.
+Live container startup and its version probe share the remaining startup/task
+budget and poll cancellation within 100 ms; cleanup retains independent command
+deadlines. An interrupted create/start command records daemon-effect uncertainty
+even when its host CLI was reaped, so a late engine mutation cannot authorize reuse.
+Integration and validation Git commands poll cancellation within 100 ms and allow
+up to 2 seconds for direct child reaping. Post-cancellation integration evidence
+reads retain independent five-second deadlines. Forced Git termination cannot
+prove helper absence and retains an unresolved cleanup hold; persisted process
+IDs cannot resolve it.
+
 ### Startup retries
 
 The live graph owner permits one automatic retry for a classified transient failure
@@ -272,9 +296,6 @@ Failed-attempt active time reduces the remaining task budget, including validati
 the startup window is per attempt. Restart abandons unused authorizations and
 fences consumed reservations without replay. Client fallback remains unsupported.
 See [inspection fields](SUPERVISOR_IPC.md) for retry history.
-
-Cancellation blocks downstream scheduling. Preserve artifacts and partial evidence
-even when an attempt fails or is interrupted.
 
 ## Persistent records and files
 
@@ -413,10 +434,29 @@ Offline history requires neither runtime discovery nor schema writes. See
 ## Capacity and admission
 
 Only one nonterminal run is admitted per state directory. The default session
-limit is two. Preparation, input/inspection waits, cancellation and unconfirmed
-cleanup retain capacity. Uncertain cleanup fences all new launches even when a
+limit is two. Preparation, task validation, input/inspection waits, cancellation
+and unconfirmed cleanup retain capacity. Uncertain cleanup fences all new launches even when a
 slot appears free. Detaching an observer releases its input claim while the
 session and reservation remain owned.
+
+Task execution and independent validation share the task's active-time budget,
+including consumed startup retries. Only confirmed actionable input waits pause
+the live monotonic clock. Task checks retain the session reservation until validation
+joins; one validation worker and one Git worker serialize these operations.
+Integration runs after sessions and task validation settle, with a separate budget
+of the run's active-seconds limit capped at 300 seconds. Combined validation has
+a separate budget capped at one hour, including checkpoint inspection and isolation
+probes; each check also retains its declared timeout. Late check success cannot
+override cancellation or an expired budget.
+
+History exposes the last confirmed active seconds and checkpoint event per attempt.
+Lost ownership leaves an explicit unmeasured interval when timing was not stopped
+or validation continued after the last checkpoint. Saved monotonic timestamps are
+never subtracted across processes, and unknown intervals are never filled with zero.
+Run inspection and reports summarize client-reported token counters across every
+attempt, with known totals, known/missing attempt counts and per-counter completeness.
+An entirely unavailable counter and monetary cost remain null. No cost enforcement
+is inferred from time, output size or incomplete client usage.
 
 Version-1 specs submit a single task; version-2 graphs use pinned profiles;
 version-3 graphs additionally support deterministic capability selection.

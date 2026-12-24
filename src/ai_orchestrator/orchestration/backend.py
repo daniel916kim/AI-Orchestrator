@@ -729,9 +729,19 @@ class _Worker:
             raise BackendError("adapter observation buffer exceeded")
         self.pending.extend(observations)
 
+    def _startup_active(self) -> None:
+        if self.handle._cancel.is_set():
+            raise _Abort("cancelled")
+        elapsed = self.clock.seconds(time.monotonic())
+        if elapsed >= self.limits.active_seconds_per_task:
+            raise _Abort("active_deadline")
+        if elapsed - self.carried_active >= self.options.startup_seconds:
+            raise _Abort("startup_deadline")
+
     def _execute(self) -> None:
         self._timing()
         self._observe(Diagnostic("startup_started", "Fresh execution owner started"))
+        self._startup_active()
         container = self.request.profile.container
         if container is not None:
             factory = self.handle.backend.boundary_factory
@@ -743,6 +753,15 @@ class _Worker:
                     container,
                     self.store.db.paths.directory("containers") / str(self.handle.session_id),
                 )
+            )
+            elapsed = self.clock.seconds(time.monotonic())
+            self.boundary.limit_launches(
+                time.monotonic()
+                + min(
+                    self.options.startup_seconds - (elapsed - self.carried_active),
+                    self.limits.active_seconds_per_task - elapsed,
+                ),
+                self.handle._cancel,
             )
         adapter_request = self.request
         context = ""
@@ -778,26 +797,23 @@ class _Worker:
             )
         if not invocation.requires_process_exit:
             raise BackendError("initial backend requires one-shot process exit")
-        if (
-            self.clock.seconds(time.monotonic()) - self.carried_active
-            >= self.options.startup_seconds
-        ):
-            raise _Abort("startup_deadline")
+        self._startup_active()
         if self.boundary is not None:
             try:
                 self.boundary.verify_version(
                     self.request.client_version, self.request.workspace.path
                 )
+                self._startup_active()
                 invocation = self.boundary.prepare(invocation)
             except OSError as error:
+                self._startup_active()
                 if error.errno in (errno.EAGAIN, errno.ENOMEM, errno.ETIMEDOUT):
                     raise _Abort("startup_transient") from error
                 raise
-            if (
-                self.clock.seconds(time.monotonic()) - self.carried_active
-                >= self.options.startup_seconds
-            ):
-                raise _Abort("startup_deadline")
+            except Exception:
+                self._startup_active()
+                raise
+            self._startup_active()
         evidence = self.store.db.paths.directory("invocations") / f"{self.handle.session_id}.json"
         if evidence.exists() or evidence.is_symlink():
             raise BackendError("existing invocation evidence cannot be replaced")

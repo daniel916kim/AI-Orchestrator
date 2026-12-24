@@ -59,6 +59,13 @@ authorization/consumption timestamps and `authorized`, `consumed` or `abandoned`
 state. These are additive result fields; IPC versions are unchanged. See
 [startup retry policy](ARCHITECTURE.md#startup-retries) for eligibility and recovery
 semantics.
+Inspection also includes `active_time` (at most 128 attempts), with
+`last_confirmed_active_seconds`, `checkpoint_event_id`, `stopped` and
+`unmeasured_interval`. `usage_summary` covers every persisted attempt, independently
+of collection truncation: `source=client_reported`, `attempts`, null `cost`, and
+`counters` keyed by token field. Each counter has nullable `known_total`,
+`known_attempts`, `missing_attempts` and `complete`; partial totals are not complete
+run usage. These fields also appear in run reports and offline inspection.
 
 Version-3 graphs add optional ordered `client_candidates` and `requirements.usage`.
 Omitting `client_profile` opts into capability selection. Explicit pins remain
@@ -74,7 +81,7 @@ versions and unknown parameters still fail. `capacity` remains the effective lim
 alias: it reports the admitted graph limit when a coordinator is present, otherwise
 the legacy single-session limit.
 `configured_capacity` reports the configuration default. `occupied_sessions` includes
-preparation reservations and cleanup waits; `live_sessions` counts persisted starting
+preparation reservations, task validation and cleanup waits; `live_sessions` counts persisted starting
 or running processes, including clients whose attempts are waiting for input.
 Schema-10 startup adds `recovery` and `recovery_hold_count` to `status`.
 `recovery` contains at most 64 records within a 128 KiB record budget, `has_more`,
@@ -135,11 +142,15 @@ run-scoped events, so terminal state and cancellation remain visible.
 
 Cancellation/stop acknowledgement does not imply verified cleanup or task success.
 Observe persisted lifecycle, cleanup, and validation events. A graceful stop
-cancels live work and waits for cleanup. If cleanup remains uncertain, shutdown
-is refused (`cleanup_unresolved` for a later stop), the service keeps inspection
+cancels live work and waits for cleanup while keeping status, inspection and
+subscriptions available. A shutdown attempt is bounded to 60 seconds; on expiry,
+`shutdown_cleanup_unresolved` is recorded and owned cleanup continues. If cleanup
+remains uncertain, shutdown is refused (`cleanup_unresolved` for a later stop),
+the service keeps inspection
 available, and new execution is blocked. Restart never adopts persisted PIDs or
 replaces nonterminal work. Verified container cleanup is automatic during startup;
 explicit recovery resolution and lost-request restoration are described below.
+See [cancellation and shutdown bounds](ARCHITECTURE.md#process-ownership-cancellation-and-recovery).
 The [CLI](../DEVELOPMENT.md#run-commands-and-controlled-attachment) exposes these
 operations and uses the same read-only history snapshot for offline inspection.
 
@@ -186,7 +197,7 @@ replay. A new run requires an explicit submission through normal admission check
 
 ## Graph capacity and results
 
-The effective limit includes preparation, running/input-waiting clients,
+The effective limit includes preparation, task validation, running/input-waiting clients,
 cancellation and unconfirmed cleanup. An uncertain cleanup observation blocks all
 fresh launches even when another slot is free. The verified capacity is two;
 larger limits require separate acceptance. Coordinator context

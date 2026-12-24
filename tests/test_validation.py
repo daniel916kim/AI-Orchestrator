@@ -190,6 +190,23 @@ class ValidationFixture(IsolatedAsyncioTestCase):
 
 
 class ValidationTests(ValidationFixture):
+    async def test_missing_execution_timing_is_not_replaced_with_zero(self) -> None:
+        owner, _, _ = await self.execute()
+        self.db.connection.execute(
+            "DELETE FROM events WHERE attempt_id=? AND kind='execution_timing_observed'",
+            (str(owner.attempt_id),),
+        )
+        runner = StubChecks()
+        report = await ResultValidator(self.store, runner=runner).validate(owner)
+        self.assertFalse(report.accepted)
+        self.assertEqual(runner.calls, [])
+        self.assertFalse(
+            self.db.connection.execute(
+                "SELECT 1 FROM events WHERE attempt_id=? AND kind='execution_timing_observed'",
+                (str(owner.attempt_id),),
+            ).fetchone()
+        )
+
     async def test_success_accepts_all_records_and_captures_binary_and_untracked_changes(
         self,
     ) -> None:

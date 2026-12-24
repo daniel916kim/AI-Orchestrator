@@ -4,6 +4,7 @@ import json
 from dataclasses import asdict
 from uuid import UUID
 
+from .accounting import elapsed_checkpoint, usage_summary
 from .codec import encode
 from .repositories import Store
 
@@ -144,6 +145,25 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
             row[0]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
+        result["usage_summary"] = usage_summary(store, run_id)
+        result["active_time"] = [
+            {
+                "attempt_id": row[0],
+                **elapsed_checkpoint(
+                    store,
+                    row[0],
+                    owner_lost="recovery_records" in tables
+                    and bool(
+                        connection.execute(
+                            "SELECT 1 FROM recovery_records WHERE attempt_id=? LIMIT 1", (row[0],)
+                        ).fetchone()
+                    ),
+                ),
+            }
+            for row in connection.execute(
+                "SELECT id FROM attempts WHERE run_id=? ORDER BY id LIMIT 128", (str(run_id),)
+            ).fetchall()
+        ]
         if "recovery_records" in tables:
             from .recovery import RecoveryRepository
 

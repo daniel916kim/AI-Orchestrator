@@ -35,6 +35,10 @@ class ReportChanged(RuntimeError):
     """A concurrent cancellation changed the report snapshot before publication."""
 
 
+class CombinedDeadline(ValueError):
+    """No remaining budget; this alone does not imply uncertain process cleanup."""
+
+
 class RunValidator:
     """Uses the same trusted check runner as task validation; never repairs or retries.
 
@@ -51,6 +55,9 @@ class RunValidator:
         self.cancel = cancel
         self.runner = runner or MacReadOnlyChecks()
         self.clean = True
+        self.deadline = time.monotonic() + min(
+            3600, self.store.runs.get(coordinator.run_id).limits.active_seconds_per_task
+        )
         self.run_id = str(coordinator.run_id)
         self.directory = self.db.paths.directory(f"runs/{self.run_id}/validation")
 
@@ -65,8 +72,19 @@ class RunValidator:
         root = Path(integration["workspace_path"])
 
         def git(*args: str) -> bytes:
+            if self.cancel.is_set():
+                raise ValueError("combined validation cancelled")
+            if time.monotonic() >= self.deadline:
+                raise CombinedDeadline("combined validation expired")
             try:
-                return bounded_git(root, args, timeout=10, limit=1024 * 1024, isolated_config=True)
+                return bounded_git(
+                    root,
+                    args,
+                    timeout=min(10, self.deadline - time.monotonic()),
+                    limit=1024 * 1024,
+                    isolated_config=True,
+                    cancel=self.cancel,
+                )
             except WorkspaceError as error:
                 self.clean &= not error.cleanup_uncertain
                 raise
@@ -141,9 +159,7 @@ class RunValidator:
                         "UPDATE run_validations SET tree=? WHERE run_id=?", (tree, self.run_id)
                     )
             # A separate bounded budget, with each declared check retaining its own timeout.
-            deadline = time.monotonic() + min(
-                3600, self.store.runs.get(coordinator.run_id).limits.active_seconds_per_task
-            )
+            deadline = self.deadline
             passed = reason is None
             for position, check in enumerate(spec.combined_checks):
                 definition = asdict(check)
@@ -229,8 +245,19 @@ class RunValidator:
                             if execution.resolved_executable
                             else None,
                         )
-                        if self._snapshot(integration) != (checkpoint, tree):
-                            raise ValueError("check changed integrated tree")
+                        if self.cancel.is_set():
+                            reason = "run_cancelled"
+                        elif time.monotonic() >= deadline:
+                            reason = "combined_validation_deadline"
+                        if reason is not None:
+                            evidence["reason"] = reason
+                            passed = False
+                            # Retain the returned check evidence, but reject late success.
+                            if not execution.cleanup_confirmed:
+                                reason = "combined_check_cleanup_uncertain"
+                        else:
+                            if self._snapshot(integration) != (checkpoint, tree):
+                                raise ValueError("check changed integrated tree")
                         if not execution.cleanup_confirmed:
                             reason = "combined_check_cleanup_uncertain"
                     if evidence["reason"] == "check_not_started":
@@ -263,6 +290,8 @@ class RunValidator:
                 self.clean = False
             state = "cancelled" if self.cancel.is_set() else "interrupted"
             reason = "combined_validation_" + state
+            if isinstance(error, CombinedDeadline) and not self.cancel.is_set():
+                state, reason = "failed", "combined_validation_deadline"
         finally:
             for reservation in (git_work, work):
                 if reservation is not None:
@@ -407,6 +436,8 @@ class RunValidator:
             "aggregate": asdict(outcome),
             "report_is_final": outcome.state is not RunState.RUNNING,
             "capacity": asdict(capacity),
+            "usage_summary": presentation["usage_summary"],
+            "active_time": presentation["active_time"],
             "dispatch_reservations": rows("dispatch_reservations"),
             "worker_ownership": rows("coordinator_work"),
             "tasks": tasks,
@@ -507,7 +538,9 @@ class RunValidator:
                 (self.run_id, relative, sha, outcome.state.value),
             )
             run = self.store.runs.get(coordinator.run_id)
-            if run.state is RunState.RUNNING and outcome.state is not RunState.RUNNING:
+            if (run.state is RunState.RUNNING and outcome.state is not RunState.RUNNING) or (
+                run.state is RunState.PENDING and outcome.state is RunState.CANCELLED
+            ):
                 self.store.runs.transition(run, outcome.state, at=now())
             coordinator._event("run_report_published", relative, now())
         return path
