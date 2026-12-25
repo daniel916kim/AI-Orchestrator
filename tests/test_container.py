@@ -36,6 +36,10 @@ IMAGE = "sha256:" + "a" * 64
 CID = "b" * 64
 
 
+# Docker Desktop shares /private/tmp; a Linux engine sees the host temporary directory.
+ENGINE_TMP = "/private/tmp" if sys.platform == "darwin" else None
+
+
 class SimulatedScope(ContainerScope):
     """Trusted unit dependency modelling daemon replies, not containment evidence."""
 
@@ -368,7 +372,7 @@ class NativeContainerTests(TestCase):
         "opt-in candidate client version required",
     )
     def test_real_client_version_probe_is_owned_and_removed(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="ao-client-version-", dir="/private/tmp")
+        temporary = tempfile.TemporaryDirectory(prefix="ao-client-version-", dir=ENGINE_TMP)
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name).resolve()
         workspace = root / "workspace"
@@ -392,7 +396,7 @@ class NativeContainerTests(TestCase):
         "opt-in candidate client required",
     )
     def test_inner_sandbox_launches_and_denies_a_write_allowed_by_outer_mount(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="ao-inner-sandbox-", dir="/private/tmp")
+        temporary = tempfile.TemporaryDirectory(prefix="ao-inner-sandbox-", dir=ENGINE_TMP)
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name).resolve()
         workspace = root / "workspace"
@@ -436,7 +440,7 @@ class NativeContainerTests(TestCase):
     def test_escaped_tools_die_after_client_and_attach_cli_death_without_harming_control(
         self,
     ) -> None:
-        root = Path(tempfile.mkdtemp(prefix="ao-container-test-", dir="/private/tmp"))
+        root = Path(tempfile.mkdtemp(prefix="ao-container-test-", dir=ENGINE_TMP))
         self.addCleanup(shutil.rmtree, root)
         workspace = root / "workspace"
         workspace.mkdir(mode=0o700)

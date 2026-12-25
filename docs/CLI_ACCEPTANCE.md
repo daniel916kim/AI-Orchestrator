@@ -76,8 +76,8 @@ The fixture preparer and driver exercise the production CLI, supervisor, pool,
 backend, handoffs, integration and check runner. They require the registered
 container profile, an already installed image, an explicit local Docker socket,
 and an existing client-managed login volume. They neither install tools nor copy
-login material. Checks use the supported macOS read-only/no-fork runner; a Linux
-guest does not establish support for a Linux host check runner.
+login material. Checks use the [host check runner](CHECK_EXECUTION.md); a Linux
+container guest does not establish Linux-host behavior.
 
 From an activated development environment, choose a fresh, short absolute path
 outside all Git worktrees. The configuration must select the registered container
@@ -317,6 +317,77 @@ python -m scripts.run_manual_acceptance \
 The audit writes a separate receipt, preserving original results and SQLite state.
 These acceptance cases do not establish recovery, resume, native cleanup or
 additional platform guarantees.
+
+## Crash recovery acceptance
+
+These cases run the production supervisor, IPC and storage with a deterministic
+fixture client, in private temporary state and repositories. They `SIGKILL` the
+supervisor during admission, submitted execution, a claimed input wait,
+integration and combined checks, then restart it:
+
+```sh
+python -m unittest discover -s tests -p test_recovery_acceptance.py -v
+```
+
+Each case requires that nothing is relaunched or replayed, the source checkout is
+unchanged and an unrelated process survives. Only the admission crash reconciles
+completely and accepts a new explicit run; the others
+[stay fenced](ARCHITECTURE.md#startup-recovery-inventory). Set
+`AI_ORCHESTRATOR_NATIVE_CHECKS=1` to add a case that kills the supervisor while a
+real sandboxed check is running.
+
+With the [containment test variables](PROCESS_CONTAINMENT.md#verification) set,
+a further case crashes during execution in a real owned container, then requires
+every hold to clear and a new explicit run to succeed. These are injected faults,
+not real-client evidence.
+
+## Release acceptance
+
+The first release targets the registered macOS configurations. These cases use
+the production CLI and supervisor with a real registered container client, and
+consume model usage. Prepare one directory per client, with a configuration that
+names each profile's image and login volume:
+
+```sh
+python -m scripts.prepare_release_acceptance \
+  --config /private/path/config.toml --client codex-linux \
+  --output-dir /private/tmp/ao-rel-codex
+python -m scripts.run_release_acceptance \
+  --case-dir /private/tmp/ao-rel-codex/crash --run-real-clients
+python -m scripts.run_release_acceptance \
+  --case-dir /private/tmp/ao-rel-codex/crash --verify-only
+```
+
+Repeat for the `limit` and `maintenance` cases, then for `claude-linux`. No
+operator input is needed.
+
+| Case | Passes when |
+|---|---|
+| `crash` | The driver kills its supervisor after submission; restart removes the container, replays nothing, clears every hold, reports the run `interrupted`, and a new explicit run succeeds |
+| `limit` | A 30-second active limit interrupts the run with `active_deadline`, without retry or a surviving container |
+| `maintenance` | A 512-byte transcript cap rotates while the run succeeds; replay, both exports, preview and explicit cleanup behave as documented |
+
+Every case preserves a dirty source checkout. A case runs once: a failed or
+inconclusive one (for example a task finishing before it can be interrupted)
+needs a freshly prepared directory. If `result.json` reports
+`supervisor_left_running`, stop it with that case's configuration.
+
+Rehearse the driver with a scripted client, without logins or model usage:
+
+```sh
+python -m unittest discover -s tests -p test_release_acceptance.py -v
+```
+
+### First-release scenario coverage
+
+| Scenario | Real-client procedure |
+|---|---|
+| Mixed overlap, dependent handoff, observer reconnect | [Mixed-client](#mixed-client-acceptance) |
+| Conflicting edits, combined checks, cancellation and tool cleanup | [Mixed-client](#mixed-client-acceptance), [graph](#graph-acceptance) and Claude containment probe |
+| Genuine approval, manual control, claimed wait | [Supervised](#supervised-acceptance) |
+| Rejected permission policies | [Native-profile audit](#native-profile-rejection-audit) |
+| Supervisor crash, uncertain effects, limits, rotation, export, cleanup | Release acceptance above |
+| Unknown prompt, ambiguous completion, output backpressure, disk faults | Deterministic injection only (`tests/test_backend.py`, `tests/test_pool.py`, `tests/test_transcript_retention.py`); they cannot be produced reliably with a real client |
 
 ## Operator timing
 

@@ -15,7 +15,7 @@ from ai_orchestrator.domain.states import RunState
 from ai_orchestrator.storage.history import inspect_run
 
 from .bundles import digest
-from .checks import CheckRunner, MacReadOnlyChecks
+from .checks import CheckRunner, native_checks
 from .coordinator import Coordinator, OwnershipError
 from .handoffs import verified_bytes
 from .scheduler import TERMINAL_TASKS
@@ -53,7 +53,7 @@ class RunValidator:
         self.store = coordinator.store
         self.db = self.store.db
         self.cancel = cancel
-        self.runner = runner or MacReadOnlyChecks()
+        self.runner = runner or native_checks()
         self.clean = True
         self.deadline = time.monotonic() + min(
             3600, self.store.runs.get(coordinator.run_id).limits.active_seconds_per_task

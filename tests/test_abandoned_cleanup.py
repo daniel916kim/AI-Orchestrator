@@ -3,10 +3,11 @@
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 from dataclasses import replace
 from pathlib import Path
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -16,14 +17,18 @@ import test_storage
 
 from ai_orchestrator.adapters.base import Invocation
 from ai_orchestrator.config import AppConfig, ClientSettings
-from ai_orchestrator.domain.models import ProcessIdentity
+from ai_orchestrator.domain.models import ContainerSettings, ProcessIdentity
 from ai_orchestrator.orchestration.reconciliation import Reconciliation
 from ai_orchestrator.orchestration.recovery_git import inspect_workspace
 from ai_orchestrator.orchestration.workspaces import git
 from ai_orchestrator.storage import codec
 from ai_orchestrator.storage.paths import private_directory
 from ai_orchestrator.storage.recovery import RecoveryRepository
-from ai_orchestrator.transport.container import AbandonedContainerScope, ContainerError
+from ai_orchestrator.transport.container import (
+    AbandonedContainerScope,
+    ContainerError,
+    ContainerScope,
+)
 from ai_orchestrator.transport.process import abandoned_process_evidence
 
 
@@ -379,6 +384,80 @@ class BoundCleanupTests(test_storage.StorageFixture):
             recovery.reconcile_containers(config)
         self.assertTrue(recovery.records.has_holds())
         self.assertFalse(live.calls)
+
+
+@skipUnless(
+    os.environ.get("AI_ORCHESTRATOR_CONTAINER_IMAGE"), "opt-in local container image required"
+)
+class NativeAbandonedCleanupTests(test_storage.StorageFixture):
+    def test_abandoned_running_scope_is_removed_and_unrelated_scope_survives(self) -> None:
+        engine = shutil.which("docker")
+        assert engine is not None
+        settings = ContainerSettings(
+            os.environ["AI_ORCHESTRATOR_CONTAINER_IMAGE"],
+            Path(os.environ["AI_ORCHESTRATOR_CONTAINER_SOCKET"]),
+            "/usr/local/bin/python3",
+        )
+        workspace = self.db.paths.directory(
+            f"runs/{self.ref.run_id}/attempts/{self.ref.attempt_id}/workspace"
+        )
+        self.workspace = replace(self.workspace, path=workspace)
+        self.profile = replace(self.profile, executable=Path(engine).resolve(), container=settings)
+        self.db.connection.execute(
+            "UPDATE client_profiles SET payload=? WHERE id=?",
+            (codec.encode(self.profile), str(self.profile.id)),
+        )
+        self.db.connection.execute(
+            "UPDATE workspaces SET path=?,payload=? WHERE id=?",
+            (str(workspace), codec.encode(self.workspace), str(self.workspace.id)),
+        )
+        client = ClientSettings(
+            self.profile.id,
+            self.profile.name,
+            str(self.profile.executable),
+            self.profile.tested_versions,
+            self.profile.capabilities,
+            self.profile.sandbox,
+            container=settings,
+        )
+        config = AppConfig(self.db.state_dir, self.root, clients=(client,))
+        other = self.root / "other-workspace"
+        other.mkdir(mode=0o700)
+        scopes = []
+        for directory, mounted in (
+            (self.db.paths.directory("containers") / str(self.session.id), workspace),
+            (self.root / "unrelated-scope", other),
+        ):
+            scope = ContainerScope(Path(engine).resolve(), settings, directory)
+            self.addCleanup(scope.close)
+            scope.prepare(
+                Invocation(
+                    Path(settings.client_executable),
+                    ("-I", "-B", "-c", "import time; time.sleep(60)"),
+                    mounted,
+                )
+            )
+            self.assertEqual(scope._run("container", "start", str(scope.container_id))[0], 0)
+            scopes.append(scope)
+        owned, unrelated = scopes
+
+        def running(scope: ContainerScope) -> bytes:
+            return unrelated._run(
+                "container", "ls", "--quiet", "--no-trunc", "--filter", f"id={scope.container_id}"
+            )[1].strip()
+
+        recovery = Reconciliation(self.store, str(uuid4()))
+        recovery.startup()
+        row = self.db.connection.execute(
+            "SELECT id FROM recovery_records WHERE resource_kind='container_journal'"
+        ).fetchone()
+        record = recovery.records.get(row[0])
+        self.assertTrue(record.hold)
+        result = recovery.reconcile(record.id, record.revision, config=config)
+        self.assertFalse(result.hold)
+        self.assertEqual(result.cleanup, "confirmed")
+        self.assertEqual(running(owned), b"")
+        self.assertEqual(running(unrelated), str(unrelated.container_id).encode())
 
 
 class GitRecoveryTests(test_integration.IntegrationFixture):

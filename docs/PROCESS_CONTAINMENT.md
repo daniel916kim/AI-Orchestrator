@@ -176,13 +176,19 @@ capturing changes. Native attempts use linked worktrees.
 ## Verification
 
 Run controlled containment tests only with an existing reviewed Linux Python
-image without declared volumes. Tests do not pull images:
+image without declared volumes. Tests do not pull images. They run against Docker
+Desktop on the macOS host or a local Linux engine (verified with Docker 29.1,
+cgroup v2, on the [declared Linux host](CHECK_EXECUTION.md)):
 
 ```sh
 AI_ORCHESTRATOR_CONTAINER_IMAGE=sha256:YOUR_FULL_LOCAL_IMAGE_ID \
 AI_ORCHESTRATOR_CONTAINER_SOCKET=/absolute/local/docker.sock \
 python -m unittest discover -s tests -p test_container.py -v
+python -m unittest discover -s tests -p test_abandoned_cleanup.py -v
 ```
+
+The second command also abandons a running scope and reconciles it, leaving an
+unrelated container running.
 
 Real compatibility and [production acceptance](CLI_ACCEPTANCE.md) are separate
 opt-in gates. Required evidence includes tools surviving forced client death

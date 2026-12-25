@@ -11,7 +11,7 @@ scope and [development setup](../DEVELOPMENT.md) for commands.
 | Area | Decision and reason |
 |---|---|
 | Runtime | Python 3.12+ with type annotations; async handles use a dedicated owner thread for the synchronous PTY transport and a separate SQLite connection per execution. |
-| Platforms | Verified macOS host with the registered Linux container client. Native Linux host check isolation and Windows support require separate work. |
+| Platforms | The first release targets macOS. Registered clients require a macOS 26.3 arm64 host running their Linux containers. On Linux 6.8 aarch64, supervision, storage, project checks and container cleanup are verified with fixtures, but no client profile is registered. Windows is unsupported. |
 | Deployment | Local, single-user operation with one execution owner per state directory. Distributed or shared execution is deferred. |
 | Interface | CLI first, separate from the engine so scheduling does not depend on a terminal UI. |
 | Client connection | Owned PTYs, with client-specific structured output when verified under that transport. Clients manage their own authentication and service connections. |
@@ -101,6 +101,12 @@ idempotent resolution. Verified records release the corresponding capacity holds
 fully resolved runs retire as interrupted. The old graph cannot resume, and fresh
 work requires explicit submission. See the [recovery controls](SUPERVISOR_IPC.md#recovery-controls-ipc-v3)
 for the protocol, cleanup requirements and remaining holds.
+
+Some holds cannot be cleared: a lost native attempt, or an interrupted
+integration or check operation, has no verifiable cleanup evidence. That state
+directory stays fenced for new runs. It remains available for inspection and
+export, and new work needs a different state directory after you have checked
+for leftover processes yourself.
 
 ### Execution components
 
@@ -502,9 +508,9 @@ both be established before declaring a workflow supported.
 Keep deterministic fixture tests separate from opt-in real-client acceptance.
 Require independent evidence for client protocol support, containment and host
 check execution. See the [acceptance runbook](CLI_ACCEPTANCE.md) and
-[check policy](CHECK_EXECUTION.md). Resume, automatic crash recovery, additional
-host platforms and broader permission policies require separate implementation
-and verification.
+[check policy](CHECK_EXECUTION.md). Resume, automatic crash recovery, further
+host configurations and broader permission policies require separate
+implementation and verification.
 
 ## Deterministic capability assignment
 

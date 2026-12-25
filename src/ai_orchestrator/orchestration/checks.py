@@ -1,4 +1,4 @@
-"""Predeclared project checks in a verified, read-only, single-process macOS sandbox."""
+"""Predeclared project checks in a verified, read-only, single-process OS sandbox."""
 
 import os
 import platform
@@ -16,6 +16,7 @@ from ai_orchestrator.transport.pty import PtyConfig, PtyTimeout, PtyTransport
 from .submission import CheckSpec
 
 PROFILE = "(version 1)(deny default)(allow file-read*)(allow process-exec)(allow sysctl-read)"
+_LINUX_LAUNCHER = Path(__file__).parents[1] / "transport" / "_linux_check.py"
 PROBE_MARKER = b"write-denied fork-denied spawn-denied network-denied\n"
 PROBE_CODE = """import errno, os, socket, sys
 outcomes = []
@@ -124,7 +125,7 @@ def _run(config: PtyConfig, cancel: threading.Event) -> _ProcessEvidence:
     )
 
 
-class MacReadOnlyChecks:
+class ReadOnlyChecks:
     """No unrestricted fallback. Writes, networking, IPC and fork are denied.
 
     Exec retains the sandbox and the direct child's protected Popen identity.
@@ -139,6 +140,10 @@ class MacReadOnlyChecks:
         self._verified: bool | None = None
         self._probe_cleanup = True
 
+    def _wrap(self, command: tuple[str, ...]) -> tuple[Path, tuple[str, ...]] | None:
+        """Launcher and arguments enforcing the policy; None on an unsupported host."""
+        raise NotImplementedError
+
     def _verify(
         self, workspace: Path, directory: Path, cancel: threading.Event, seconds: float
     ) -> bool:
@@ -147,19 +152,12 @@ class MacReadOnlyChecks:
         if self._verified is not None:
             return self._verified
         self._verified = False
-        if (
-            platform.system() != "Darwin"
-            or platform.machine() != "arm64"
-            or platform.mac_ver()[0] != "26.3"
-        ):
-            return False
-        sandbox = Path("/usr/bin/sandbox-exec")
-        if not sandbox.is_file() or cancel.is_set() or seconds <= 0:
-            return False
         target = directory.parent / "denied-write-probe"
+        wrapped = self._wrap((sys.executable, "-I", "-B", "-c", PROBE_CODE, str(target)))
+        if wrapped is None or cancel.is_set():
+            return False
         config = PtyConfig(
-            sandbox,
-            ("-p", PROFILE, sys.executable, "-I", "-B", "-c", PROBE_CODE, str(target)),
+            *wrapped,
             workspace,
             directory,
             timeout=min(5, seconds),
@@ -250,9 +248,10 @@ class MacReadOnlyChecks:
                 True,
                 reason="check_executable_missing",
             )
+        wrapped = self._wrap((str(executable), *check.argv[1:]))
+        assert wrapped is not None  # the same host passed the probe
         config = PtyConfig(
-            Path("/usr/bin/sandbox-exec"),
-            ("-p", PROFILE, str(executable), *check.argv[1:]),
+            *wrapped,
             cwd,
             directory,
             timeout=min(check.timeout_seconds, remaining),
@@ -281,3 +280,37 @@ class MacReadOnlyChecks:
             reason,
             executable,
         )
+
+
+class MacReadOnlyChecks(ReadOnlyChecks):
+    """Seatbelt profile on the verified macOS 26.3 arm64 host."""
+
+    def _wrap(self, command: tuple[str, ...]) -> tuple[Path, tuple[str, ...]] | None:
+        sandbox = Path("/usr/bin/sandbox-exec")
+        if (
+            platform.system() != "Darwin"
+            or platform.machine() != "arm64"
+            or platform.mac_ver()[0] != "26.3"
+            or not sandbox.is_file()
+        ):
+            return None
+        return sandbox, ("-p", PROFILE, *command)
+
+
+class LinuxReadOnlyChecks(ReadOnlyChecks):
+    """Landlock and seccomp on the verified Linux 6.8 aarch64 kernel series."""
+
+    def _wrap(self, command: tuple[str, ...]) -> tuple[Path, tuple[str, ...]] | None:
+        if (
+            platform.system() != "Linux"
+            or platform.machine() != "aarch64"
+            or not platform.release().startswith("6.8.")
+        ):
+            return None
+        return Path(sys.executable), ("-I", "-B", str(_LINUX_LAUNCHER), *command)
+
+
+def native_checks(*, output_cap: int = 1024 * 1024) -> ReadOnlyChecks:
+    """The host's enforced runner. Unsupported hosts fail its preflight."""
+    runner = LinuxReadOnlyChecks if platform.system() == "Linux" else MacReadOnlyChecks
+    return runner(output_cap=output_cap)

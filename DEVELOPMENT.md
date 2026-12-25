@@ -41,11 +41,12 @@ These check commands avoid creating Ruff and mypy cache folders. Automated
 behavior tests use a deterministic fake terminal client with temporary artifact
 directories and bounded execution; no AI clients or credentials are required.
 See [the fixture protocol and scenarios](tests/fixtures/README.md). Tests cover
-both pipe-based fixture behavior and actual PTY mechanics on macOS: terminal
+both pipe-based fixture behavior and actual PTY mechanics on macOS and Linux: terminal
 sizing, input waits, output capture, backpressure, cancellation, and cleanup.
 Domain tests additionally cover acceptance rules, ownership, capability checks,
 input resolution, active-time accounting, and strict event serialization without
-running clients or touching application state. Linux is not yet verified.
+running clients or touching application state. See
+[platform support](docs/ARCHITECTURE.md#scope-and-defaults) for what Linux covers.
 
 To type-check the fixture and tests as well as application code:
 
@@ -575,13 +576,11 @@ escapes, changed artifacts, and failed content criteria block acceptance. The
 reserved final-message file is required and treated only as data; manifests and
 model-generated commands never supply verification or runnable checks.
 
-`checks.py` executes only the spec's named argument lists. Its production
-`MacReadOnlyChecks` runner supports the tested macOS 26.3/arm64 host and verifies
-the OS sandbox before running a check. Writes, networking, IPC, forks, and child
-spawning are denied; reads are not restricted to the repository. Checks needing
-writes/subprocesses are unsupported in this mode. There is no unrestricted
-fallback on Linux, another unvalidated host, or a host that cannot apply the
-sandbox. See [check execution compatibility](docs/CHECK_EXECUTION.md).
+`checks.py` executes only the spec's named argument lists, using the host's
+enforced read-only, single-process runner. Checks needing writes or subprocesses
+are unsupported, and there is no unrestricted fallback. See
+[check execution compatibility](docs/CHECK_EXECUTION.md) for supported hosts and
+policy.
 
 Each check has bounded PTY output and a deadline clamped to the task's remaining
 active-time budget. Actual and expected exit codes are recorded separately,
@@ -632,17 +631,9 @@ Run deterministic validation tests without native sandbox access:
 python -m unittest discover -s tests -p test_validation.py -v
 ```
 
-Opt into the real macOS isolation tests in a host context that permits sandbox
-creation (no real AI clients or service connections are used):
-
-```sh
-AI_ORCHESTRATOR_NATIVE_CHECKS=1 python -m unittest discover -s tests -p test_validation.py -v
-```
-
-The native cases exercise real checks over owned PTYs, timeout/forced cleanup,
-write/network/fork/spawn denials, expected nonzero exits, and successful
-temporary-repository acceptance. Normal tests use trusted stub runners for
-failure/concurrency paths and skip the opt-in native cases explicitly.
+The native isolation cases are opt-in; see
+[check verification](docs/CHECK_EXECUTION.md#verification). Normal tests use
+trusted stub runners for failure and concurrency paths.
 
 ## Integrated foundation checks
 
@@ -1609,6 +1600,9 @@ stays interrupted, and new work requires an explicit submission.
 See [recovery semantics](docs/ARCHITECTURE.md#startup-recovery-inventory) and the
 [IPC contract](docs/SUPERVISOR_IPC.md#recovery-controls-ipc-v3) for request history,
 revision/idempotency rules and cleanup requirements.
+
+[Crash recovery acceptance](docs/CLI_ACCEPTANCE.md#crash-recovery-acceptance)
+reproduces supervisor loss at lifecycle boundaries.
 
 ## Export and cleanup commands
 

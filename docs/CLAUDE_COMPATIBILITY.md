@@ -72,7 +72,12 @@ stays in the raw/escaped transcript; Claude does not produce or require Codex's
 final-message file. Existing Codex file references and acceptance behavior remain.
 Reported token/cache counters map to shared usage; monetary accounting is unchanged.
 
-Records are limited to 1 MiB, with at most 4096 nonempty records and tracked tools.
+`system` records other than `init`, `ui_invalidate` and `thinking_tokens` are
+rejected. `thinking_tokens` progress is accepted only after init, with
+non-negative integer counts, and does not confirm consumption.
+
+Records are limited to 1 MiB, with at most 4096 nonempty records and tracked
+tools; progress records count toward that limit.
 UTF-8 splits, CSI redraw/color sequences, diagnostics and EOF are handled without
 scanning answer text for prompts. Unknown, malformed, duplicate, oversized,
 truncated and contradictory evidence yields bounded uncertainty. Parser failure

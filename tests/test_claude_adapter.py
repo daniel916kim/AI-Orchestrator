@@ -103,6 +103,35 @@ class ClaudeAdapterTests(unittest.TestCase):
         self.feed(adapter, b"", eof=True)
         self.assertEqual(adapter.completion, CompletionState.CONFIRMED)
 
+    def test_thinking_progress_is_control_only_and_follows_init(self) -> None:
+        session = RECORDS[1]["session_id"]
+        progress: dict[str, object] = {
+            "type": "system",
+            "subtype": "thinking_tokens",
+            "estimated_tokens": 50,
+            "estimated_tokens_delta": 50,
+            "session_id": session,
+            "uuid": "progress",
+        }
+        head = record(RECORDS[0]) + record(RECORDS[1])
+        rest = b"".join(record(r) for r in RECORDS[2:])
+
+        adapter = self.prepared()
+        self.feed(adapter, head)
+        self.assertEqual(self.feed(adapter, record(progress)), ())
+        self.assertNotEqual(adapter.submission, SubmissionState.SUBMITTED)
+        self.feed(adapter, rest, eof=True)
+        self.assertEqual(adapter.completion, CompletionState.CONFIRMED)
+
+        for data in (
+            record(RECORDS[0]) + record(progress) + record(RECORDS[1]) + rest,
+            head + record({**progress, "estimated_tokens": True}) + rest,
+            head + record({**progress, "estimated_tokens_delta": -1}) + rest,
+        ):
+            adapter = self.prepared()
+            self.feed(adapter, data, eof=True)
+            self.assertEqual(adapter.completion, CompletionState.AMBIGUOUS)
+
     def test_faults_are_bounded_and_never_confirm_completion(self) -> None:
         cases = [
             b"",

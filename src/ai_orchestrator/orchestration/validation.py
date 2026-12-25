@@ -43,7 +43,7 @@ from ai_orchestrator.storage.paths import require_private
 from ai_orchestrator.storage.repositories import Store
 
 from .artifacts import FileEvidence, verify_file
-from .checks import CheckExecution, CheckRunner, MacReadOnlyChecks
+from .checks import CheckExecution, CheckRunner, native_checks
 from .review import capture_changes
 from .submission import TaskSpec
 from .workspaces import write_private_json
@@ -349,7 +349,7 @@ class ResultValidator:
             check_rows: list[dict[str, object]] = []
             outcomes: list[CheckResult] = []
             cleanup_uncertain = False
-            runner = self.runner or MacReadOnlyChecks(output_cap=self.options.check_output_bytes)
+            runner = self.runner or native_checks(output_cap=self.options.check_output_bytes)
             specs = {check.name: check for check in specification.checks} if specification else {}
             for index, name in enumerate(task.criteria.check_names):
                 check = specs.get(name)
