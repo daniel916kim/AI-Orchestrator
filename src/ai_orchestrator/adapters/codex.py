@@ -299,6 +299,7 @@ class CodexAdapter:
             "agent_message",
             "tool_call",
             "command_execution",
+            "file_change",
         }:
             raise ValueError("unknown item type")
         if value.get("error") is not None:
@@ -310,6 +311,18 @@ class CodexAdapter:
             _identifier(value.get("tool"))
             if "status" in value:
                 raise ValueError("unverified tool-call status")
+        elif kind == "file_change":
+            changes, status = value.get("changes"), value.get("status")
+            if not isinstance(changes, list) or not all(
+                isinstance(change, dict)
+                and isinstance(change.get("path"), str)
+                and change.get("kind") in ("add", "delete", "update")
+                for change in changes
+            ):
+                raise ValueError("invalid file change shape")
+            allowed = ("completed", "failed") if event == "item.completed" else ("in_progress",)
+            if status not in allowed:
+                raise ValueError("invalid file change status")
         else:
             if not isinstance(value.get("command"), str) or not isinstance(
                 value.get("aggregated_output"), str
@@ -332,7 +345,7 @@ class CodexAdapter:
             if len(self._items) >= MAX_ITEMS:
                 raise ValueError("item tracking limit exceeded")
             if event != "item.started" and not (
-                event == "item.completed" and kind == "agent_message"
+                event == "item.completed" and kind in {"agent_message", "file_change"}
             ):
                 raise ValueError("item update/completion without start")
             previous = _Item(str(kind))
@@ -357,4 +370,12 @@ class CodexAdapter:
                         ),
                     )
                 return (outcome,)
+            if kind == "file_change" and value["status"] == "failed":
+                return (
+                    self._failure(
+                        "codex_file_change_failed",
+                        "Codex reported a failed file change; task acceptance is blocked.",
+                        at,
+                    ),
+                )
         return ()
