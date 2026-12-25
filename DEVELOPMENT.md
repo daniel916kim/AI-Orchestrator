@@ -1609,3 +1609,39 @@ stays interrupted, and new work requires an explicit submission.
 See [recovery semantics](docs/ARCHITECTURE.md#startup-recovery-inventory) and the
 [IPC contract](docs/SUPERVISOR_IPC.md#recovery-controls-ipc-v3) for request history,
 revision/idempotency rules and cleanup requirements.
+
+## Export and cleanup commands
+
+Export a run into a new directory whose parent is private:
+
+```sh
+mkdir -m 700 /short/private/exports
+ai-orchestrator run export RUN_UUID /short/private/exports/RUN_UUID
+ai-orchestrator run inspect-export /short/private/exports/RUN_UUID
+```
+
+Existing destinations and destinations inside the state directory are rejected.
+Add `--include-transcripts` to copy retained output. Exports are not redacted.
+
+Cleanup is permanent. Export first, then stop the supervisor, preview, and name
+each resource to delete:
+
+```sh
+ai-orchestrator supervisor stop
+ai-orchestrator cleanup preview RUN_UUID
+ai-orchestrator cleanup execute RUN_UUID --resource artifact:ID --resource workspace:ID
+```
+
+Up to 512 resources can be selected per command. Removing a workspace discards
+its uncommitted files and run branch. The integration workspace is where the
+combined result lives, and an export cannot restore it as a Git repository.
+After an interruption, rerun `execute` with the IDs whose preview `deletion.state`
+is `intent`. Pass the same `--config` and `--state-dir` used for the run.
+
+```sh
+python -m unittest discover -s tests -p test_maintenance.py -v
+```
+
+See [export](docs/ARCHITECTURE.md#portable-export) and
+[cleanup](docs/ARCHITECTURE.md#explicit-cleanup) for contents, bounds and
+refusal rules.

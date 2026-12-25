@@ -98,6 +98,9 @@ class Supervisor:
         backend: PtyExecutionBackend | None = None,
         validator: ResultValidator | None = None,
     ) -> None:
+        from .maintenance import require_no_pending_cleanup
+
+        require_no_pending_cleanup(store)
         self.config = config
         self.store = store
         self.backend = backend or PtyExecutionBackend(store)

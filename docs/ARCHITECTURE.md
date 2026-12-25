@@ -424,6 +424,54 @@ draining after that limit or a log write failure, including after observer exit.
 Existing oversized logs are preserved without further appends. These auxiliary
 limits do not evict artifacts or alter permission and cleanup requirements.
 
+### Portable export
+
+`run export` writes one run's evidence to a new private directory. It reads
+records from a temporary SQLite backup, so they share one event cursor, and it
+needs no client executables, credentials or sessions. The backup is deleted
+before publication because it also holds other runs. Files referenced by those
+records are read afterwards and can differ from the snapshot; a non-terminal run
+is marked `partial`.
+
+`manifest.json` (version 1) records the cursor, a size and SHA-256 per file,
+transcript retention ranges, and missing content with a reason. `history.json`
+and per-table JSON files hold the run-scoped records. Content files cover
+recorded artifacts, handoff snapshots, reports and patches; transcripts are
+included only on request. `COMPLETE` is written last and holds the manifest
+digest. `run inspect-export` verifies all digests before returning the history,
+and never imports or executes anything.
+
+Stored clarification answers, client launch and credential fields, `.git`,
+client configuration and dispatch context directories are omitted. Symlinks,
+hard-linked, foreign and special files are not followed or copied. Content is
+**not redacted**: output, artifacts, patches and event text can contain secrets,
+and records include local paths. Export is limited to 8192 files, 128 MiB per
+file, 1 GiB in total and a five-minute deadline. It contains no Git objects and
+is not a repository backup.
+
+### Explicit cleanup
+
+`cleanup preview` lists exact resource IDs for a run's transcripts, artifacts,
+attempt workspaces, integration workspace, handoff snapshots and run-owned refs.
+It changes nothing. `cleanup execute` removes only the selected IDs, and only
+with the supervisor stopped. It refuses while any run in the state directory is
+unfinished or holds unresolved ownership or cleanup, when process cleanup is
+unverified for the selected run, and for a handoff that was delivered to a
+consumer. A workspace can be selected only together with the artifacts inside it.
+
+All selections are validated before any deletion. File identity, content and Git
+bindings are checked again at removal; linked worktrees are removed through
+their registration, and the run branch is deleted only if it still has the
+expected head. The source checkout, index and other refs are left alone, and no
+prune, reset or clean is run.
+
+Intent is committed before deletion. While any intent is unfinished, the
+supervisor refuses to start; rerunning `execute` with the same IDs resumes it.
+If a resource no longer matches its recorded identity, or a worktree removal
+stopped partway, the command keeps refusing and needs manual inspection; there
+is no force override. Records and events remain, and history marks deleted
+content as unavailable through `content_deletions`.
+
 ## Workspaces, integration, and permissions
 
 Start each editing attempt from a recorded Git base. Native attempts use linked

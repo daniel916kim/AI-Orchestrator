@@ -11,4 +11,5 @@ integrates changes and checks the combined result before presenting it for revie
 Users can follow progress, inspect agent output, respond to supported requests,
 and cancel work through a command-line interface. A background supervisor keeps
 sessions running when the interface closes, while persistent history preserves
-outputs, decisions, and results for later inspection.
+outputs, decisions, and results for later inspection. A run can be exported for
+offline inspection, and its stored content deleted by explicit selection.

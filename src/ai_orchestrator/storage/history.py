@@ -128,6 +128,9 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
     try:
         run = store.runs.get(run_id)
         result: dict[str, object] = {"run": json.loads(encode(run))}
+        from ai_orchestrator.orchestration.maintenance import deletion_history
+
+        result["content_deletions"] = deletion_history(store, run_id)
         for table in ("tasks", "attempts", "sessions", "artifacts", "input_requests"):
             result[table] = [
                 json.loads(row[0])
@@ -137,6 +140,14 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
                     (str(run_id),),
                 )
             ]
+        deletions = result["content_deletions"]
+        assert isinstance(deletions, list)
+        deleted = {row["resource_id"] for row in deletions}
+        artifacts = result["artifacts"]
+        assert isinstance(artifacts, list)
+        for artifact in artifacts:
+            if "artifact:" + artifact["record"]["id"] in deleted:
+                artifact.update(content_available=False, missing_reason="explicit_cleanup")
         result["profiles"] = [
             json.loads(encode(store.profiles.get(UUID(row[0]))))
             for row in connection.execute(

@@ -349,7 +349,7 @@ class CoordinatorRequestRecoveryTests(test_integration.IntegrationFixture):
         coordinator, _ = self.graph(count=1)
         self.db.connection.executescript(
             "DROP TABLE recovery_events; DROP TABLE recovery_records; "
-            "DROP TABLE supervisor_instances; DROP TABLE startup_retries; "
+            "DROP TABLE supervisor_instances; DROP TABLE startup_retries; DROP TABLE data_cleanup; "
             "DELETE FROM schema_migrations WHERE version>=10; PRAGMA user_version=9;"
         )
         with Database(self.db.state_dir, read_only=True) as database:

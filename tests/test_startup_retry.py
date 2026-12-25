@@ -192,8 +192,9 @@ class RetryStorageTests(TestCase):
         self.db.close()
         path = self.db.path
         with sqlite3.connect(path) as connection:
+            connection.execute("DROP TABLE data_cleanup")
             connection.execute("DROP TABLE startup_retries")
-            connection.execute("DELETE FROM schema_migrations WHERE version=12")
+            connection.execute("DELETE FROM schema_migrations WHERE version>=12")
             connection.execute("PRAGMA user_version=11")
         self.db = Database(self.config.state_dir)
         self.addCleanup(self.db.close)

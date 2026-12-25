@@ -217,6 +217,7 @@ class RunValidationTests(test_integration.IntegrationFixture):
             "DELETE FROM schema_migrations WHERE version>=7; PRAGMA user_version=6;"
             "DROP TABLE recovery_events; DROP TABLE recovery_records; "
             "DROP TABLE supervisor_instances; DROP TABLE startup_retries; "
+            "DROP TABLE data_cleanup; "
         )
         with Database(self.config.state_dir, read_only=True) as db:
             self.assertEqual(db.connection.execute("PRAGMA user_version").fetchone()[0], 6)

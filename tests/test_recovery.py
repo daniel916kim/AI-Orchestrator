@@ -166,6 +166,7 @@ class RecoveryTests(test_storage.StorageFixture):
         connection = sqlite3.connect(path)
         for table in (
             "startup_retries",
+            "data_cleanup",
             "recovery_events",
             "recovery_records",
             "supervisor_instances",
@@ -281,7 +282,7 @@ class RecoveryTests(test_storage.StorageFixture):
 
         self.db.connection.executescript(
             "DROP TABLE recovery_events; DROP TABLE recovery_records; "
-            "DROP TABLE supervisor_instances; DROP TABLE startup_retries;"
+            "DROP TABLE supervisor_instances; DROP TABLE startup_retries; DROP TABLE data_cleanup;"
             "DELETE FROM schema_migrations WHERE version>=10; PRAGMA user_version=9;"
         )
         migration = (
