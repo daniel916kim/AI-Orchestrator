@@ -105,12 +105,24 @@ For list pagination, supply the last returned `record.id` as `after`; an empty
 page ends pagination. Graph admission bounds tasks to 64, with at most two attempts
 per task. Inspection retains up to 128 attempt/session/reservation records within
 the response byte budget; other collection limits vary by record type. Raw
-transcripts and reports remain private file references. Output events identify committed transcript offsets, not terminal
-commands to execute. Consumers must escape displayed terminal content.
+transcripts and reports remain private file references. `inspect` adds
+`transcript_retention` for at most 128 sessions, subject to the response budget.
+Each entry identifies the session and its version-1 manifest evidence, with status
+`closed`, `open_or_interrupted`, `incomplete` or `legacy_or_unavailable`. Manifest
+observations are read separately from the SQLite snapshot and can race live
+rotation; they do not certify task completion. `omitted.transcript_retention`
+reports entries dropped by the response budget.
+
+Output events use logical raw offsets and the existing session `raw.bin` reference,
+which can outlive that file. Resolve retained ranges through `retention.json`;
+missing ranges must be shown as gaps. Inspection cursors remain event IDs even
+when display content rotates out. Offline replay supports older sessions without
+a manifest and escapes terminal content. See
+[retention and failure semantics](ARCHITECTURE.md#transcript-retention-and-replay).
 List/inspect presentation budgets are 240 KiB, leaving room for the IPC envelope.
 If inspection needs further reduction, `omitted` records how many trailing entries
-were removed from each collection. Saved reports/transcripts remain available by
-private reference; offline inspection uses the same bounds without migrations.
+were removed from each collection. Reports and retained transcript ranges use
+private references; offline inspection uses the same bounds without migrations.
 
 Subscribe cursors are nonnegative integers (zero replays all). Frames carry
 `result.event` in the existing event schema. Every subsequent query selects

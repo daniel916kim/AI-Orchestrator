@@ -21,6 +21,7 @@ from ai_orchestrator.domain.states import (
 from ai_orchestrator.storage.database import Database
 from ai_orchestrator.storage.repositories import Store
 from ai_orchestrator.transport.pty import PtyTransport
+from ai_orchestrator.transport.transcripts import manifest
 from scripts.codex_pty_spike import PtySpike
 
 
@@ -183,8 +184,8 @@ class LifecycleTests(unittest.TestCase):
                     self.assertEqual(lifecycle.task.state, TaskState.SUCCEEDED)
                     if scenario == "output-burst":
                         self.assertTrue(lifecycle.transport.truncated)
-                        self.assertEqual(
-                            (lifecycle.transport.config.output_dir / "raw.bin").stat().st_size, cap
+                        self.assertLessEqual(
+                            manifest(lifecycle.transport.config.output_dir)["retained_bytes"], cap
                         )
                         self.assertTrue(
                             any(

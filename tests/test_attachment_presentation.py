@@ -22,7 +22,7 @@ class AttachmentPresentationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             transcript = root / relative
-            transcript.parent.mkdir(parents=True)
+            transcript.parent.mkdir(mode=0o700, parents=True)
             transcript.write_bytes(raw)
             transcript.chmod(0o600)
             store = MagicMock()

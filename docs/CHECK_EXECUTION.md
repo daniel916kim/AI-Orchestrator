@@ -37,8 +37,13 @@ AI_ORCHESTRATOR_NATIVE_CHECKS=1 python -m unittest discover -s tests -p test_val
 
 The script uses no AI credentials or services. Native cases are opt-in so the
 normal suite can run inside environments where the OS cannot apply this sandbox.
-`checks.py` preserves bounded raw and escaped output and explicit truncation.
-These files remain sensitive and are not safe to publish automatically.
+`checks.py` preserves a bounded prefix of raw and escaped output with explicit
+truncation, using a separate combined byte budget of 1 MiB per check and 4096
+bytes per isolation probe. Prefix sizing reserves worst-case escaping overhead;
+it can retain fewer raw bytes than half the budget. Capture write failures leave
+the check outcome unknown and still require owned cleanup. These files remain
+sensitive and are not safe to publish automatically. See the
+[storage limits](ARCHITECTURE.md#transcript-retention-and-replay).
 
 Task specs authorize argument lists and expected exit outcomes. Commands from
 final answers/manifests are never run. This is a narrow project-check runner,

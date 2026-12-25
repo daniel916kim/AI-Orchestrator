@@ -23,6 +23,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ai_orchestrator.transport.pty import PtyConfig, PtyTimeout, PtyTransport
+from ai_orchestrator.transport.transcripts import read_complete
 from scripts.probe_codex_compatibility import cancellation_tool, private_json
 
 EXPECTED_VERSION = "2.1.319 (Claude Code)"
@@ -554,13 +555,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     transport.pump(0.05)
             if transport.truncated or transport.launch_failed or transport.returncode != 0:
                 raise ValueError("client metadata/authentication unavailable; no task launched")
-        version = (root / "version/raw.bin").read_text().strip()
+        version = read_complete(root / "version", 65536).decode("utf-8").strip()
         metadata["version"] = version
         if version != EXPECTED_VERSION:
             raise ValueError(
                 "unreviewed Claude build; inspect private local help before changing gate"
             )
-        help_text = (root / "help/raw.bin").read_text()
+        help_text = read_complete(root / "help", 65536).decode("utf-8")
         for flag in invocation(args.case):
             if flag.startswith("--") and flag != "--" and flag not in help_text:
                 raise ValueError("required candidate control missing from local help")

@@ -173,23 +173,32 @@ Observation names are `submission`, `input-wait`, `turn-complete`, and
 applicable checks before recording validation. The harness does not parse client
 prompts or infer task success from silence, process exit, or artifact existence.
 The timeout is total wall-clock time, including input waits; active-time
-accounting comes later. Operator input is line based, limited to 4095 bytes per
+accounting is separate in production. Operator input is line based, limited to 4095 bytes per
 line. Input EOF stops forwarding input while capture continues to the deadline.
 
 The harness creates a private directory (0700) and files (0600), possibly further
 restricted by umask:
 
-- `raw.bin`: Original PTY bytes, capped by `--transcript-cap` (default 100 MiB).
-  After truncation the harness continues draining output to avoid blocking clients.
-- `display.txt`: Incrementally decoded text with terminal controls escaped, also
-  used for console display. Its size is bounded by ten times the raw cap plus a
-  decoder tail. Never replay `raw.bin` directly to a terminal.
-- `events.jsonl`: Ordered lifecycle/process metadata, signal actions, truncation,
-  and operator observations. Lifecycle events survive output truncation.
+- `retention.json`: Versioned retained ranges, segment lengths, rotations and
+  capture status. `--transcript-cap` (default 100 MiB) bounds the combined raw and
+  escaped display bytes across all segments; zero retains no content.
+- `raw.bin` / `display.txt` and numbered segment pairs: Retained original PTY
+  bytes and escaped UTF-8 display. Older pairs rotate out; use manifest-aware
+  replay rather than concatenating files or sending raw bytes to a terminal.
+- `events.jsonl`: Bounded auxiliary process metadata. Production SQLite retains
+  authoritative lifecycle and operator-control evidence independently of rotation.
 
 Input content is not logged. A client can change terminal echo or print secrets
-into its output, so treat all transcripts as sensitive. Full transcript rotation
-is deferred.
+into its output, so treat all transcripts as sensitive. See
+[transcript retention and replay](docs/ARCHITECTURE.md#transcript-retention-and-replay)
+for byte accounting, file and metadata bounds, legacy reads, gaps and disk faults.
+
+Exercise retention and replay without AI credentials:
+
+```sh
+python -m unittest discover -s tests -p test_transcript_retention.py -v
+python -m unittest discover -s tests -p test_attachment_presentation.py -v
+```
 
 Cleanup sends SIGINT then SIGTERM with bounded waits (`--grace`, default 1.5
 seconds per stage), force-kills/reaps the direct client if necessary, and kills

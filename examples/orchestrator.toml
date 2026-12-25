@@ -4,6 +4,7 @@ state_dir = ".ai-orchestrator"
 [limits]
 max_sessions = 2
 active_seconds_per_task = 1800
+# Combined retained raw and escaped display bytes; zero disables content retention.
 transcript_bytes_per_session = 104857600
 
 [terminal]

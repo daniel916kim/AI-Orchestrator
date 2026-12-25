@@ -344,8 +344,9 @@ Database connections are used by their creating thread; avoid awaiting while a
 transaction holds a write lock. This is local persistence, not distributed ownership.
 
 Keep transcripts and artifact contents outside SQLite with owned references
-in the database and restrictive local permissions. Capture is bounded; truncation
-is explicit. Retain lifecycle events and artifacts for offline inspection.
+in the database and restrictive local permissions. Transcript rotation retains
+lifecycle events and artifacts for offline inspection; artifact deletion requires
+explicit cleanup.
 
 Preserve raw terminal bytes for diagnosis and derive an escaped display stream
 separately. Handle partial reads, split Unicode, terminal redraws, control
@@ -353,6 +354,75 @@ sequences, and output backpressure. Never replay raw controls or interpret outpu
 as shell commands or orchestrator instructions. Do not persist user keystrokes
 in plaintext input logs. Best-effort secret redaction cannot prevent a client
 from echoing sensitive output, so transcripts remain sensitive data.
+
+### Transcript retention and replay
+
+For new sessions, `limits.transcript_bytes_per_session` defaults to 104857600
+(100 MiB). It caps
+**the sum of raw and UTF-8 escaped display file lengths across all retained
+segments**, rather than the former raw-prefix-only allowance. Escaped controls
+and invalid UTF-8 consume additional display bytes, reducing raw history retained.
+Filesystem allocation blocks, the manifest and auxiliary metadata are separate
+from this content-byte cap. A zero cap retains no transcript content; parsing,
+logical output offsets and lifecycle evidence continue.
+
+The PTY writer keeps at most 16 ordered segment pairs. The first pair is
+`raw.bin` / `display.txt`; subsequent pairs use `raw-N.bin` / `display-N.txt`.
+The target pair size is one sixteenth of the cap; a bounded PTY read can exceed
+that target. Old pairs are evicted before allocating replacement content. If a
+single read exceeds the cap, only a suffix fitting both representations is kept.
+Tiny caps can therefore retain no bytes for a particular character. The cap is a
+ceiling, not a promise to fill every byte. Unlisted or surviving partial files
+are not evidence of complete capture.
+
+Private `retention.json` records version 1, the configured cap, total observed
+logical raw bytes, retained content bytes, dropped raw bytes, truncation and
+rotation count, capture failure,
+close state, and ordered segment IDs with logical raw starts and raw/display
+lengths. Writes flush and sync content before atomically replacing and syncing
+the manifest. The manifest and its temporary replacement are each bounded to
+16 KiB for supported histories. Files use mode 0600 within a mode-0700 session
+directory. The reader never treats manifest text as an arbitrary file path.
+
+Output events retain the logical `transcripts/SESSION_ID/raw.bin` reference even
+when that first segment has rotated out. Offsets count every observed raw byte;
+readers resolve them through the manifest, read at most 64 KiB at a time, escape
+terminal controls, and display explicit gaps for evicted, missing, unsafe or
+unreadable ranges. Legacy sessions without a manifest still use their original
+raw file and offsets; existing files are not rewritten to the new budget.
+UTF-8 decoding continues across retained segment boundaries;
+a gap resets decoding, and a split character at a replay boundary can appear as
+a replacement character. Saved event IDs, inspection cursors, completion intents
+and control records keep their meaning independently of retained display bytes.
+
+Output metadata is coalesced by elapsed time or byte volume. Ordinary range
+updates stop after 4096 output events per session; control-associated snapshots
+and the final range remain available. Continuous noisy output therefore cannot
+create a per-byte event stream, while input and inspection keep their evidence
+snapshots. A range can cover an arbitrarily long logical interval; replay reads
+only its retained segments.
+Authoritative lifecycle, request, submission, cancellation and cleanup evidence
+remains in SQLite and is never removed by transcript rotation. The auxiliary
+PTY `events.jsonl` and its in-memory list stop at 4096 records or 1 MiB, whichever
+comes first; they are not substitutes for SQLite control history.
+
+The adapter receives every drained byte before retention, including bytes that
+will be evicted. Retention failure stops further capture, records incomplete
+capture where storage permits, fails the attempt conservatively, and preserves
+owned process cleanup. Failure to persist required control records stops the
+worker, attempts cleanup, and leaves replacement execution fenced for recovery;
+it cannot establish a successful outcome. A crash between file and manifest
+writes can leave missing pairs or length mismatches. Read-only inspection reports
+`incomplete`; an unclosed manifest reports `open_or_interrupted` rather than
+claiming complete capture. Startup does not replay output or repair missing bytes.
+
+Project checks have a separate raw-plus-display prefix budget (default 1 MiB;
+isolation probes use 4096 bytes) and retain stable check file references. Their
+prefix allowance reserves worst-case escaping overhead. The detached supervisor
+uses a separate log collector that caps `supervisor.log` at 1 MiB and keeps
+draining after that limit or a log write failure, including after observer exit.
+Existing oversized logs are preserved without further appends. These auxiliary
+limits do not evict artifacts or alter permission and cleanup requirements.
 
 ## Workspaces, integration, and permissions
 

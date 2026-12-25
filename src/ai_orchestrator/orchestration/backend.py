@@ -612,6 +612,7 @@ class _Worker:
         self.output_offset = 0
         self.output_truncated = False
         self.output_events = 0
+        self.capture_failure_reported = False
         self.last_output = time.monotonic()
         self.last_timing = time.monotonic()
         self.timing_events = 0
@@ -913,6 +914,8 @@ class _Worker:
             ):
                 raise _Abort("ambiguous_completion")
             self._output()
+            if self.capture_failure_reported:
+                raise _Abort("transcript_capture_failed")
             if time.monotonic() - self.last_timing >= 30 and self.timing_events < 64:
                 self._timing()
             if self.store.db.connection.total_changes != changes_before:
@@ -1486,6 +1489,15 @@ class _Worker:
         transport = self.transport
         if transport is None or transport.raw is None:
             return
+        if transport.capture_failed and not self.capture_failure_reported:
+            self.capture_failure_reported = True
+            self.failure = self.failure or Failure(
+                "transcript_capture_failed", "Transcript retention is incomplete."
+            )
+            self.aborting = True
+            self._observe(
+                Diagnostic("transcript_capture_failed", "Transcript retention is incomplete.")
+            )
         changed = (
             transport.captured > self.output_offset or transport.truncated != self.output_truncated
         )
@@ -1627,8 +1639,8 @@ class _Worker:
             )
         if self.attempt.state is AttemptState.WAITING_FOR_INSPECTION and self.failure is None:
             self.failure = Failure("inspection_unresolved", "Client exited during inspection.")
-        self._terminate()
         self._output(force=True)
+        self._terminate()
         self.clock = self.clock.stop(time.monotonic())
         result = AttemptResult(
             self.handle.owner,

@@ -173,7 +173,7 @@ class ClientProfile:
 class RunLimits:
     max_sessions: int
     active_seconds_per_task: float
-    transcript_bytes_per_session: int
+    transcript_bytes_per_session: int  # Total retained raw plus escaped display bytes.
 
     def __post_init__(self) -> None:
         v.integer(self.max_sessions, "max_sessions", minimum=1)

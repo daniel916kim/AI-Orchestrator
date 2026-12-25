@@ -4,6 +4,8 @@ import json
 from dataclasses import asdict
 from uuid import UUID
 
+from ai_orchestrator.transport.transcripts import retention_snapshot
+
 from .accounting import elapsed_checkpoint, usage_summary
 from .codec import encode
 from .repositories import Store
@@ -145,6 +147,15 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
             row[0]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
+        result["transcript_retention"] = [
+            {
+                "session_id": row[0],
+                **retention_snapshot(store.db.paths.root / "transcripts" / row[0]),
+            }
+            for row in connection.execute(
+                "SELECT id FROM sessions WHERE run_id=? ORDER BY id LIMIT 128", (str(run_id),)
+            )
+        ]
         result["usage_summary"] = usage_summary(store, run_id)
         result["active_time"] = [
             {

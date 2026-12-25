@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from ai_orchestrator.transport.transcripts import read_complete
 from scripts.codex_pty_spike import PtySpike, SpikeConfig, SpikeTimeout
 
 EXPECTED_ARTIFACT = "café\nPTY probe\n"
@@ -89,7 +90,7 @@ def run_probe(executable: Path, root: Path, index: int, timeout: float) -> dict[
         # Closing drains remaining output and reaps the owned group. The capture
         # stays authoritative; this deliberately small parser is a probe only.
         spike.close()
-        for line in (config.output_dir / "raw.bin").read_bytes().splitlines():
+        for line in read_complete(config.output_dir, config.transcript_cap).splitlines():
             try:
                 message = json.loads(line)
             except (ValueError, UnicodeDecodeError):

@@ -86,6 +86,7 @@ class _ProcessEvidence:
     cleanup: bool
     eof: bool
     truncated: bool
+    capture_failed: bool = False
 
 
 def _run(config: PtyConfig, cancel: threading.Event) -> _ProcessEvidence:
@@ -114,7 +115,12 @@ def _run(config: PtyConfig, cancel: threading.Event) -> _ProcessEvidence:
         )
     )
     return _ProcessEvidence(
-        transport.returncode, timed_out, cleanup, transport.output_eof, transport.truncated
+        transport.returncode,
+        timed_out,
+        cleanup,
+        transport.output_eof,
+        transport.truncated,
+        transport.capture_failed,
     )
 
 
@@ -159,6 +165,7 @@ class MacReadOnlyChecks:
             timeout=min(5, seconds),
             grace=0.3,
             transcript_cap=4096,
+            rotating=False,
         )
         try:
             evidence = _run(config, cancel)
@@ -251,6 +258,7 @@ class MacReadOnlyChecks:
             timeout=min(check.timeout_seconds, remaining),
             grace=0.3,
             transcript_cap=self.output_cap,
+            rotating=False,
             environment=(("PYTHONDONTWRITEBYTECODE", "1"), ("TERM", "dumb")),
         )
         evidence = _run(config, cancel)
@@ -259,6 +267,8 @@ class MacReadOnlyChecks:
             status, reason = CheckStatus.TIMED_OUT, "check_deadline"
         elif cancel.is_set():
             status, reason = CheckStatus.UNKNOWN, "validation_cancelled"
+        elif evidence.capture_failed:
+            status, reason = CheckStatus.UNKNOWN, "check_capture_failed"
         elif not evidence.cleanup or not evidence.eof:
             status, reason = CheckStatus.UNKNOWN, "check_cleanup_or_output_uncertain"
         elif evidence.exit_code == check.expected_exit_code:

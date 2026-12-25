@@ -859,10 +859,17 @@ async def ensure_running(
                     if os.fstat(fd).st_nlink != 1:
                         raise PermissionError("service log must not have hard links")
                     process = subprocess.Popen(
-                        command,
+                        (
+                            sys.executable,
+                            "-m",
+                            "ai_orchestrator.transport._service_log",
+                            str(fd),
+                            *command,
+                        ),
                         stdin=subprocess.DEVNULL,
-                        stdout=fd,
-                        stderr=fd,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        pass_fds=(fd,),
                         start_new_session=True,
                         close_fds=True,
                     )
