@@ -130,12 +130,8 @@ def _decode(kind: object, value: object) -> object:
         if kind is models.ClientProfile and isinstance(value, dict):
             # Profiles predating container support or adapter selection are Codex.
             value = {"container": None, "adapter_kind": "codex", **value}
-        if (
-            kind is models.Task
-            and isinstance(value, dict)
-            and set(value) == {field.name for field in fields(kind)} - {"specification_digest"}
-        ):
-            value = {**value, "specification_digest": None}
+        if kind is models.Task and isinstance(value, dict):
+            value = {"specification_digest": None, "role": "worker", **value}
         if (
             kind is models.CheckResult
             and isinstance(value, dict)

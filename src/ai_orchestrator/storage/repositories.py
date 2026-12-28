@@ -76,6 +76,7 @@ def _columns(record: Record) -> dict[str, Scalar]:
         result["state"] = record.state.value
     if isinstance(record, Task):
         result.update(
+            role=record.role.value,
             run_id=str(record.run_id),
             parent_id=None if record.parent_id is None else str(record.parent_id),
         )
@@ -125,7 +126,11 @@ class Records[T: Record]:
         if row is None:
             raise KeyError("record not found")
         record = codec.decode(self.kind, row["payload"])
-        if any(row[key] != value for key, value in _columns(record).items()):
+        if any(
+            row[key] != value
+            for key, value in _columns(record).items()
+            if key in row.keys() or key != "role"
+        ):
             raise ValueError("record metadata and relational columns disagree")
         return record
 

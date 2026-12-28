@@ -26,6 +26,17 @@ trusted handoff/clarification evidence for undispatched tasks. `RunPool` consume
 only new reservations; saved reservations are never a restart launch queue.
 Cancellation/ownership loss fences new work and late callbacks. See [retry policy](ARCHITECTURE.md#startup-retries).
 
+## Planning persistence
+
+`plan_acceptance.admit_goal` reserves the single run slot and records the authority
+envelope without tasks. `Planning` records role identities, captures and validates
+proposals, then accepts or rejects an exact proposal ID/revision/digest. Acceptance
+writes the worker graph into the same run in one transaction; repeats return the
+saved result. No planner or synthesis client launches yet.
+
+Cancellation or rejection before workers start ends the run. Restart preserves
+proposals and any accepted graph as interrupted and never dispatches them.
+
 ## Workspace preparation
 
 Preparation rechecks profile/spec, creates the recorded-base workspace and sibling

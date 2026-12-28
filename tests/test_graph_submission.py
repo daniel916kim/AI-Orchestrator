@@ -12,6 +12,7 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import test_submission
+from fixtures.schema import PLANNING_DOWNGRADE
 
 from ai_orchestrator.config import AppConfig
 from ai_orchestrator.domain.models import UnsupportedCapability
@@ -403,7 +404,7 @@ class GraphTests(unittest.TestCase):
         prepared = prepare_submission(self.spec, self.config, self.store)
         # Recreate the exact v2 boundary while preserving real v1 domain/event payloads.
         self.db.connection.executescript(
-            "DROP TABLE run_reports; DROP TABLE combined_check_results; "
+            PLANNING_DOWNGRADE + "DROP TABLE run_reports; DROP TABLE combined_check_results; "
             "DROP TABLE run_validations; "
             "DROP TABLE integration_steps; DROP TABLE integrations; DROP TABLE change_bundles; "
             "DROP TABLE handoff_deliveries; DROP TABLE handoff_snapshots; "
@@ -432,7 +433,7 @@ class GraphTests(unittest.TestCase):
 
     def test_failed_forward_migration_rolls_back_without_altering_phase2(self) -> None:
         self.db.connection.executescript(
-            "DROP TABLE run_reports; DROP TABLE combined_check_results; "
+            PLANNING_DOWNGRADE + "DROP TABLE run_reports; DROP TABLE combined_check_results; "
             "DROP TABLE run_validations; "
             "DROP TABLE integration_steps; DROP TABLE integrations; DROP TABLE change_bundles; "
             "DROP TABLE handoff_deliveries; DROP TABLE handoff_snapshots; "

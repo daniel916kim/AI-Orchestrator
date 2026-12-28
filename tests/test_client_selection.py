@@ -15,6 +15,7 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import test_graph_submission
+from fixtures.schema import PLANNING_DOWNGRADE
 
 from ai_orchestrator.config import AppConfig
 from ai_orchestrator.domain.models import ContainerSettings, CredentialLayout, Support
@@ -387,7 +388,8 @@ class SelectionTests(unittest.TestCase):
         ddl = ddl.replace("run_submissions", "run_submissions_old")
         self.db.connection.execute("PRAGMA foreign_keys=OFF")
         self.db.connection.executescript(
-            "BEGIN; DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
+            PLANNING_DOWNGRADE
+            + "BEGIN; DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
             "DROP TABLE client_selections; "
             "DROP TABLE recovery_events; DROP TABLE recovery_records; "
             "DROP TABLE supervisor_instances; DROP TABLE startup_retries; "

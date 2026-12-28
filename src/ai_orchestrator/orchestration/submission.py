@@ -1006,7 +1006,45 @@ def admit_submission(
     prior = existing()
     if prior is not None:
         return prior
-    profiles: dict[UUID, ClientProfile] = {}
+    selections = select_graph(spec, config)
+    snapshot = inspect_repository(spec.repository, spec.base_revision)
+    now = datetime.now(UTC)
+    limits = spec.limits.apply(config.limits)
+    if spec.max_sessions is not None:
+        limits = replace(limits, max_sessions=spec.max_sessions)
+    run = Run(uuid4(), spec.goal, limits, now)
+    with store.db.transaction():
+        prior = existing()
+        if prior is not None:
+            return prior
+        if store.db.connection.execute(
+            "SELECT 1 FROM runs "
+            "WHERE state NOT IN ('succeeded','failed','cancelled','interrupted') "
+            "UNION ALL SELECT 1 FROM start_requests WHERE response IS NULL LIMIT 1"
+        ).fetchone():
+            raise SpecificationError("supervisor already has an unresolved or admitted run")
+        response = {
+            "version": 1,
+            "id": str(request_id),
+            "result": {
+                "run_id": str(run.id),
+                "admitted": True,
+                "launched": False,
+            },
+        }
+        store.db.connection.execute(
+            "INSERT INTO start_requests(id,digest,response) VALUES (?,?,?)",
+            (str(request_id), digest, json.dumps(response)),
+        )
+        store.runs.add(run)
+        tasks = materialize_graph(
+            spec, store, run, request_id, snapshot.commit, snapshot.source_dirty, selections, at=now
+        )
+    return AdmittedSubmission(run, tasks, snapshot.commit, request_id)
+
+
+def select_graph(spec: RunSpec, config: AppConfig) -> dict[str, Selection]:
+    """Shared deterministic selection for explicit admission and goal acceptance."""
     selections: dict[str, Selection] = {}
     for task in spec.tasks:
         selection = select_profile(
@@ -1018,13 +1056,23 @@ def admit_submission(
             validator=validate_profile,
         )
         selections[task.key] = selection
-        profiles[selection.profile.id] = selection.profile
-    snapshot = inspect_repository(spec.repository, spec.base_revision)
-    now = datetime.now(UTC)
-    limits = spec.limits.apply(config.limits)
-    if spec.max_sessions is not None:
-        limits = replace(limits, max_sessions=spec.max_sessions)
-    run = Run(uuid4(), spec.goal, limits, now)
+    return selections
+
+
+def materialize_graph(
+    spec: RunSpec,
+    store: Store,
+    run: Run,
+    request_id: UUID,
+    base_commit: str,
+    source_dirty: bool,
+    selections: dict[str, Selection],
+    *,
+    at: datetime,
+) -> tuple[Task, ...]:
+    """Write a complete validated graph under the caller's admission/acceptance transaction."""
+    if not store.db.connection.in_transaction:
+        raise SpecificationError("graph materialization requires an atomic owner transaction")
     identifiers = {task.key: uuid4() for task in spec.tasks}
     tasks = tuple(
         Task(
@@ -1040,71 +1088,52 @@ def admit_submission(
         for task in spec.tasks
     )
     order = spec.topological_keys()
-    with store.db.transaction():
-        prior = existing()
-        if prior is not None:
-            return prior
-        if store.db.connection.execute(
-            "SELECT 1 FROM runs "
-            "WHERE state NOT IN ('succeeded','failed','cancelled','interrupted') "
-            "UNION ALL SELECT 1 FROM start_requests WHERE response IS NULL LIMIT 1"
-        ).fetchone():
-            raise SpecificationError("supervisor already has an unresolved or admitted run")
-        for profile in profiles.values():
-            try:
-                saved = store.profiles.get(profile.id)
-            except KeyError:
-                store.profiles.add(profile)
-            else:
-                if saved != profile:
-                    raise ConfigurationError("changed client settings require a new profile ID")
-        response = {
-            "version": 1,
-            "id": str(request_id),
-            "result": {
-                "run_id": str(run.id),
-                "admitted": True,
-                "launched": False,
-            },
-        }
-        store.db.connection.execute(
-            "INSERT INTO start_requests(id,digest,response) VALUES (?,?,?)",
-            (str(request_id), digest, json.dumps(response)),
-        )
-        store.runs.add(run)
-        store.tasks.add_many(tasks, at=now)
-        store.db.connection.execute(
-            "INSERT INTO run_submissions VALUES (?,?,?,?,?,?,?,?,?)",
+    persist_selections(store, selections)
+    store.tasks.add_many(tasks, at=at)
+    store.db.connection.execute(
+        "INSERT INTO run_submissions VALUES (?,?,?,?,?,?,?,?,?)",
+        (
+            str(run.id),
+            str(request_id),
+            1,
+            spec.schema_version,
+            spec.fingerprint(),
+            json.dumps(spec.to_mapping(), allow_nan=False),
+            str(spec.repository),
+            base_commit,
+            int(source_dirty),
+        ),
+    )
+    store.db.connection.executemany(
+        "INSERT INTO submitted_tasks VALUES (?,?,?,?,?,?)",
+        (
             (
+                str(task.id),
                 str(run.id),
-                str(request_id),
-                1,
-                spec.schema_version,
-                digest,
-                json.dumps(spec.to_mapping(), allow_nan=False),
-                str(snapshot.repository),
-                snapshot.commit,
-                int(snapshot.source_dirty),
-            ),
-        )
-        store.db.connection.executemany(
-            "INSERT INTO submitted_tasks VALUES (?,?,?,?,?,?)",
-            (
-                (
-                    str(task.id),
-                    str(run.id),
-                    entry.key,
-                    index,
-                    order.index(entry.key),
-                    json.dumps(entry.to_mapping(), allow_nan=False),
-                )
-                for index, (task, entry) in enumerate(zip(tasks, spec.tasks, strict=True))
-            ),
-        )
-        for record_task, entry in zip(tasks, spec.tasks, strict=True):
-            selection = selections[entry.key]
-            store.db.connection.execute(
-                "INSERT INTO client_selections(task_id,payload_version,evidence) VALUES (?,1,?)",
-                (str(record_task.id), json.dumps(selection.to_mapping(), allow_nan=False)),
+                entry.key,
+                index,
+                order.index(entry.key),
+                json.dumps(entry.to_mapping(), allow_nan=False),
             )
-    return AdmittedSubmission(run, tasks, snapshot.commit, request_id)
+            for index, (task, entry) in enumerate(zip(tasks, spec.tasks, strict=True))
+        ),
+    )
+    for record_task, entry in zip(tasks, spec.tasks, strict=True):
+        selection = selections[entry.key]
+        store.db.connection.execute(
+            "INSERT INTO client_selections(task_id,payload_version,evidence) VALUES (?,1,?)",
+            (str(record_task.id), json.dumps(selection.to_mapping(), allow_nan=False)),
+        )
+    return tasks
+
+
+def persist_selections(store: Store, selections: dict[str, Selection]) -> None:
+    """Freeze exact profiles alongside selection evidence before review or execution."""
+    for profile in {item.profile.id: item.profile for item in selections.values()}.values():
+        try:
+            saved = store.profiles.get(profile.id)
+        except KeyError:
+            store.profiles.add(profile)
+        else:
+            if saved != profile:
+                raise ConfigurationError("changed client settings require a new profile ID")

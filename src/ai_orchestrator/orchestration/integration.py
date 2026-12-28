@@ -8,6 +8,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from ai_orchestrator.domain.planning import RunPhase
+from ai_orchestrator.storage.planning import PlanningRepository
+
 from .bundles import safe_path
 from .coordinator import Coordinator, OwnershipError
 from .handoffs import verified_bytes
@@ -156,6 +159,16 @@ class Integration:
         # Even setup is journalled before creating a Git repository or branch.
         with coordinator._transaction():
             self._active()
+            planning = self.db.connection.execute(
+                "SELECT phase,revision FROM planning_runs WHERE run_id=?", (run_id,)
+            ).fetchone()
+            if planning:
+                PlanningRepository(self.db).transition(
+                    coordinator.run_id,
+                    RunPhase.WORKER_EXECUTION,
+                    planning["revision"],
+                    RunPhase.INTEGRATION_VALIDATION,
+                )
             self.db.connection.execute(
                 "INSERT INTO integrations VALUES (?,1,?,?,?,?,'preparing',?,NULL)",
                 (run_id, str(root), branch, base, base, int(partial)),

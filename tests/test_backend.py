@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from fixtures.backend_adapter import BackendFakeAdapter, ManualFixtureAdapter
 from fixtures.fake_adapter import VERSION
+from fixtures.schema import PLANNING_DOWNGRADE
 
 from ai_orchestrator.adapters.base import ClientAdapter, Invocation
 from ai_orchestrator.adapters.codex import CodexAdapter
@@ -1601,7 +1602,7 @@ class BackendTests(IsolatedAsyncioTestCase):
 
         request = self.request()
         self.db.connection.executescript(
-            "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
+            PLANNING_DOWNGRADE + "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
             "DROP TABLE recovery_events; DROP TABLE recovery_records; "
             "DROP TABLE supervisor_instances; DROP TABLE startup_retries; "
             "DROP TABLE data_cleanup; "

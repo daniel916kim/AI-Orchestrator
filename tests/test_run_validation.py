@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import patch
 
 import test_integration
+from fixtures.schema import PLANNING_DOWNGRADE
 
 from ai_orchestrator.domain.models import CheckResult, CheckStatus
 from ai_orchestrator.orchestration.checks import CheckExecution
@@ -211,7 +212,8 @@ class RunValidationTests(test_integration.IntegrationFixture):
         validator = self.setup_graph()
         before = self.record()["checkpoint"]
         self.db.connection.executescript(
-            "DROP TABLE run_reports; DROP TABLE combined_check_results; DROP TABLE run_validations;"
+            PLANNING_DOWNGRADE + "DROP TABLE run_reports; DROP TABLE combined_check_results; "
+            "DROP TABLE run_validations;"
             "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
             "DROP TABLE client_selections; "
             "DELETE FROM schema_migrations WHERE version>=7; PRAGMA user_version=6;"

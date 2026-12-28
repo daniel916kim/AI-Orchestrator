@@ -11,8 +11,10 @@ from typing import Any
 from uuid import UUID
 
 from ai_orchestrator.domain.models import CheckResult, CheckStatus
+from ai_orchestrator.domain.planning import RunPhase
 from ai_orchestrator.domain.states import RunState
 from ai_orchestrator.storage.history import inspect_run
+from ai_orchestrator.storage.planning import PlanningRepository
 
 from .bundles import digest
 from .checks import CheckRunner, native_checks
@@ -542,5 +544,11 @@ class RunValidator:
                 run.state is RunState.PENDING and outcome.state is RunState.CANCELLED
             ):
                 self.store.runs.transition(run, outcome.state, at=now())
+                PlanningRepository(self.db).close(
+                    coordinator.run_id,
+                    RunPhase(outcome.state.value)
+                    if outcome.state in (RunState.CANCELLED, RunState.INTERRUPTED)
+                    else RunPhase.COMPLETE,
+                )
             coordinator._event("run_report_published", relative, now())
         return path

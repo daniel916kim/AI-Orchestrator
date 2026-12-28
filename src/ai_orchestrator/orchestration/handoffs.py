@@ -83,6 +83,8 @@ class Handoffs:
         store = self.store
         attempt = store.attempts.get(dispatch.attempt_id)
         task = store.tasks.get(dispatch.task_id)
+        if task.role.value != "worker":
+            raise ValueError("role outputs cannot become worker patch bundles")
         reservation = store.db.connection.execute(
             "SELECT state FROM dispatch_reservations WHERE id=?", (str(dispatch.id),)
         ).fetchone()

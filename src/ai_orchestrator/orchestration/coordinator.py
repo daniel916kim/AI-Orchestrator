@@ -22,7 +22,9 @@ from ai_orchestrator.domain.events import (
     Observation,
 )
 from ai_orchestrator.domain.models import Attempt
+from ai_orchestrator.domain.planning import RunPhase
 from ai_orchestrator.domain.states import RunState, TaskState
+from ai_orchestrator.storage.planning import PlanningRepository
 from ai_orchestrator.storage.recovery import require_live_request, unresolved_resource
 from ai_orchestrator.storage.repositories import Store
 
@@ -94,7 +96,7 @@ class Coordinator:
     ) -> None:
         for limit in (preparation_limit, validation_limit, git_limit):
             v.integer(limit, "worker limit", minimum=1)
-        with self._transaction():
+        with self.db.transaction():
             row = self.db.connection.execute(
                 "SELECT * FROM coordinators WHERE run_id=?", (str(self.run_id),)
             ).fetchone()
@@ -248,6 +250,23 @@ class Coordinator:
             if row is None:
                 raise OwnershipError("coordinator is not initialized")
             tasks, capacity = self._tasks(), self._capacity()
+            planning = (
+                self.db.connection.execute(
+                    "SELECT phase FROM planning_runs WHERE run_id=?", (str(self.run_id),)
+                ).fetchone()
+                if self.db.connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='planning_runs'"
+                ).fetchone()
+                else None
+            )
+            if planning and planning["phase"] in {"planning", "proposal_review", "synthesis"}:
+                if not row["cancelled"] and not row["ownership_lost"]:
+                    return (
+                        Schedule((), (), (), ()),
+                        Aggregate(RunState.RUNNING, planning["phase"]),
+                        capacity,
+                    )
+
             cancelled = bool(row["cancelled"])
             integrated = self.db.connection.execute(
                 "SELECT state FROM integrations WHERE run_id=?", (str(self.run_id),)
@@ -306,6 +325,11 @@ class Coordinator:
             ).fetchone()[0]:
                 return ()
             self._active()
+            planning = self.db.connection.execute(
+                "SELECT phase FROM planning_runs WHERE run_id=?", (str(self.run_id),)
+            ).fetchone()
+            if planning and planning["phase"] != RunPhase.WORKER_EXECUTION.value:
+                return ()
             plan, _, _ = self.inspect()
             for blocked in plan.blocked:
                 task = self.store.tasks.get(blocked.task_id)
@@ -571,8 +595,20 @@ class Coordinator:
             self.db.connection.execute(
                 "UPDATE coordinators SET cancelled=1 WHERE run_id=?", (str(self.run_id),)
             )
-            for item in self._tasks():
-                if item.task.state in (
+            planning = self.db.connection.execute(
+                "SELECT phase FROM planning_runs WHERE run_id=?", (str(self.run_id),)
+            ).fetchone()
+            if planning:
+                PlanningRepository(self.db).close(self.run_id, RunPhase.CANCELLED)
+            task_records = [item.task for item in self._tasks()]
+            task_records.extend(
+                self.store.tasks.get(UUID(row["id"]))
+                for row in self.db.connection.execute(
+                    "SELECT id FROM tasks WHERE run_id=? AND role!='worker'", (str(self.run_id),)
+                ).fetchall()
+            )
+            for task in task_records:
+                if task.state in (
                     TaskState.PENDING,
                     TaskState.READY,
                     TaskState.BLOCKED,
@@ -580,7 +616,7 @@ class Coordinator:
                     TaskState.WAITING_FOR_INPUT,
                     TaskState.WAITING_FOR_INSPECTION,
                 ):
-                    self.store.tasks.transition(item.task, TaskState.CANCELLED, at=at)
+                    self.store.tasks.transition(task, TaskState.CANCELLED, at=at)
             self.db.connection.execute(
                 "UPDATE dispatch_reservations SET state='cancelling' "
                 "WHERE run_id=? AND state NOT IN ('released','cleanup')",
@@ -589,6 +625,22 @@ class Coordinator:
             self._event(
                 "graph_cancel_requested", "Dispatch fenced; owned work cancellation requested", at
             )
+            # Without a worker graph no pool will publish an outcome and free the run slot.
+            capacity = self._capacity()
+            if (
+                planning
+                and planning["phase"] in {"planning", "proposal_review"}
+                and not (
+                    capacity.cleanup_hold
+                    or capacity.occupied_sessions
+                    or capacity.occupied_preparations
+                    or capacity.occupied_validations
+                    or capacity.occupied_git
+                )
+            ):
+                self.store.runs.transition(
+                    self.store.runs.get(self.run_id), RunState.CANCELLED, at=at
+                )
             return tuple(
                 self._dispatch(UUID(row[0]))
                 for row in self.db.connection.execute(

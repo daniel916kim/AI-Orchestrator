@@ -11,6 +11,7 @@ from ai_orchestrator.adapters.requirements import TaskRequirements
 
 from . import validation as v
 from .models import RunLimits
+from .models import SessionRole as SessionRole
 from .specifications import ArtifactBinding, CheckSpec, SpecificationError, _file_reference, _key
 
 MAX_DOCUMENT_BYTES = 128 * 1024
@@ -78,12 +79,6 @@ def _mapping(record: object) -> dict[str, object]:
 
     assert is_dataclass(record) and not isinstance(record, type)
     return cast(dict[str, object], convert(asdict(record)))
-
-
-class SessionRole(StrEnum):
-    PLANNER = "planner"
-    WORKER = "worker"
-    SYNTHESIS = "synthesis"
 
 
 class AcceptanceMode(StrEnum):
@@ -300,3 +295,15 @@ class AuthorityEnvelope:
 
     def fingerprint(self) -> str:
         return hashlib.sha256(bounded_json(self.to_mapping())).hexdigest()
+
+
+class RunPhase(StrEnum):
+    PLANNING = "planning"
+    PROPOSAL_REVIEW = "proposal_review"
+    WORKER_EXECUTION = "worker_execution"
+    INTEGRATION_VALIDATION = "integration_validation"
+    SYNTHESIS = "synthesis"
+    COMPLETE = "complete"
+    REJECTED = "rejected"
+    CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"

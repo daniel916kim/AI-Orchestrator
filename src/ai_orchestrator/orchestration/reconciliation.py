@@ -16,9 +16,11 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from ai_orchestrator.config import AppConfig
 from ai_orchestrator.domain.events import Diagnostic, EventScope, EventSource, Observation
+from ai_orchestrator.domain.planning import RunPhase
 from ai_orchestrator.domain.recovery import CleanupState, RecoveryOutcome, RecoveryRecord
 from ai_orchestrator.domain.states import SubmissionState
 from ai_orchestrator.storage.paths import require_private
+from ai_orchestrator.storage.planning import PlanningRepository
 from ai_orchestrator.storage.recovery import RecoveryRepository
 from ai_orchestrator.storage.repositories import StaleRecord, Store
 from ai_orchestrator.transport.container import AbandonedContainerScope, ContainerError
@@ -138,6 +140,13 @@ class Reconciliation:
     def _database_inventory(self) -> None:
         queries = (
             ("runs", f"state NOT IN ({TERMINAL})", "id", "state"),
+            (
+                "planning_runs",
+                "phase NOT IN ('complete','rejected','cancelled','interrupted')",
+                "run_id",
+                "phase",
+            ),
+            ("planning_operations", "state='intent'", "id", "kind"),
             ("tasks", f"state NOT IN ({TERMINAL},'blocked')", "id", "state"),
             ("start_requests", "response IS NULL", "id", "'unfinished'"),
             ("dispatch_reservations", "state!='released' OR cleanup_uncertain=1", "id", "state"),
@@ -198,6 +207,12 @@ class Reconciliation:
                 evidence: dict[str, object] = {
                     name: data[name]
                     for name in (
+                        "role",
+                        "envelope_digest",
+                        "accepted_graph_digest",
+                        "accepted_proposal_id",
+                        "revision",
+                        "evidence",
                         "checkpoint",
                         "previous_checkpoint",
                         "resulting_commit",
@@ -521,11 +536,14 @@ class Reconciliation:
             verification = inspect_workspace(self.store, workspace[0])
             verification["verified_attempt_cleanup"] = record.attempt_id
             cleanup = CleanupState.CONFIRMED
-        elif kind in {"runs", "tasks", "coordinators"}:
+        elif kind == "planning_operations":
+            # Capture, validation and acceptance own no process; role attempts hold separately.
+            cleanup = CleanupState.NOT_APPLICABLE
+        elif kind in {"runs", "tasks", "coordinators", "planning_runs"}:
             # Logical records release last; they never authorize uncertain execution.
             if self.db.connection.execute(
                 "SELECT 1 FROM recovery_records WHERE run_id=? AND hold=1 "
-                "AND resource_kind NOT IN ('runs','tasks','coordinators') LIMIT 1",
+                "AND resource_kind NOT IN ('runs','tasks','coordinators','planning_runs') LIMIT 1",
                 (record.run_id,),
             ).fetchone():
                 raise ValueError("resolve operation and cleanup holds first")
@@ -634,6 +652,7 @@ class Reconciliation:
                 run = self.store.runs.get(UUID(record.run_id))
                 if run.state.value not in {"succeeded", "failed", "cancelled", "interrupted"}:
                     self.store.runs._replace(run, replace(run, state=RunState.INTERRUPTED))
+                    PlanningRepository(self.db).close(run.id, RunPhase.INTERRUPTED)
             return resolved
 
     def reconcile_containers(self, config: AppConfig, *, identity: str | None = None) -> None:

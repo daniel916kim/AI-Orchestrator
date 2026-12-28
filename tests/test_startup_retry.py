@@ -10,6 +10,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import test_submission
+from fixtures.schema import PLANNING_DOWNGRADE
 
 from ai_orchestrator.config import AppConfig
 from ai_orchestrator.domain.events import (
@@ -192,6 +193,7 @@ class RetryStorageTests(TestCase):
         self.db.close()
         path = self.db.path
         with sqlite3.connect(path) as connection:
+            connection.executescript(PLANNING_DOWNGRADE)
             connection.execute("DROP TABLE data_cleanup")
             connection.execute("DROP TABLE startup_retries")
             connection.execute("DELETE FROM schema_migrations WHERE version>=12")
