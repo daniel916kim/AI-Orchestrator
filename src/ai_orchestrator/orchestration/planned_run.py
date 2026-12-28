@@ -12,7 +12,9 @@ from .coordinator import Coordinator
 from .plan_acceptance import Planning
 from .planner import PlannerExecution
 from .pool import RunPool
+from .run_validation import RunValidator
 from .submission import AdmittedSubmission
+from .synthesis import SynthesisExecution, prepare_synthesis
 from .validation import ResultValidator
 
 
@@ -30,6 +32,7 @@ class PlannedRun:
         self.coordinator = coordinator
         self.planning = Planning(coordinator, config)
         self.planner = PlannerExecution(config, store, backend, coordinator)
+        self.synthesis = SynthesisExecution(config, store, backend, coordinator)
         self.pool: RunPool | None = None
         self.proposal_id: UUID | None = None
         self.review_ready = asyncio.Event()
@@ -71,6 +74,8 @@ class PlannedRun:
 
     def request_cancel(self) -> None:
         self.cancelled = True
+        if self.synthesis.started:
+            self.synthesis.request_cancel()
         if self.pool is not None:
             self.pool.request_cancel()
         else:
@@ -106,11 +111,34 @@ class PlannedRun:
             if self.pool is None:
                 return
             await self.pool.run()
+            if self.planning.authority().specification.synthesis is not None:
+                if not self.cancelled and not self.pool.failed:
+                    preparation = asyncio.create_task(
+                        asyncio.to_thread(prepare_synthesis, self.config, self.coordinator)
+                    )
+                    try:
+                        ready = await asyncio.shield(preparation)
+                    except asyncio.CancelledError:
+                        self.request_cancel()
+                        await asyncio.gather(preparation, return_exceptions=True)
+                        raise
+                    if ready and not self.cancelled:
+                        await self.synthesis.run()
+
         except asyncio.CancelledError:
             self.request_cancel()
             if self.pool is not None:
                 await self.pool.close()
             raise
         finally:
+            if (
+                self.pool is not None
+                and self.pool.finalization_job is not None
+                and self.pool.finalization_job.done()
+                and self.planning.authority().specification.synthesis is not None
+            ):
+                RunValidator(self.coordinator, self.pool.integration_cancel).publish()
+            if self.synthesis.cancellation is not None:
+                await self.synthesis.cancellation
             if self.planner.cancellation is not None:
                 await self.planner.cancellation

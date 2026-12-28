@@ -1,4 +1,4 @@
-"""One supervised planner session; generated output never authorizes worker dispatch."""
+"""Shared supervised role execution and the bounded planner brief."""
 
 import asyncio
 import hashlib
@@ -108,8 +108,30 @@ def planner_brief(authority: AuthorityEnvelope) -> tuple[str, dict[str, object]]
     return brief, provenance
 
 
-class PlannerExecution:
-    """Live owner used by the supervisor; a saved role is never a restart queue."""
+class RoleExecution:
+    """Shared live role owner; saved execution is never a restart queue."""
+
+    role = SessionRole.PLANNER
+    phase = RunPhase.PLANNING
+    output = "proposal.json"
+
+    def _completed(self) -> None:
+        pass
+
+    def _brief(self, authority: AuthorityEnvelope) -> tuple[str, dict[str, object]]:
+        return planner_brief(authority)
+
+    def _repository(self, planning: Planning) -> Path:
+        return planning.authority().specification.repository
+
+    def _base(self, authority: AuthorityEnvelope) -> str:
+        return authority.specification.base_revision
+
+    def _save(self, planning: Planning, identity: UUID, raw: bytes) -> None:
+        planning.capture_proposal(identity, raw)
+
+    def _validate(self, identity: UUID, reservation: tuple[UUID, UUID, UUID]) -> None:
+        self.planning.validate(identity, role_reservation=reservation)
 
     def __init__(
         self,
@@ -174,7 +196,7 @@ class PlannerExecution:
                 )
 
             expected_common = bounded_git(
-                planning.authority().specification.repository,
+                self._repository(planning),
                 ("rev-parse", "--path-format=absolute", "--git-common-dir"),
                 cancel=self.cancel,
             ).strip()
@@ -186,19 +208,19 @@ class PlannerExecution:
                 or Path(read("rev-parse", "--show-toplevel").decode().strip()).resolve()
                 != root.resolve()
             ):
-                raise SpecificationError("planner Git workspace ownership changed")
+                raise SpecificationError(f"{self.role.value} Git workspace ownership changed")
             if (
                 read("rev-parse", "HEAD").decode().strip() != prepared.workspace.base_commit
                 or read("symbolic-ref", "HEAD").decode().strip()
                 != f"refs/heads/{prepared.workspace.branch}"
             ):
-                raise SpecificationError("planner changed its recorded base or branch")
+                raise SpecificationError(f"{self.role.value} changed its recorded base or branch")
             filter_keys = read(
                 "config", "--null", "--name-only", "--get-regexp", "^filter\\.", codes=(0, 1)
             ).split(b"\0")
             prefixes = {key.decode().rsplit(".", 1)[0] for key in filter_keys if key}
             if len(prefixes) > 64:
-                raise SpecificationError("planner Git filter inventory exceeds limit")
+                raise SpecificationError(f"{self.role.value} Git filter inventory exceeds limit")
             settings = tuple(
                 item
                 for prefix in sorted(prefixes)
@@ -220,49 +242,56 @@ class PlannerExecution:
                 "--",
                 config=settings,
             ):
-                raise SpecificationError("planner changed repository files")
+                raise SpecificationError(f"{self.role.value} changed repository files")
             untracked = read("ls-files", "--others", "-z", "--").split(b"\0")
             if any(
-                name and name not in (b"proposal.json", FINAL_MESSAGE.encode())
+                name and name not in (self.output.encode(), FINAL_MESSAGE.encode())
                 for name in untracked
             ):
-                raise SpecificationError("planner wrote undeclared workspace files")
+                raise SpecificationError(f"{self.role.value} wrote undeclared workspace files")
             evidence = verify_file(
                 root,
-                "proposal.json",
+                self.output,
                 None,
                 self.cancel,
                 deadline,
-                planning.authority().specification.planning_limits.proposal_bytes,
+                (
+                    planning.authority().specification.planning_limits.proposal_bytes
+                    if self.role is SessionRole.PLANNER
+                    else planning.authority().specification.planning_limits.synthesis_bytes
+                ),
             )
             raw = verified_bytes(root, evidence.path, evidence.size, evidence.sha256)
             if self.cancel.is_set():
-                raise SpecificationError("planner capture cancelled")
-            planning.capture_proposal(proposal_id, raw)
+                raise SpecificationError(f"{self.role.value} capture cancelled")
+            self._save(planning, proposal_id, raw)
+
+    def _fail_task(self, task_id: UUID | None, reason: str) -> None:
+        if task_id is not None:
+            for row in self.store.db.connection.execute(
+                "SELECT id FROM attempts WHERE task_id=?", (str(task_id),)
+            ).fetchall():
+                attempt = self.store.attempts.get(UUID(row["id"]))
+                if attempt.state is AttemptState.RUNNING and attempt.result is not None:
+                    self.store.attempts.update(
+                        attempt,
+                        replace(
+                            attempt.transition(AttemptState.FAILED),
+                            result=replace(
+                                attempt.result,
+                                failure=Failure(f"{self.role.value}_validation_failed", reason),
+                            ),
+                        ),
+                        at=now(),
+                    )
+            task = self.store.tasks.get(task_id)
+            if task.state is TaskState.RUNNING:
+                self.store.tasks.transition(task, TaskState.FAILED, at=now())
 
     def _fail(self, task_id: UUID | None, reason: str) -> None:
         with self.store.db.transaction():
             self.coordinator._active()
-            if task_id is not None:
-                for row in self.store.db.connection.execute(
-                    "SELECT id FROM attempts WHERE task_id=?", (str(task_id),)
-                ).fetchall():
-                    attempt = self.store.attempts.get(UUID(row["id"]))
-                    if attempt.state is AttemptState.RUNNING and attempt.result is not None:
-                        self.store.attempts.update(
-                            attempt,
-                            replace(
-                                attempt.transition(AttemptState.FAILED),
-                                result=replace(
-                                    attempt.result,
-                                    failure=Failure("planner_validation_failed", reason),
-                                ),
-                            ),
-                            at=now(),
-                        )
-                task = self.store.tasks.get(task_id)
-                if task.state is TaskState.RUNNING:
-                    self.store.tasks.transition(task, TaskState.FAILED, at=now())
+            self._fail_task(task_id, reason)
             self.coordinator._event("planner_failed", reason, now(), task_id)
             if (
                 self.coordinator._capacity().cleanup_hold
@@ -280,17 +309,17 @@ class PlannerExecution:
 
     async def run(self) -> UUID | None:
         if self.started:
-            raise ValueError("planner execution cannot be replayed")
+            raise ValueError(f"{self.role.value} execution cannot be replayed")
         self.started = True
         with self.store.db.transaction():
             self.planning._active()
-            if self.planning.records.get(self.coordinator.run_id)["phase"] != "planning" or (
+            if self.planning.records.get(self.coordinator.run_id)["phase"] != self.phase.value or (
                 self.store.db.connection.execute(
-                    "SELECT 1 FROM role_executions WHERE run_id=? AND role='planner'",
-                    (str(self.coordinator.run_id),),
+                    "SELECT 1 FROM role_executions WHERE run_id=? AND role=?",
+                    (str(self.coordinator.run_id), self.role.value),
                 ).fetchone()
             ):
-                raise ValueError("planner execution requires a fresh planning role")
+                raise ValueError(f"{self.role.value} execution requires a fresh planning role")
         dispatch: Dispatch | None = None
         task_id: UUID | None = None
         work: UUID | None = None
@@ -299,30 +328,34 @@ class PlannerExecution:
         released = False
         try:
             authority = self.planning.authority()
-            brief, provenance = planner_brief(authority)
-            task = self.planning.prepare_role(
-                SessionRole.PLANNER, brief=brief, provenance=provenance
-            )
+            brief, provenance = self._brief(authority)
+            task = self.planning.prepare_role(self.role, brief=brief, provenance=provenance)
             task_id = task.id
+            contract = (
+                authority.specification.planner
+                if self.role is SessionRole.PLANNER
+                else authority.specification.synthesis
+            )
+            assert contract is not None
             spec = TaskSpec(
-                authority.specification.repository,
-                authority.specification.base_revision,
+                self._repository(self.planning),
+                self._base(authority),
                 brief,
-                ("proposal.json",),
-                authority.specification.planner.profile,
-                limits=LimitOverrides(
-                    active_seconds_per_task=authority.specification.planner.active_seconds
-                ),
+                (self.output,),
+                contract.profile,
+                limits=LimitOverrides(active_seconds_per_task=contract.active_seconds),
                 requirements=authority.specification.requirements,
                 schema_version=3,
             )
             dispatch = self.coordinator.reserve_role(task.id, at=now())
             if dispatch is None:
-                raise SpecificationError("planner capacity unavailable")
+                raise SpecificationError(f"{self.role.value} capacity unavailable")
             while True:
                 work = self.coordinator.reserve_work("git", at=now(), dispatch_id=dispatch.id)
                 if work is None:
-                    raise SpecificationError("planner Git preparation capacity unavailable")
+                    raise SpecificationError(
+                        f"{self.role.value} Git preparation capacity unavailable"
+                    )
                 try:
                     preparation = asyncio.create_task(
                         asyncio.to_thread(self._prepare, dispatch, spec)
@@ -355,7 +388,9 @@ class PlannerExecution:
                     coordinator_owner=self.coordinator.owner_id,
                 )
                 if self.cancelled:
-                    await self.handle.cancel("operator cancellation during planner startup")
+                    await self.handle.cancel(
+                        f"operator cancellation during {self.role.value} startup"
+                    )
                 result = await self.handle.collect_result()
                 if not self.handle.cleanup_confirmed or self.cancelled:
                     return None
@@ -363,9 +398,7 @@ class PlannerExecution:
                     self.coordinator.finish(dispatch.id, cleanup_confirmed=True, at=now())
                     released = True
                     retries = StartupRetries(self.coordinator)
-                    if retries.authorize(
-                        dispatch, budget=authority.specification.planner.active_seconds, at=now()
-                    ):
+                    if retries.authorize(dispatch, budget=contract.active_seconds, at=now()):
                         try:
                             await asyncio.wait_for(self.retry_cancel.wait(), timeout=0.1)
                         except TimeoutError:
@@ -375,14 +408,14 @@ class PlannerExecution:
                             dispatch, released, self.handle = replacement, False, None
                             continue
                 if result.failure is not None:
-                    raise SpecificationError("planner execution did not complete")
+                    raise SpecificationError(f"{self.role.value} execution did not complete")
                 break
             work = self.coordinator.reserve_work("validation", at=now(), dispatch_id=dispatch.id)
             if work is None:
-                raise SpecificationError("planner validation capacity unavailable")
+                raise SpecificationError(f"{self.role.value} validation capacity unavailable")
             git_work = self.coordinator.reserve_work("git", at=now())
             if git_work is None:
-                raise SpecificationError("planner Git validation capacity unavailable")
+                raise SpecificationError(f"{self.role.value} Git validation capacity unavailable")
             proposal_id = uuid4()
             try:
                 capture = asyncio.create_task(
@@ -390,9 +423,7 @@ class PlannerExecution:
                 )
                 try:
                     await asyncio.shield(capture)
-                    self.planning.validate(
-                        proposal_id, role_reservation=(dispatch.id, work, git_work)
-                    )
+                    self._validate(proposal_id, (dispatch.id, work, git_work))
                 except asyncio.CancelledError:
                     self.request_cancel()
                     await asyncio.gather(capture, return_exceptions=True)
@@ -412,24 +443,25 @@ class PlannerExecution:
             with self.store.db.transaction():
                 self.planning._active()
                 attempt = self.store.attempts.get(dispatch.attempt_id)
-                artifact = Artifact(uuid4(), attempt.owner, "proposal.json", True)
+                artifact = Artifact(uuid4(), attempt.owner, self.output, True)
                 accepted = replace(result, artifacts=(artifact,))
                 self.store.artifacts.add(artifact, at=now())
                 self.store.attempts.update(attempt, attempt.accept_result(accepted), at=now())
                 self.store.tasks.accept(
                     self.store.tasks.get(task.id), dispatch.attempt_id, at=now()
                 )
+                self._completed()
             return proposal_id
         except asyncio.CancelledError:
             if not self.cancelled:
                 self.request_cancel()
             if self.handle is not None:
-                await self.handle.cancel("planner owner cancelled")
+                await self.handle.cancel(f"{self.role.value} owner cancelled")
                 await self.handle.collect_result()
             raise
         except Exception as error:
             if self.handle is not None:
-                await self.handle.cancel("planner execution failed")
+                await self.handle.cancel(f"{self.role.value} execution failed")
                 await self.handle.collect_result()
             if not self.cancelled:
                 try:
@@ -455,7 +487,7 @@ class PlannerExecution:
                     and (self.handle is None or self.handle.cleanup_confirmed),
                     at=now(),
                     failure="cancelled" if self.cancelled else "failed",
-                    reason="planner_execution_finished",
+                    reason=f"{self.role.value}_execution_finished",
                 )
             if self.cancellation is not None:
                 await self.cancellation
@@ -482,3 +514,7 @@ class PlannerExecution:
                         or capacity.occupied_git
                     ):
                         self.store.runs.transition(run, RunState.CANCELLED, at=now())
+
+
+class PlannerExecution(RoleExecution):
+    """One planner, producing a proposal for independent graph validation and review."""

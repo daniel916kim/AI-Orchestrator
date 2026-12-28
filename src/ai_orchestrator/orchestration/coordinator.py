@@ -259,13 +259,70 @@ class Coordinator:
                 ).fetchone()
                 else None
             )
-            if planning and planning["phase"] in {"planning", "proposal_review", "synthesis"}:
+            synthesis = (
+                self.db.connection.execute(
+                    "SELECT state FROM run_syntheses WHERE run_id=?", (str(self.run_id),)
+                ).fetchone()
+                if self.db.connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='run_syntheses'"
+                ).fetchone()
+                else None
+            )
+            if planning and (
+                planning["phase"] in {"planning", "proposal_review"}
+                or (
+                    planning["phase"] == "synthesis"
+                    and (synthesis is None or synthesis["state"] == "pending")
+                )
+            ):
                 if not row["cancelled"] and not row["ownership_lost"]:
                     return (
                         Schedule((), (), (), ()),
                         Aggregate(RunState.RUNNING, planning["phase"]),
                         capacity,
                     )
+
+            if (
+                planning
+                and not tasks
+                and planning["phase"] in {"rejected", "cancelled", "interrupted"}
+            ):
+                if capacity.cleanup_hold or any(
+                    (
+                        capacity.occupied_sessions,
+                        capacity.occupied_preparations,
+                        capacity.occupied_validations,
+                        capacity.occupied_git,
+                    )
+                ):
+                    outcome = Aggregate(RunState.RUNNING, "ownership_unresolved")
+                else:
+                    state = self.store.runs.get(self.run_id).state
+                    if state in {RunState.PENDING, RunState.RUNNING}:
+                        state = (
+                            RunState.CANCELLED
+                            if planning["phase"] in {"cancelled", "rejected"}
+                            else RunState.INTERRUPTED
+                        )
+                    outcome = Aggregate(state, planning["phase"])
+                return Schedule((), (), (), ()), outcome, capacity
+
+            if (
+                planning
+                and planning["phase"] == "synthesis"
+                and synthesis
+                and self.db.connection.execute(
+                    "SELECT 1 FROM planning_operations WHERE run_id=? AND state='intent'",
+                    (str(self.run_id),),
+                ).fetchone()
+            ):
+                return (
+                    Schedule((), (), (), ()),
+                    Aggregate(
+                        RunState.RUNNING, "ownership_unresolved", ("planning_operation_unresolved",)
+                    ),
+                    capacity,
+                )
 
             cancelled = bool(row["cancelled"])
             integrated = self.db.connection.execute(
@@ -284,20 +341,23 @@ class Coordinator:
             validation = self.db.connection.execute(
                 "SELECT state FROM run_validations WHERE run_id=?", (str(self.run_id),)
             ).fetchone()
-            return (
-                schedule(tasks, capacity, cancelled=cancelled),
-                aggregate(
-                    tasks,
-                    capacity,
-                    cancelled=cancelled,
-                    ownership_lost=bool(row["ownership_lost"]),
-                    integration=integration,
-                    combined_checks=StageOutcome(validation[0])
-                    if validation
-                    else StageOutcome.PENDING,
-                ),
+            outcome = aggregate(
+                tasks,
                 capacity,
+                cancelled=cancelled,
+                ownership_lost=bool(row["ownership_lost"]),
+                integration=integration,
+                combined_checks=StageOutcome(validation[0]) if validation else StageOutcome.PENDING,
             )
+            if (
+                synthesis
+                and synthesis["state"] in {"failed", "skipped"}
+                and outcome.state is RunState.SUCCEEDED
+            ):
+                outcome = Aggregate(
+                    RunState.FAILED, "synthesis_incomplete", ("requested_synthesis_failed",)
+                )
+            return schedule(tasks, capacity, cancelled=cancelled), outcome, capacity
 
     def _active(self) -> None:
         try:
@@ -656,6 +716,11 @@ class Coordinator:
             ).fetchone()
             if planning:
                 PlanningRepository(self.db).close(self.run_id, RunPhase.CANCELLED)
+                self.db.connection.execute(
+                    "UPDATE run_syntheses SET state='skipped',reason='run_cancelled' "
+                    "WHERE run_id=? AND state='pending'",
+                    (str(self.run_id),),
+                )
             task_records = [item.task for item in self._tasks()]
             task_records.extend(
                 self.store.tasks.get(UUID(row["id"]))

@@ -147,6 +147,7 @@ class Reconciliation:
                 "phase",
             ),
             ("planning_operations", "state='intent'", "id", "kind"),
+            ("run_syntheses", "state='pending'", "run_id", "state"),
             ("tasks", f"state NOT IN ({TERMINAL},'blocked')", "id", "state"),
             ("start_requests", "response IS NULL", "id", "'unfinished'"),
             ("dispatch_reservations", "state!='released' OR cleanup_uncertain=1", "id", "state"),
@@ -536,7 +537,7 @@ class Reconciliation:
             verification = inspect_workspace(self.store, workspace[0])
             verification["verified_attempt_cleanup"] = record.attempt_id
             cleanup = CleanupState.CONFIRMED
-        elif kind == "planning_operations":
+        elif kind in {"planning_operations", "run_syntheses"}:
             # Capture, validation and acceptance own no process; role attempts hold separately.
             cleanup = CleanupState.NOT_APPLICABLE
         elif kind in {"runs", "tasks", "coordinators", "planning_runs"}:

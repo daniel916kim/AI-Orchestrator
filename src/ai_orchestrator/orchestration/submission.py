@@ -362,8 +362,11 @@ def prepare_submission(
     if dispatch is not None:
         reserved = store.db.connection.execute(
             "SELECT d.*,c.cancelled,c.ownership_lost,"
-            "coalesce(r.repository,p.repository) repository "
+            "CASE WHEN t.role='synthesis' THEN i.workspace_path "
+            "ELSE coalesce(r.repository,p.repository) END repository "
             "FROM dispatch_reservations d JOIN coordinators c ON c.run_id=d.run_id "
+            "JOIN tasks t ON t.id=d.task_id "
+            "LEFT JOIN integrations i ON i.run_id=d.run_id "
             "LEFT JOIN run_submissions r ON r.run_id=d.run_id "
             "LEFT JOIN planning_runs p ON p.run_id=d.run_id WHERE d.id=?",
             (str(dispatch.id),),
@@ -422,6 +425,13 @@ def prepare_submission(
             + " WHERE run_id=?",
             (str(dispatch.run_id),),
         ).fetchone()[0]
+    if dispatch is not None and store.tasks.get(dispatch.task_id).role.value == "synthesis":
+        revision = store.db.connection.execute(
+            "SELECT checkpoint FROM run_syntheses WHERE run_id=? AND state='pending'",
+            (str(dispatch.run_id),),
+        ).fetchone()[0]
+        if revision is None or revision != spec.base_revision:
+            raise SpecificationError("synthesis requires its exact integration checkpoint")
     snapshot = inspect_repository(spec.repository, revision)
     now = datetime.now(UTC)
     run = (

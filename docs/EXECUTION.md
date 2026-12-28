@@ -37,7 +37,7 @@ registered profiles, isolated preparation and the PTY backend. Its bounded brief
 records context digests; only a declared regular `proposal.json` is captured after
 completion and confirmed cleanup. Unexpected workspace edits fail validation and
 never produce integration bundles. Review releases the cleaned planner capacity;
-CLI goal submission and synthesis execution remain pending.
+CLI goal submission remains pending.
 
 `PlannedRun` waits for review, or accepts automatically only under the goal's
 explicit `validated` mode, then dispatches the frozen graph through `RunPool`.
@@ -48,6 +48,16 @@ Workers retain run-base source semantics and all ordinary launch checks.
 
 Cancellation or rejection before workers start ends the run. Restart preserves
 proposals and any accepted graph as interrupted and never dispatches them.
+
+Optional synthesis runs after workers, integration and combined checks settle, in a
+separate workspace at the recorded integration checkpoint. Its bounded
+`synthesis.json` contains `schema_version: 1`, `summary`, `checkpoint`, exact
+`artifact_references`/`task_references`/`check_references`, `limitations` and
+`unresolved_work`. References bind supplied evidence; prose remains model-authored.
+Unavailable checkpoints, cancellation, lost ownership or unresolved cleanup block
+launch. Failed synthesis leaves accepted code and machine evidence intact but
+makes the requested workflow incomplete. Without synthesis, deterministic reporting
+is unchanged.
 
 ## Workspace preparation
 

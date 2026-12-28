@@ -140,11 +140,26 @@ def inspect_workspace(store: Store, workspace_id: str) -> dict[str, object]:
     elif journal.get("layout") == "linked_worktree":
         if not stat.S_ISREG(metadata.st_mode):
             raise ValueError("linked worktree metadata was redirected")
-        submission = store.db.connection.execute(
-            "SELECT repository FROM run_submissions WHERE run_id=?", (str(owner.run_id),)
-        ).fetchone()
+        role = store.tasks.get(owner.task_id).role.value
+        if role == "synthesis":
+            submission = store.db.connection.execute(
+                "SELECT i.workspace_path,s.checkpoint FROM integrations i "
+                "JOIN run_syntheses s ON s.run_id=i.run_id WHERE i.run_id=?",
+                (str(owner.run_id),),
+            ).fetchone()
+            if submission is None or submission[1] != workspace.base_commit:
+                raise ValueError("synthesis checkpoint binding differs")
+        else:
+            submission = store.db.connection.execute(
+                "SELECT repository FROM "
+                + ("planning_runs" if role == "planner" else "run_submissions")
+                + " WHERE run_id=?",
+                (str(owner.run_id),),
+            ).fetchone()
         if not submission or common != Path(submission[0]) / ".git":
             raise ValueError("source repository binding is unavailable or differs")
+        if journal.get("source_repository") != submission[0]:
+            raise ValueError("workspace source journal differs")
         # Verify the source's own worktree registry points back to this exact path.
         registry = git(root, "worktree", "list", "--porcelain", "-z")
         entries = registry.split(b"\0\0")

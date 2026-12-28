@@ -166,7 +166,8 @@ class Planning:
             dispatch_id, validation_id, git_id = map(str, role_reservation)
             dispatch = self.db.connection.execute(
                 "SELECT d.attempt_id FROM dispatch_reservations d JOIN role_executions r "
-                "ON r.task_id=d.task_id WHERE d.id=? AND d.run_id=? AND r.role='planner' "
+                "ON r.task_id=d.task_id WHERE d.id=? AND d.run_id=? "
+                "AND r.role IN ('planner','synthesis') "
                 "AND d.state IN ('running','cleanup') AND d.cleanup_uncertain=0",
                 (dispatch_id, str(self.run_id)),
             ).fetchone()
@@ -269,8 +270,24 @@ class Planning:
             None
             if brief is None
             else TaskSpec(
-                repository=spec.repository,
-                base_revision=spec.base_revision,
+                repository=(
+                    spec.repository
+                    if role is SessionRole.PLANNER
+                    else Path(
+                        self.db.connection.execute(
+                            "SELECT workspace_path FROM integrations WHERE run_id=?",
+                            (str(self.run_id),),
+                        ).fetchone()[0]
+                    )
+                ),
+                base_revision=(
+                    spec.base_revision
+                    if role is SessionRole.PLANNER
+                    else self.db.connection.execute(
+                        "SELECT checkpoint FROM run_syntheses WHERE run_id=?",
+                        (str(self.run_id),),
+                    ).fetchone()[0]
+                ),
                 brief=brief,
                 artifact_paths=(
                     "proposal.json" if role is SessionRole.PLANNER else "synthesis.json",

@@ -428,6 +428,13 @@ class RunValidator:
         presentation = inspect_run(self.store, coordinator.run_id)
         limits = presentation.get("limitations", [])
         assert isinstance(limits, list)
+        syntheses = (
+            rows("run_syntheses")
+            if self.db.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='run_syntheses'"
+            ).fetchone()
+            else []
+        )
         report = {
             "schema_version": 2,
             "run_id": self.run_id,
@@ -436,6 +443,14 @@ class RunValidator:
             "base_commit": submission["base_commit"],
             "specification_digest": submission["digest"],
             "aggregate": asdict(outcome),
+            **(
+                {
+                    "synthesis": syntheses,
+                    "execution_outcome": json.loads(syntheses[0]["execution_outcome"]),
+                }
+                if syntheses
+                else {}
+            ),
             "report_is_final": outcome.state is not RunState.RUNNING,
             "capacity": asdict(capacity),
             "usage_summary": presentation["usage_summary"],

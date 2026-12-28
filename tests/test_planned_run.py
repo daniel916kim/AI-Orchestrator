@@ -79,7 +79,7 @@ class GraphChecks(StubChecks):
         return super().run(check, workspace, directory, cancel, remaining_seconds)
 
 
-class PlannedRunTests(IsolatedAsyncioTestCase):
+class PlannedRunFixture(IsolatedAsyncioTestCase):
     config: AppConfig
     store: Store
     db: Database
@@ -130,6 +130,7 @@ class PlannedRunTests(IsolatedAsyncioTestCase):
             }
         ).encode()
         self.launched: list[ExecutionRequest] = []
+        self.goal_overrides: dict[str, Any] = {}
 
         def adapter(request: ExecutionRequest) -> ClientAdapter:
             self.launched.append(request)
@@ -161,6 +162,7 @@ class PlannedRunTests(IsolatedAsyncioTestCase):
                 "base_revision": "HEAD",
                 "allowed_profiles": ["codex"],
                 "planner": {"profile": "codex"},
+                **self.goal_overrides,
                 "requirements": {"forced_cleanup": False},
                 "acceptance_mode": mode,
                 "checks": [check],
@@ -223,6 +225,8 @@ class PlannedRunTests(IsolatedAsyncioTestCase):
             await handle.claim_input(request.id, owner)
             await handle.submit_input(UserInput(request.id, request.owner, owner, "continue"))
 
+
+class PlannedRunTests(PlannedRunFixture):
     async def test_review_then_overlap_handoffs_integration_and_combined_checks(self) -> None:
         source = git(self.repo, "status", "--porcelain=v1", "-z")
         await self.start()
