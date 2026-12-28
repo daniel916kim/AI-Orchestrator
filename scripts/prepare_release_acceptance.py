@@ -32,6 +32,11 @@ LONG_BRIEF = (
     "each containing only its number, then write result.txt containing 'done'. "
     "Do not batch writes, run shell commands, use network tools or spawn agents."
 )
+CODEX_LIMIT_BRIEF = (
+    "Run python3 -c 'import time; time.sleep(60)' exactly once synchronously in the workspace. "
+    "Wait for that command to return before writing result.txt containing 'done'. "
+    "Do not background the command, use network tools or spawn agents."
+)
 
 
 def _graph(
@@ -112,7 +117,9 @@ def prepare(config: Path, root: Path, client: str) -> dict[str, object]:
                 repository,
                 head,
                 client,
-                LONG_BRIEF.format(count=60),
+                CODEX_LIMIT_BRIEF
+                if profile.adapter_kind == "codex"
+                else LONG_BRIEF.format(count=60),
                 {"active_seconds_per_task": LIMIT_SECONDS},
             ),
             "maintenance": _graph(

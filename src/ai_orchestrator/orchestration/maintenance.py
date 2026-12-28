@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from ai_orchestrator.domain.validation import relative_path
 from ai_orchestrator.storage.database import Database
@@ -101,11 +101,45 @@ def _identity(root: Path, reference: str) -> list[int]:
     return [info.st_dev, info.st_ino]
 
 
-def _write(path: Path, data: bytes) -> None:
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+def _write(path: Path, data: bytes, *, dir_fd: int | None = None) -> None:
+    with os.fdopen(
+        os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd),
+        "wb",
+    ) as stream:
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
+
+
+def _publish(stage: Path, destination: Path, digest: bytes) -> None:
+    """Confine publication to the newly reserved directory even if its path moves."""
+    with _parent(destination.parent, destination.name) as (parent, name):
+        os.mkdir(name, mode=0o700, dir_fd=parent)
+        descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            identity = os.fstat(descriptor)
+
+            def unchanged() -> None:
+                current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != (
+                    identity.st_dev,
+                    identity.st_ino,
+                ):
+                    raise MaintenanceError("export destination changed during publication")
+
+            source = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                for child in os.listdir(source):
+                    os.rename(child, child, src_dir_fd=source, dst_dir_fd=descriptor)
+            finally:
+                os.close(source)
+            unchanged()
+            _write(Path("COMPLETE"), digest, dir_fd=descriptor)
+            os.fsync(descriptor)
+            unchanged()
+            os.fsync(parent)
+        finally:
+            os.close(descriptor)
 
 
 def _json(value: object) -> bytes:
@@ -374,6 +408,14 @@ def export_run(
                         }
                     )
                     continue
+                if (
+                    reference in expected
+                    and hashlib.sha256(data).hexdigest() != expected[reference]
+                ):
+                    manifest["missing_content"].append(
+                        {"reference": reference, "reason": "recorded_digest_mismatch"}
+                    )
+                    continue
                 put(f"content-{len(manifest['files'])}", data, reference)
                 # Saved reports/bundles refer to these companion diffs by basename.
                 if Path(reference).name in {"report.json", "bundle.json"}:
@@ -390,17 +432,8 @@ def export_run(
         for suffix in ("-journal", "-wal", "-shm"):
             backup.with_name(backup.name + suffix).unlink(missing_ok=True)
         _write(stage / "manifest.json", _json(manifest))
-        # mkdir reserves the destination without replacing an existing directory or symlink.
-        destination.mkdir(mode=0o700)
-        # COMPLETE is written last: an interrupted publication never verifies.
-        for child in stage.iterdir():
-            child.rename(destination / child.name)
-        _write(destination / "COMPLETE", hashlib.sha256(_json(manifest)).hexdigest().encode())
-        descriptor = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        # COMPLETE is written last into the exact reserved directory.
+        _publish(stage, destination, hashlib.sha256(_json(manifest)).hexdigest().encode())
         return manifest
 
 
@@ -638,6 +671,11 @@ def _plan(
             require_private(workspace, directory=True)
             # Source Git ownership/binding was verified by inspect_workspace.
             resource["source"] = str(common.parent)
+            metadata = Path(git(workspace, "rev-parse", "--absolute-git-dir").decode().strip())
+            if metadata.parent != common / "worktrees":
+                raise ValueError("worktree metadata escapes source Git ownership")
+            resource["git_directory"] = str(metadata.relative_to(common))
+            resource["git_directory_identity"] = _identity(common, resource["git_directory"])
     elif resource["kind"] == "file":
         resource["sha256"] = hashlib.sha256(_read(root, resource["path"])).hexdigest()
     return resource
@@ -676,10 +714,81 @@ def _delete(store: Store, plan: dict[str, Any]) -> None:
             if stat.S_ISLNK(info.st_mode) or [info.st_dev, info.st_ino] != plan["common_identity"]:
                 raise ValueError("source Git identity changed")
             source = Path(plan["source"])
-            if current is not None:
-                inspect_workspace(store, plan["id"].split(":")[1])
-                if git(workspace, "rev-parse", "HEAD").decode().strip() != plan["head"]:
-                    raise ValueError("workspace ref changed")
+            refs = (
+                git(source, "for-each-ref", "--format=%(refname) %(objectname)", plan["branch"])
+                .decode()
+                .splitlines()
+            )
+            if refs and refs != [plan["branch"] + " " + plan["head"]]:
+                raise ValueError("run ref changed")
+            registry = git(source, "worktree", "list", "--porcelain", "-z")
+            entries = [
+                entry.split(b"\0")
+                for entry in registry.split(b"\0\0")
+                if b"worktree " + os.fsencode(workspace) in entry.split(b"\0")
+            ]
+            if len(entries) > 1 or (current is not None and not entries):
+                raise MaintenanceError("worktree registration differs from cleanup intent")
+            if entries:
+                if not refs or any(
+                    field not in entries[0]
+                    for field in (
+                        b"HEAD " + plan["head"].encode(),
+                        b"branch " + plan["branch"].encode(),
+                    )
+                ):
+                    raise MaintenanceError("worktree registration changed after intent")
+                metadata = plan.get("git_directory")
+                if metadata is not None:
+                    if _identity(common, metadata) != plan["git_directory_identity"]:
+                        raise MaintenanceError("worktree metadata identity changed after intent")
+                    if (
+                        _read(common, metadata + "/gitdir", 4096)
+                        != os.fsencode(workspace / ".git") + b"\n"
+                    ):
+                        raise MaintenanceError("worktree metadata binding changed after intent")
+                # Git refuses removal after a crash deletes the .git link. Restore
+                # only that link, using independently reverified registry/metadata
+                # and an exclusive descriptor-relative write into the same inode.
+                if (
+                    current is not None
+                    and not (workspace / ".git").exists()
+                    and metadata is not None
+                ):
+                    with _parent(root, reference + "/.git") as (parent, name):
+                        info = os.fstat(parent)
+                        if [info.st_dev, info.st_ino] != plan["identity"]:
+                            raise MaintenanceError("workspace changed before cleanup retry")
+                        temporary = f".cleanup-git-{uuid4()}"
+                        descriptor = os.open(
+                            temporary,
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                            0o600,
+                            dir_fd=parent,
+                        )
+                        try:
+                            with os.fdopen(descriptor, "wb") as stream:
+                                stream.write(b"gitdir: " + os.fsencode(common / metadata) + b"\n")
+                                stream.flush()
+                                os.fsync(stream.fileno())
+                            # Publish a complete link without replacing a concurrent file.
+                            # An orphan temporary file remains within the selected tree.
+                            os.link(
+                                temporary,
+                                name,
+                                src_dir_fd=parent,
+                                dst_dir_fd=parent,
+                                follow_symlinks=False,
+                            )
+                            os.fsync(parent)
+                        finally:
+                            os.unlink(temporary, dir_fd=parent)
+                if current is not None:
+                    inspect_workspace(store, plan["id"].split(":")[1])
+                    if git(workspace, "rev-parse", "HEAD").decode().strip() != plan["head"]:
+                        raise ValueError("workspace ref changed")
+                if (workspace / ".git").is_symlink():
+                    raise MaintenanceError("worktree metadata was redirected")
                 git(source, "worktree", "remove", "--force", "--", str(workspace))
             registry = git(source, "worktree", "list", "--porcelain", "-z")
             if any(

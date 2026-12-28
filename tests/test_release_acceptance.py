@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from ai_orchestrator.config import load_config
 from ai_orchestrator.orchestration.submission import RunSpec
-from scripts.prepare_release_acceptance import CASES, prepare
+from scripts.prepare_release_acceptance import CASES, CODEX_LIMIT_BRIEF, prepare
 from scripts.run_release_acceptance import ReleaseAcceptance
 
 GUEST_PYTHON = "/usr/local/bin/python3"
@@ -63,6 +63,8 @@ class PreparationTests(unittest.TestCase):
                 self.assertEqual(
                     load_config(directory / "config.toml").state_dir, directory / "state"
                 )
+            limit = RunSpec.load(root / "evidence" / "limit" / "graph.json")
+            self.assertEqual(limit.tasks[0].execution.brief, CODEX_LIMIT_BRIEF)
 
 
 @unittest.skipUnless(
