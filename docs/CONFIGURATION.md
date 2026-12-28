@@ -84,6 +84,26 @@ Bounds: 128 KiB incoming/normalized document; 64 tasks; 256 edges; 64 artifacts,
 checks or inputs/task; 64 combined checks; 64 ASCII characters/key. Composed briefs
 must fit the client's 32 KiB invocation limit.
 
+## Planning contracts
+
+Goal specifications use version 4 through `orchestration.planning.load_goal`;
+CLI submission remains limited to versions 1–3. See [goal.json](../examples/goal.json)
+and [proposal.json](../examples/proposal.json). Parsing creates no state or sessions.
+
+Goals authorize repository/base, ordered `allowed_profiles`, requirements, run
+limits, named check definitions and required/combined check references. `planner`
+and optional `synthesis` each specify an allowed profile and active-time budget
+(default: the worker limit). `acceptance_mode` defaults to `review`; `validated`
+must be explicit. Normalization resolves the commit and freezes a digest-bound
+authority envelope, including the maximum active time across all roles/workers.
+
+`planning_limits` can lower the 64-task, 256-edge, 128 KiB proposal/graph/role
+artifact ceilings and 32 KiB context/composed-brief bounds. Strings are limited
+to 32 KiB and JSON nesting to 16. A proposal uses schema version 1 and supplies only task keys,
+briefs, outputs, dependencies, artifact bindings, profile preferences and named
+check references. Required checks are inherited; generated commands or policy
+settings are rejected. Structural validity does not establish goal adequacy.
+
 ## Client selection
 
 V1/v2 pin `client_profile`. V3 can omit the pin and use ordered `client_candidates`;
