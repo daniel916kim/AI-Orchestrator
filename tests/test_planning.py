@@ -140,6 +140,69 @@ class PlanningTests(unittest.TestCase):
                 normalize_authority(self.spec, config)
             inspect.assert_not_called()
 
+    def test_authority_publication_cannot_overwrite_a_concurrent_save(self) -> None:
+        path = self.root / "authority.json"
+        changed = AuthorityEnvelope(replace(self.authority.specification, goal="Different goal"))
+        link = os.link
+
+        def publish_first(source: Path, destination: Path) -> None:
+            with patch("ai_orchestrator.orchestration.planning.os.link", side_effect=link):
+                save_authority(path, changed)
+            link(source, destination)
+
+        with patch("ai_orchestrator.orchestration.planning.os.link", side_effect=publish_first):
+            with self.assertRaises(SpecificationError):
+                save_authority(path, self.authority)
+        self.assertEqual(load_authority(path), changed)
+        self.assertEqual(tuple(self.root.iterdir()), (path,))
+
+        path.unlink()
+        changed = self.authority
+        with patch("ai_orchestrator.orchestration.planning.os.link", side_effect=publish_first):
+            save_authority(path, self.authority)
+        self.assertEqual(load_authority(path), self.authority)
+        self.assertEqual(tuple(self.root.iterdir()), (path,))
+
+    def test_authority_storage_uses_bounded_canonical_encoding(self) -> None:
+        spec = parse_goal(
+            self.mapping | {"checks": [{"name": "unit", "argv": ["python", *([""] * 12000)]}]},
+            base_dir=self.root,
+        )
+        authority = AuthorityEnvelope(replace(spec, base_revision="a" * 40))
+        self.assertGreater(len(json.dumps(authority.to_mapping(), indent=2)), 128 * 1024)
+        path = self.root / "authority.json"
+        save_authority(path, authority)
+        self.assertLessEqual(path.stat().st_size, 128 * 1024)
+        self.assertEqual(load_authority(path), authority)
+
+    def test_preflight_bounds_the_complete_saved_envelope(self) -> None:
+        spec = parse_goal(
+            self.mapping
+            | {
+                "base_revision": "a" * 40,
+                "checks": [{"name": "unit", "argv": ["python", *(["x" * 32768] * 3), ""]}],
+            },
+            base_dir=self.root,
+        )
+        remaining = 128 * 1024 - len(bounded_json(AuthorityEnvelope(spec).to_mapping())) - 1
+        self.assertTrue(0 < remaining <= 32768)
+        check = replace(spec.checks[0], argv=(*spec.checks[0].argv[:-1], "y" * remaining))
+        spec = replace(spec, checks=(check,))
+        authority = AuthorityEnvelope(spec)
+        config = AppConfig(self.root / "state", self.root)
+        with (
+            patch("ai_orchestrator.orchestration.planning.select_profile"),
+            patch(
+                "ai_orchestrator.orchestration.planning.inspect_repository",
+                return_value=RepositorySnapshot(self.root, spec.base_revision, False),
+            ),
+            self.assertRaises(SpecificationError),
+        ):
+            normalize_authority(spec, config)
+        with self.assertRaises(SpecificationError):
+            save_authority(config.state_dir / "authority.json", authority)
+        self.assertFalse(config.state_dir.exists())
+
     def test_committed_base_is_frozen_without_changing_the_source(self) -> None:
         git(self.root, "init", "-q")
         git(self.root, "config", "user.name", "Planning Fixture")

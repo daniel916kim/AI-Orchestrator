@@ -6,6 +6,7 @@ import stat
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import cast
+from uuid import uuid4
 
 from ai_orchestrator.adapters.requirements import TaskRequirements
 from ai_orchestrator.adapters.selection import select_profile
@@ -30,9 +31,10 @@ from ai_orchestrator.domain.specifications import (
     _object,
     _text,
 )
+from ai_orchestrator.storage.paths import require_private
 
 from .submission import RunSpec, execution_brief
-from .workspaces import inspect_repository, write_private_json
+from .workspaces import inspect_repository
 
 
 def _array(value: object) -> list[object]:
@@ -236,9 +238,15 @@ def normalize_authority(spec: GoalSpec, config: AppConfig) -> AuthorityEnvelope:
     for profile in spec.allowed_profiles:
         select_profile(config, profile, (), spec.requirements)
     snapshot = inspect_repository(spec.repository, spec.base_revision)
-    return AuthorityEnvelope(
+    authority = AuthorityEnvelope(
         replace(spec, repository=snapshot.repository, base_revision=snapshot.commit)
     )
+    _authority_bytes(authority)
+    return authority
+
+
+def _authority_bytes(authority: AuthorityEnvelope) -> bytes:
+    return bounded_json({"envelope": authority.to_mapping(), "digest": authority.fingerprint()})
 
 
 def save_authority(path: Path, authority: AuthorityEnvelope) -> None:
@@ -246,17 +254,32 @@ def save_authority(path: Path, authority: AuthorityEnvelope) -> None:
 
     Admission intent/transaction ownership belongs to the caller, as for spec.json.
     """
-    payload = {"envelope": authority.to_mapping(), "digest": authority.fingerprint()}
-    if (
-        len((json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode())
-        > MAX_DOCUMENT_BYTES
-    ):
-        raise SpecificationError("saved authority exceeds byte limit")
+    payload = _authority_bytes(authority)
+    require_private(path.parent, directory=True)
     if path.exists() or path.is_symlink():
         if load_authority(path) != authority:
             raise SpecificationError("saved authority is immutable")
         return
-    write_private_json(path, payload)
+    temporary = path.with_name(f".{path.name}.{uuid4()}.tmp")
+    try:
+        with os.fdopen(
+            os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+        ) as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            if load_authority(path) != authority:
+                raise SpecificationError("saved authority is immutable") from None
+        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def load_authority(path: Path) -> AuthorityEnvelope:
