@@ -78,7 +78,7 @@ python -m unittest discover -s tests -v
 ```
 
 Fixture checks use pipes and temporary directories; separate harness tests
-exercise actual PTYs. See [the development spike instructions](../../DEVELOPMENT.md)
+exercise actual PTYs. See [the manual PTY harness](#manual-pty-harness)
 for manual PTY use. `fake_adapter.py` interprets the fixture framing through the
 shared library transport in the integrated lifecycle tests. `fake_lifecycle.py`
 connects that adapter to configuration, domain rules, and SQLite. Both helpers
@@ -93,6 +93,67 @@ Default fixture behavior and its original handshake tests are unchanged. The
 backend fixture emits typed input acknowledgement after `resumed` and treats
 artifact signals as unverified diagnostics. Only the test fixture declares its
 known same-group cleanup capability; it cannot establish real Codex tool cleanup.
+
+## Manual PTY harness
+
+`scripts/codex_pty_spike.py` is a thin console over the shared synchronous
+`PtyTransport` and process-ownership helpers. It adds operator observations and
+line input; it does not implement another transport, scheduler or acceptance
+engine. Activate the development environment and run from the repository root:
+
+```sh
+spike_dir=$(mktemp -d)
+python scripts/codex_pty_spike.py \
+  --executable "$VIRTUAL_ENV/bin/python" \
+  --cwd "$spike_dir" --output-dir "$spike_dir/logs" \
+  --rows 24 --columns 80 --timeout 60 --transcript-cap 1048576 \
+  -- "$PWD/tests/fixtures/fake_terminal_client.py" \
+  --scenario input-wait --artifact-dir "$spike_dir/artifacts" --timeout 60
+```
+
+The output directory must be new and its parent must exist. At `ready`, enter
+`/submit TASK example task`. At `input_request`, enter `/observe input-wait`,
+then `RESPOND example answer`. The fixture writes its artifact, emits completion
+and exits. Use `persistent` to retain a live fixture after completion, then send
+`QUIT` to exit normally.
+
+| Console command | Action |
+|---|---|
+| `/submit TEXT` | Send a line and record submission without logging its content |
+| `/observe NAME` | Record an explicit operator observation |
+| `/resize ROWS COLS` | Change terminal size |
+| `/cancel` or `/quit` | Cancel owned execution and clean up |
+| Other input | Forward a line without logging its content |
+
+Observation names are `submission`, `input-wait`, `turn-complete` and
+`artifact-validated`. They are operator attestations, not parsed client evidence.
+Inspect artifacts/checks before attesting validation. Silence, process exit and
+an artifact file do not establish task success.
+
+The harness launches an executable with an argument list and inherited environment,
+with a controlling terminal and configurable size. Echo and output newline
+translation start disabled; canonical input remains enabled. A client can change
+terminal settings or echo secrets, so output remains sensitive. Input is line
+based, bounded to 4095 bytes per line. EOF stops input forwarding while capture
+continues. The harness deadline includes input waits; production active-time
+accounting is separate.
+
+Private output contains `retention.json`, raw/display segment pairs and bounded
+`events.jsonl` metadata. The transcript cap covers combined raw/display content;
+zero retains no content. Use [manifest-aware replay](../../docs/ARCHITECTURE.md#transcript-retention-and-replay)
+rather than concatenating files or printing raw terminal controls.
+
+Cleanup uses bounded SIGINT/SIGTERM stages (`--grace`, default 1.5 seconds),
+force-kills/reaps the direct client if needed and cleans the live owned group.
+Its anchor reserves group identity until cleanup. Descendants escaping that
+group remain outside this native harness guarantee; it supplies no filesystem
+or network sandbox. Closing the harness cancels work. Use the
+[production CLI](../../docs/CLI.md#observing-runs) for detach/reconnect.
+
+Harness exits are 124 for deadline expiry, 130 for operator cancellation/Ctrl-C,
+127 for reported launch failure and 2 for configuration/input errors. Otherwise
+it returns client status, which is not task acceptance. Real-client protocol
+probes belong to the separate [Codex reproduction procedure](../../docs/CODEX_COMPATIBILITY.md#reproduction).
 
 ## Codex structural fixtures
 

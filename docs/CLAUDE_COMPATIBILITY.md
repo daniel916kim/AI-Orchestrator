@@ -1,135 +1,94 @@
 # Claude print compatibility
 
-`adapter_kind = "claude"` selects the one-shot print adapter. The separately
-registered [supervised adapter](CLAUDE_INTERACTIVE.md) provides bounded interactive
-artifact creation; its manual controls do not extend print-mode capabilities.
-Both use the shared production registry, PTY owner, backend and supervisor.
+`adapter_kind="claude"` selects one-shot print; [supervised Claude](CLAUDE_INTERACTIVE.md)
+is a separate protocol. Profile names are arbitrary; omitted adapter kinds retain
+Codex semantics. See [selection](CONFIGURATION.md#client-selection).
 
 ## Registered configuration
 
 | Field | Required value |
 |---|---|
-| Client | `2.1.319 (Claude Code)` |
-| Host | macOS 26.3 arm64 |
-| Linux image | `sha256:5de777b78d8de0635821bd838fdb5163a5b737ec8423a99f0030de5ea94e3c53` |
-| Guest executable | `/usr/local/bin/claude` |
-| Guest Python | `/usr/local/bin/python3` |
-| Credential layout | `claude`, existing separate client-managed volume |
-| Policy | `workspace-write`, manual permissions with declared preallowed file tools |
+| Client / host | `2.1.319 (Claude Code)`; macOS 26.3 arm64 |
+| Image | `sha256:5de777b78d8de0635821bd838fdb5163a5b737ec8423a99f0030de5ea94e3c53` |
+| Guest executables | `/usr/local/bin/claude`, `/usr/local/bin/python3` |
+| Authentication | Existing separate `claude`-layout volume at `/home/agent/.claude`, fixed `CLAUDE_CONFIG_DIR` |
+| Policy | `workspace-write`, manual permissions, preallowed file tools |
 
-The profile rejects native Claude, extra arguments, unregistered images/builds,
-substituted guest paths or credential layouts, unsupported hosts and capability
-claims exceeding evidence before spawn. Runtime verification requires the matching
-live scope and repeats the exact guest version check. Configured capabilities
-cannot register a new image or relax those gates.
-
-See [build and login instructions](../containers/claude-linux/README.md), the
-[profile example](../examples/claude-container.toml) and
-[boundary requirements](PROCESS_CONTAINMENT.md). The named volume mounts at
-`/home/agent/.claude`, with `CLAUDE_CONFIG_DIR` fixed there. Dispatch does not mount
-the host home, credentials or Docker socket, and never installs or authenticates
-clients. Native arbitrary-tool cleanup remains unverified and blocked.
+Preflight rejects native/extra-argument/unregistered configurations, substituted
+paths/layouts, unsupported hosts and unproven capabilities. Runtime verification
+requires the matching live scope and guest version. Use the
+[profile](../examples/claude-container.toml), [build/login guide](../containers/claude-linux/README.md)
+and [boundary](PROCESS_CONTAINMENT.md); dispatch neither installs/authenticates nor
+mounts host home/credentials/engine socket. Native forced cleanup remains blocked.
 
 ## Invocation and permissions
 
-Common controls are fixed by the adapter:
+Fixed argument lists:
 
 ```text
 --safe-mode --restricted --strict-mcp-config --mcp-config '{"mcpServers":{}}'
 --setting-sources '' --disable-slash-commands --no-chrome
-```
-
-The print invocation adds:
-
-```text
 --print --verbose --output-format stream-json --no-session-persistence
 --max-budget-usd 1 --tools Read,Write,Edit --permission-mode manual
 --permission-prompts none --allowedTools Read,Write,Edit
 -- <one multiline UTF-8 prompt argument>
 ```
 
-This is an argument list, without shell interpolation. Only Read, Write and Edit
-are exposed and preallowed under the registered workspace-write policy.
-Unrecognized or unapproved actions are denied. The mode provides no live input,
-continuation, model-selected shell, network tool or delegation tool.
-
-Safe/restricted controls disable discovered customizations, ignore user/project/
-local settings and constrain file tools. Safe mode does not remove all managed
-policy or built-in behavior; init evidence is validated independently. Read-only
-policy, strict repository-only reads and network-denial requirements are rejected
-because the required enforcement has not been established for this profile.
-Independent project checks belong to the orchestrator.
+Only Read/Write/Edit are exposed/preallowed. Other actions are denied; there is no
+live input, continuation, shell, network or delegation tool. Controls disable
+discovered customizations/settings/extensions, but do not eliminate all managed
+policy/built-in behavior; validate init evidence independently. Read-only, strict
+repository-only reads and network-denial requirements are unverified and rejected.
+Project checks use the independent host runner.
 
 ## Production parser
 
-The incremental Claude parser validates session scope, unique ordered init/result,
-tested version, enabled tools/extensions, message/tool lifecycles, permission
-denials and terminal error evidence. Init alone leaves submission uncertain;
-structured assistant/tool work confirms consumption. Only a valid nonerror result
-followed by EOF confirms completion. The backend separately requires process exit
-and cleanup; artifacts, checks and review remain independent. Final answer text
-stays in the raw/escaped transcript; Claude does not produce or require Codex's
-final-message file. Existing Codex file references and acceptance behavior remain.
-Reported token/cache counters map to shared usage; monetary accounting is unchanged.
+Validate session scope, unique ordered init/result, tested version, tool/extensions,
+message/tool lifecycle, permission denials and terminal errors. Init leaves
+submission uncertain; structured assistant/tool work confirms consumption. A valid
+nonerror result plus EOF confirms completion. Process exit/cleanup and independent
+artifacts/checks remain mandatory. Final answers stay in transcripts; Claude does
+not require Codex's final-message file.
 
-`system` records other than `init`, `ui_invalidate` and `thinking_tokens` are
-rejected. `thinking_tokens` progress is accepted only after init, with
-non-negative integer counts, and does not confirm consumption.
+Only `system` records `init`, `ui_invalidate` and `thinking_tokens` are accepted.
+Thinking progress requires prior init and non-negative integers, counts toward
+the record limit and never confirms consumption. Limits: 1 MiB/record, 4096
+nonempty records/tracked tools. Split UTF-8, CSI redraws and diagnostics are handled
+without prompt-text matching. Unknown, malformed, duplicate, oversized, truncated
+or contradictory evidence yields bounded uncertainty and owned cleanup; early
+artifacts cannot override it.
 
-Records are limited to 1 MiB, with at most 4096 nonempty records and tracked
-tools; progress records count toward that limit.
-UTF-8 splits, CSI redraw/color sequences, diagnostics and EOF are handled without
-scanning answer text for prompts. Unknown, malformed, duplicate, oversized,
-truncated and contradictory evidence yields bounded uncertainty. Parser failure
-causes existing backend cancellation/cleanup, without accepting early artifacts.
-No live input, continuation, generic terminal bridge or second executor is added.
-
-Reported cost uses the client's list-price basis, rather than verified subscription
-charges. Missing fields remain unknown; nested iterations and model totals must
-not be double-counted. A result, file or exit zero cannot override denied
-permissions, tool errors, failed checks or unknown cleanup.
-
-Configured adapter kinds are independent of profile names and executable paths.
-Omitted kinds retain the legacy Codex default, including stored profiles.
-Version-1 tasks and version-2 graphs use explicit profile names; version-3 graphs
-may use deterministic capability routing. Admission and launch share adapter-owned
-preflight, while declared, protocol and containment capabilities stay distinct.
+Token/cache counters map to shared usage without double-counting iterations/model
+totals. Client cost is list-price basis, not verified subscription billing; absent
+fields stay unknown. Results/files/exit zero cannot override denial, tool errors,
+failed checks or uncertain cleanup.
 
 ## Cleanup and diagnostics
 
-Claude uses the engine's normal syscall filter. The client capability
-`forced_cleanup` remains unknown: the registered owned container boundary supplies
-cleanup evidence independently. Changed engines or uncertain removal retain
-launch holds; disabling a requirement cannot admit native or unregistered clients.
+The normal engine syscall filter applies. Client `forced_cleanup` remains unknown;
+[container proof](PROCESS_CONTAINMENT.md) independently supplies containment.
+Engine/removal uncertainty fences launches; relaxing requirements cannot register
+a native or unsupported client.
 
-Real-tool cleanup diagnostics deliberately expose only Bash and preallow one
-prewritten, bounded, self-expiring Python tool. This is an opt-in diagnostic
-variant, rather than a production shell profile. Forced death uses a wrapper's
-live child handle. Full scope removal, engine-confirmed absence and stopped
-heartbeat must be verified, with unrelated controls surviving. Client exit or tool
-expiry alone cannot establish cleanup.
+Real-tool diagnostics expose only Bash and one prewritten bounded/self-expiring
+Python tool. This is not a production shell profile. Forced death uses its wrapper's
+live child handle; require scope removal, engine-confirmed absence, stopped
+heartbeat and surviving controls. Client exit/tool expiry alone is insufficient.
 
 ## Reproduction
 
-Use fresh private evidence directories and an existing registered configuration.
-Metadata submits no model task; other cases require explicit real execution:
+Use existing registered configuration and fresh private evidence:
 
 ```sh
 python -m scripts.probe_container_claude --config /private/path/claude.toml \
-  --output-dir /private/tmp/new-claude-metadata --case metadata --run-real
-python -m scripts.probe_container_claude --config /private/path/claude.toml \
-  --output-dir /private/tmp/new-claude-artifact --case artifact --run-real
+  --output-dir /private/tmp/new-claude --case artifact --run-real
 ```
 
-Additional cases are `denial`, `outside-read`, `outside-write`, `cancellation`
-and `forced`. Keep raw captures, run results and session summaries outside Git.
-See the [production acceptance runbook](CLI_ACCEPTANCE.md#mixed-client-acceptance)
-for mixed-client graphs and separate cleanup diagnostics.
-
-Sanitized selected wire fields and event order are retained in
-`tests/fixtures/claude_print_success.jsonl`; see [fixture provenance](../tests/fixtures/README.md).
-Deterministic checks cover parser faults, denial, split output, early artifacts,
-cancellation and profile gates:
+`metadata` submits no model task. Other cases are `denial`, `outside-read`,
+`outside-write`, `cancellation` and `forced`. Keep captures/results outside Git;
+[acceptance](CLI_ACCEPTANCE.md#mixed-client-acceptance) covers mixed graphs and tools.
+Sanitized [fixture provenance](../tests/fixtures/README.md#claude-production-parser-fixture)
+and deterministic parser/profile checks are separate:
 
 ```sh
 python -m unittest discover -s tests -p test_claude_adapter.py -v

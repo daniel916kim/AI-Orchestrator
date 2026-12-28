@@ -13,3 +13,7 @@ and cancel work through a command-line interface. A background supervisor keeps
 sessions running when the interface closes, while persistent history preserves
 outputs, decisions, and results for later inspection. A run can be exported for
 offline inspection, and its stored content deleted by explicit selection.
+
+Runs use explicit task graphs and the registered Codex and Claude container
+profiles on macOS 26.3 arm64. See [supported configurations](docs/ARCHITECTURE.md#scope-and-defaults)
+and [recovery limitations](docs/ARCHITECTURE.md#startup-recovery-inventory).
