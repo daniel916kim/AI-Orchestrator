@@ -492,6 +492,15 @@ def prepare_submission(
             context = Clarifications(coordinator).context(dispatch.task_id)
             if len((prompt + context).encode("utf-8")) > MAX_PROMPT_BYTES:
                 raise SpecificationError("composed graph brief exceeds supported argument framing")
+            goal = store.db.connection.execute(
+                "SELECT envelope FROM planning_runs WHERE run_id=?", (str(dispatch.run_id),)
+            ).fetchone()
+            if goal is not None:
+                cap = json.loads(goal["envelope"])["specification"]["planning_limits"][
+                    "brief_bytes"
+                ]
+                if len((prompt + context).encode("utf-8")) > cap:
+                    raise SpecificationError("composed worker brief exceeds authorized byte limit")
         task = Task(
             owner.task_id,
             run.id,

@@ -39,6 +39,13 @@ completion and confirmed cleanup. Unexpected workspace edits fail validation and
 never produce integration bundles. Review releases the cleaned planner capacity;
 CLI goal submission and synthesis execution remain pending.
 
+`PlannedRun` waits for review, or accepts automatically only under the goal's
+explicit `validated` mode, then dispatches the frozen graph through `RunPool`.
+`Planning.review` reads saved briefs, bindings, selections, checks, limits and
+limitations without discovery. Acceptance rechecks authority, base, artifact and
+selection evidence; composed briefs include instruction and handoff framing.
+Workers retain run-base source semantics and all ordinary launch checks.
+
 Cancellation or rejection before workers start ends the run. Restart preserves
 proposals and any accepted graph as interrupted and never dispatches them.
 

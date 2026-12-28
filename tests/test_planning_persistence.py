@@ -342,6 +342,66 @@ class PlanningPersistenceTests(unittest.TestCase):
         self.assertEqual(self.count("submitted_tasks"), 0)
         self.assertEqual(self.count("dispatch_reservations"), 0)
 
+    def test_review_reads_saved_graph_and_selection_without_discovery(self) -> None:
+        self.review()
+        with (
+            patch(
+                "ai_orchestrator.orchestration.plan_acceptance.select_graph",
+                side_effect=AssertionError,
+            ),
+            patch(
+                "ai_orchestrator.orchestration.plan_acceptance.inspect_repository",
+                side_effect=AssertionError,
+            ),
+        ):
+            review = self.planning.review(self.proposal_id)
+        self.assertEqual(review["digest"], self.digest)
+        self.assertEqual(review["revision"], 1)
+        self.assertEqual(review["envelope_digest"], self.planning.authority().fingerprint())
+        graph = review["graph"]
+        assert isinstance(graph, dict)
+        self.assertEqual(len(graph["tasks"]), 2)
+        self.assertEqual(self.count("submitted_tasks"), 0)
+
+    def test_saved_graph_cannot_change_before_dispatch(self) -> None:
+        self.review()
+        self.accept()
+        self.assertEqual(len(self.planning.accepted_graph().tasks), 2)
+        row = self.db.connection.execute("SELECT specification FROM run_submissions").fetchone()
+        graph = json.loads(row["specification"])
+        graph["tasks"][0]["brief"] = "Changed after acceptance"
+        with self.db.transaction():
+            self.db.connection.execute(
+                "UPDATE run_submissions SET specification=?", (json.dumps(graph),)
+            )
+        with self.assertRaises(StaleRecord):
+            self.planning.accepted_graph()
+
+    def test_composed_worker_brief_must_fit_before_materialization(self) -> None:
+        self.coordinator.cancel(at=datetime.now(UTC))
+        goal = replace(
+            self.goal, planning_limits=replace(self.goal.planning_limits, brief_bytes=1500)
+        )
+        run = admit_goal(goal, self.config, self.store, request_id=uuid4(), owner_id=self.owner_id)
+        planning = Planning(Coordinator(self.store, run.id, self.owner_id), self.config)
+        identity = uuid4()
+        planning.capture_proposal(identity, self.raw)
+        with self.assertRaises(SpecificationError):
+            planning.validate(identity)
+        self.assertEqual(self.count("submitted_tasks"), 0)
+
+    def test_missing_recorded_base_blocks_acceptance(self) -> None:
+        self.review()
+        with (
+            patch(
+                "ai_orchestrator.orchestration.plan_acceptance.inspect_repository",
+                side_effect=ValueError,
+            ),
+            self.assertRaises(ValueError),
+        ):
+            self.accept()
+        self.assertEqual(self.count("submitted_tasks"), 0)
+
     def test_cancel_during_acceptance_fences_materialization(self) -> None:
         self.review()
 

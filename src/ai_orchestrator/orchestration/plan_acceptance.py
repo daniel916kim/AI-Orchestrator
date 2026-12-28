@@ -13,6 +13,7 @@ from ai_orchestrator.config import AppConfig, ConfigurationError
 from ai_orchestrator.domain import validation as v
 from ai_orchestrator.domain.models import CompletionCriteria, Run, SessionRole, Task
 from ai_orchestrator.domain.planning import (
+    MAX_DOCUMENT_BYTES,
     AcceptanceMode,
     AuthorityEnvelope,
     GoalSpec,
@@ -27,18 +28,19 @@ from ai_orchestrator.storage.recovery import RecoveryRepository, require_live_re
 from ai_orchestrator.storage.repositories import StaleRecord, Store
 
 from .coordinator import Coordinator
-from .handoffs import verified_bytes
+from .handoffs import MAX_FILE_BYTES, handoff_brief, verified_bytes
 from .planning import load_proposal, normalize_authority, parse_goal, proposal_graph
 from .submission import (
     AdmittedSubmission,
     LimitOverrides,
     RunSpec,
     TaskSpec,
+    execution_brief,
     materialize_graph,
     persist_selections,
     select_graph,
 )
-from .workspaces import inspect_repository
+from .workspaces import bounded_git, inspect_repository
 
 
 def admit_goal(
@@ -386,6 +388,50 @@ class Planning:
             self.db.paths.root, row["artifact_path"], row["artifact_bytes"], row["artifact_digest"]
         )
 
+    def _worker_briefs(
+        self, graph: RunSpec, authority: AuthorityEnvelope, selections: dict[str, Selection]
+    ) -> None:
+        """Bound committed instructions, actual path framing and maximum handoff metadata."""
+        tree = bounded_git(
+            graph.repository, ("ls-tree", "-r", "-z", graph.base_revision), isolated_config=True
+        )
+        instructions: list[str] = []
+        for record in tree.split(b"\0"):
+            if not record:
+                continue
+            metadata, path = record.split(b"\t", 1)
+            if path.rsplit(b"/", 1)[-1] == b"AGENTS.md":
+                if metadata.split()[0] not in (b"100644", b"100755"):
+                    raise SpecificationError(
+                        "committed workspace instructions must be regular files"
+                    )
+                reference = os.fsdecode(path)
+                v.relative_path(reference, "workspace instruction")
+                instructions.append(reference)
+        workspace = self.db.paths.root / f"runs/{self.run_id}/attempts/{UUID(int=0)}/workspace"
+        for task in graph.tasks:
+            brief = execution_brief(
+                task.execution,
+                workspace,
+                graph.base_revision,
+                tuple(instructions),
+                container=selections[task.key].profile.container is not None,
+            )
+            provenance: list[dict[str, object]] = [
+                {
+                    "input_path": binding.input_path,
+                    "producer_task": binding.dependency,
+                    "producer_attempt": str(UUID(int=0)),
+                    "artifact": binding.artifact,
+                    "sha256": "0" * 64,
+                    "size": MAX_FILE_BYTES,
+                }
+                for binding in task.artifact_inputs
+            ]
+            brief += "\n\n" + handoff_brief(list(task.dependencies), provenance)
+            if len(brief.encode("utf-8")) > authority.specification.planning_limits.brief_bytes:
+                raise SpecificationError("composed worker brief exceeds authorized byte limit")
+
     def validate(
         self, proposal_id: UUID, *, role_reservation: tuple[UUID, UUID, UUID] | None = None
     ) -> None:
@@ -412,6 +458,7 @@ class Planning:
             proposal = load_proposal(self.db.paths.resolve(row["artifact_path"]), authority)
             graph = proposal_graph(proposal, authority)
             selections = select_graph(graph, self.config)
+            self._worker_briefs(graph, authority, selections)
             selected = {key: value.to_mapping() for key, value in selections.items()}
             validation: dict[str, object] = {"valid": True, "adequacy": "requires_user_judgment"}
         except (ValueError, OSError) as error:
@@ -433,6 +480,8 @@ class Planning:
             self._active()
             self._settled(role_reservation)
             self._artifact(row)
+            if self.authority() != authority:
+                raise StaleRecord("planning authority changed during validation")
             current = self.records.get(self.run_id)
             self.records.transition(
                 self.run_id, RunPhase.PLANNING, current["revision"], RunPhase.PROPOSAL_REVIEW
@@ -469,6 +518,61 @@ class Planning:
         return self._decide(
             proposal_id, revision, digest, operator=operator, accept=True, automatic=automatic
         )
+
+    def review(self, proposal_id: UUID) -> dict[str, object]:
+        """Read saved evidence without discovery, selection, migration or client execution."""
+        authority = self.authority()
+        row = self.records.proposal(self.run_id, proposal_id)
+        self._artifact(row)
+        result: dict[str, object] = {
+            "run_id": str(self.run_id),
+            "proposal_id": str(proposal_id),
+            "revision": row["revision"],
+            "digest": row["artifact_digest"],
+            "graph_digest": row["graph_digest"],
+            "phase": self.records.get(self.run_id)["phase"],
+            "decision": row["decision"],
+            "authority": authority.to_mapping(),
+            "envelope_digest": authority.fingerprint(),
+            "graph": None if row["graph"] is None else json.loads(row["graph"]),
+            "selections": None if row["selections"] is None else json.loads(row["selections"]),
+            "validation": None if row["validation"] is None else json.loads(row["validation"]),
+            "limitations": [
+                "Structural validation does not establish that the plan addresses the goal.",
+                "Workers start from the recorded base; dependencies transfer declared artifacts.",
+                "Runtime permission, version and composed-brief checks can still reject launch.",
+            ],
+        }
+        bounded_json(result, max_bytes=4 * MAX_DOCUMENT_BYTES)
+        return result
+
+    def accepted_graph(self) -> RunSpec:
+        """Load the frozen graph for the live owner, without reselecting profiles."""
+        self._active()
+        current = self.records.get(self.run_id)
+        if current["phase"] != RunPhase.WORKER_EXECUTION.value:
+            raise StaleRecord("worker execution requires an accepted graph")
+        proposal = self.records.proposal(self.run_id, UUID(current["accepted_proposal_id"]))
+        self._artifact(proposal)
+        row = self.db.connection.execute(
+            "SELECT specification,digest FROM run_submissions WHERE run_id=?", (str(self.run_id),)
+        ).fetchone()
+        if row is None or proposal["decision"] != "accepted":
+            raise StaleRecord("accepted graph evidence is missing")
+        graph = RunSpec.from_mapping(json.loads(row["specification"]), base_dir=Path("/"))
+        compiled = proposal_graph(
+            load_proposal(self.db.paths.resolve(proposal["artifact_path"]), self.authority()),
+            self.authority(),
+        )
+        if (
+            graph != compiled
+            or graph.fingerprint() != row["digest"]
+            or row["digest"] != current["accepted_graph_digest"]
+            or row["digest"] != proposal["graph_digest"]
+            or bounded_json(graph.to_mapping()).decode() != proposal["graph"]
+        ):
+            raise StaleRecord("accepted graph changed")
+        return graph
 
     def reject(self, proposal_id: UUID, revision: int, digest: str, *, operator: str) -> None:
         self._decide(proposal_id, revision, digest, operator=operator, accept=False)
@@ -546,11 +650,22 @@ class Planning:
         graph: RunSpec | None = None
         selections: dict[str, Selection] = {}
         if accept:
+            if row["validation"] is None or json.loads(row["validation"]).get("valid") is not True:
+                raise StaleRecord("acceptance requires successful independent validation")
             self._artifact(row)
+            snapshot = inspect_repository(
+                authority.specification.repository, authority.specification.base_revision
+            )
+            if (
+                snapshot.repository != authority.specification.repository
+                or snapshot.commit != authority.specification.base_revision
+            ):
+                raise StaleRecord("recorded planning base changed")
             graph = proposal_graph(
                 load_proposal(self.db.paths.resolve(row["artifact_path"]), authority), authority
             )
             selections = select_graph(graph, self.config)
+            self._worker_briefs(graph, authority, selections)
             if (
                 graph.fingerprint() != row["graph_digest"]
                 or bounded_json(graph.to_mapping()).decode() != row["graph"]
