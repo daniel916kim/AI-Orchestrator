@@ -78,13 +78,66 @@ from ai_orchestrator.orchestration.backend import (
 from ai_orchestrator.orchestration.inspection import InspectionRequest, Inspections
 from ai_orchestrator.orchestration.submission import TaskSpec
 from ai_orchestrator.orchestration.workspaces import write_private_json
-from ai_orchestrator.storage.database import Database
+from ai_orchestrator.storage.database import SCHEMA_VERSION, Database
 from ai_orchestrator.storage.repositories import EventRepository, Store
 from ai_orchestrator.transport.container import ContainerScope
 from ai_orchestrator.transport.pty import PtyConfig, PtyTransport
+from ai_orchestrator.transport.transcripts import Retention, manifest
 
 
 class BackendTests(IsolatedAsyncioTestCase):
+    async def test_cancel_after_version_probe_prevents_boundary_preparation(self) -> None:
+        entered, release = threading.Event(), threading.Event()
+
+        class Boundary(ContainerScope):
+            exit_code = None
+
+            def __init__(self) -> None:
+                self.prepared = False
+
+            def verify_version(self, expected: str, workspace: Path) -> None:
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("probe barrier expired")
+
+            def prepare(self, invocation: Invocation) -> Invocation:
+                self.prepared = True
+                return invocation
+
+            def close(self) -> bool:
+                return True
+
+        scope = Boundary()
+        profile = replace(
+            self.profile,
+            id=uuid4(),
+            container=ContainerSettings(
+                "sha256:" + "a" * 64, Path("/engine.sock"), str(self.profile.executable)
+            ),
+        )
+        backend = PtyExecutionBackend(
+            self.store,
+            options=self.options,
+            adapter_factory=lambda request: BackendFakeAdapter("complete"),
+            boundary_factory=lambda request, store: scope,
+        )
+        self.addAsyncCleanup(backend.aclose)
+        handle = await backend.start(self.request(profile=profile))
+        cancellation: asyncio.Task[None] | None = None
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+            cancellation = asyncio.create_task(handle.cancel("probe cancellation"))
+            while not handle._cancel.is_set():
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+        assert cancellation is not None
+        await asyncio.wait_for(cancellation, 5)
+        result = await self.result(handle)
+        self.assertFalse(scope.prepared)
+        self.assertEqual(result.submission, SubmissionState.NOT_SUBMITTED)
+        self.assertTrue(handle.cleanup_confirmed)
+
     async def test_staged_completion_ack_requires_committed_intent(self) -> None:
         from fixtures.backend_adapter import StagedManualFixture
 
@@ -417,10 +470,30 @@ class BackendTests(IsolatedAsyncioTestCase):
         output = [event.payload for event in replay if isinstance(event.payload, OutputRecorded)]
         self.assertTrue(any(item.truncated for item in output))
         self.assertLess(len(output), 10)
-        self.assertEqual((self.db.paths.root / output[-1].path).stat().st_size, 128)
+        self.assertLessEqual(
+            manifest((self.db.paths.root / output[-1].path).parent)["retained_bytes"], 128
+        )
         self.assertGreater(self.adapters[0].received_bytes, 256 * 1024)
         with Database(self.db.state_dir) as reopened:
             self.assertEqual(Store(reopened).attempts.get(handle.owner.attempt_id).result, result)
+
+    async def test_capture_failure_fails_closed_and_preserves_owned_cleanup(self) -> None:
+        def failed(writer: Retention, raw: bytes, display: str) -> None:
+            writer.total += len(raw)
+            writer.failure = True
+
+        with patch.object(Retention, "append", failed):
+            handle = await self.backend("persistent").start(self.request(cap=128))
+            result = await self.result(handle)
+        self.assertIsNotNone(result.failure)
+        assert result.failure is not None
+        self.assertEqual(result.failure.code, "transcript_capture_failed")
+        self.assertTrue(handle.cleanup_confirmed)
+        self.assertEqual(
+            self.store.attempts.get(handle.owner.attempt_id).state, AttemptState.INTERRUPTED
+        )
+        events = self.store.events.list(handle.owner.run_id)
+        self.assertTrue(any(isinstance(e.payload, CleanupObserved) for e in events))
 
     async def test_one_thread_owns_adapter_transport_and_closure(self) -> None:
         transports: list[PtyTransport] = []
@@ -1529,7 +1602,10 @@ class BackendTests(IsolatedAsyncioTestCase):
         request = self.request()
         self.db.connection.executescript(
             "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
-            "DELETE FROM schema_migrations WHERE version=9; PRAGMA user_version=8;"
+            "DROP TABLE recovery_events; DROP TABLE recovery_records; "
+            "DROP TABLE supervisor_instances; DROP TABLE startup_retries; "
+            "DROP TABLE data_cleanup; "
+            "DELETE FROM schema_migrations WHERE version>=9; PRAGMA user_version=8;"
         )
         with Database(self.db.state_dir, read_only=True) as old:
             self.assertEqual(
@@ -1558,7 +1634,9 @@ class BackendTests(IsolatedAsyncioTestCase):
                 Store(upgraded).attempts.get(request.attempt.owner.attempt_id), request.attempt
             )
             self.assertEqual(upgraded.connection.execute("PRAGMA foreign_key_check").fetchall(), [])
-            self.assertEqual(upgraded.connection.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(
+                upgraded.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
+            )
 
     async def test_manual_confirmation_cannot_override_client_permission_failure(self) -> None:
         class Denied(ManualFixtureAdapter):

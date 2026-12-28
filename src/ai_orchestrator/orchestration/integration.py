@@ -25,7 +25,9 @@ class Integration:
         self.store = coordinator.store
         self.db = self.store.db
         self.cancel = cancel
-        self.deadline = time.monotonic() + 300
+        self.deadline = time.monotonic() + min(
+            300, self.store.runs.get(coordinator.run_id).limits.active_seconds_per_task
+        )
         self.clean = True
 
     def _active(self) -> None:
@@ -44,6 +46,7 @@ class Integration:
                 limit=limit,
                 timeout=min(30, self.deadline - time.monotonic()),
                 isolated_config=True,
+                cancel=self.cancel,
                 config=(
                     "-c",
                     "user.name=AI Orchestrator",

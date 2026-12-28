@@ -95,7 +95,48 @@ def _parser() -> argparse.ArgumentParser:
     attachment.add_argument("--evidence-cursor", type=_cursor, help="Inspected session event ID")
     cancel = commands.add_parser("cancel", help="Request cancellation; cleanup is separate")
     cancel.add_argument("run_id", type=_uuid)
-    for command in (start, listing, inspect, attachment, cancel):
+    export = commands.add_parser(
+        "export", help="Export private offline evidence to a new directory"
+    )
+    export.add_argument("run_id", type=_uuid)
+    export.add_argument("destination", type=Path)
+    export.add_argument(
+        "--include-transcripts",
+        action="store_true",
+        help="Include output that may contain secrets; content is not redacted",
+    )
+    exported = commands.add_parser("inspect-export", help="Verify and inspect a portable export")
+    exported.add_argument("destination", type=Path)
+    for command in (start, listing, inspect, attachment, cancel, export, exported):
+        _selection(command)
+    recovery = groups.add_parser("recovery", help="Inspect lost work and reconcile exact records")
+    _selection(recovery)
+    recovery_commands = recovery.add_subparsers(dest="command", required=True)
+    recovery_inspect = recovery_commands.add_parser(
+        "inspect", help="Read recovery history, including offline"
+    )
+    recovery_inspect.add_argument("--run", dest="run_id", type=_uuid)
+    recovery_inspect.add_argument("--after", type=_uuid)
+    reconcile = recovery_commands.add_parser(
+        "reconcile", help="Resolve one record using verified evidence"
+    )
+    reconcile.add_argument("recovery_id", type=_uuid)
+    reconcile.add_argument("--expected-revision", type=_cursor, required=True)
+    for command in (recovery_inspect, reconcile):
+        _selection(command)
+    cleanup = groups.add_parser("cleanup", help="Preview or delete exact owned resources offline")
+    _selection(cleanup)
+    cleanup_commands = cleanup.add_subparsers(dest="command", required=True)
+    for name in ("preview", "execute"):
+        command = cleanup_commands.add_parser(name)
+        command.add_argument("run_id", type=_uuid)
+        if name == "execute":
+            command.add_argument(
+                "--resource",
+                action="append",
+                required=True,
+                help="Exact resource ID from preview; repeat for each selection",
+            )
         _selection(command)
     service = groups.add_parser("supervisor", help="Manage the detached service")
     _selection(service)
@@ -148,6 +189,13 @@ def _offline(config: AppConfig, args: argparse.Namespace) -> object:
     try:
         with Database(config.state_dir, read_only=True) as database:
             store = Store(database)
+            if args.group == "recovery":
+                from ai_orchestrator.storage.recovery import RecoveryRepository
+
+                return RecoveryRepository(database).inspect(
+                    run_id=str(args.run_id) if args.run_id else None,
+                    after=str(args.after) if args.after else "",
+                )
             if args.command == "inspect":
                 return inspect_run(store, args.run_id)
             cursor = str(args.after) if args.after else ""
@@ -160,6 +208,65 @@ def _offline(config: AppConfig, args: argparse.Namespace) -> object:
 
 async def _execute(args: argparse.Namespace, config: AppConfig, config_path: Path | None) -> int:
     params: dict[str, object]
+    result: object
+    if args.group == "cleanup" or (
+        args.group == "run" and args.command in {"export", "inspect-export"}
+    ):
+        from ai_orchestrator.orchestration.maintenance import (
+            MaintenanceError,
+            cleanup_execute,
+            cleanup_preview,
+            export_run,
+            inspect_export,
+        )
+
+        try:
+            if args.group == "cleanup":
+                result = (
+                    cleanup_preview(config.state_dir, args.run_id)
+                    if args.command == "preview"
+                    else cleanup_execute(config.state_dir, args.run_id, args.resource)
+                )
+            elif args.command == "inspect-export":
+                result = inspect_export(args.destination)
+            else:
+                result = export_run(
+                    config.state_dir,
+                    args.run_id,
+                    args.destination,
+                    transcripts=args.include_transcripts,
+                )
+        except MaintenanceError as error:
+            print(f"Refused: {error}.", file=sys.stderr)
+            return 4
+        print(json.dumps(result, indent=2, ensure_ascii=True))
+        return 0
+    if args.group == "recovery":
+        if args.command == "inspect":
+            params = {
+                "run_id": str(args.run_id) if args.run_id else None,
+                "after": str(args.after) if args.after else "",
+            }
+        else:
+            params = {
+                "recovery_id": str(args.recovery_id),
+                "expected_revision": args.expected_revision,
+            }
+        try:
+            client = await _existing(config, config_path)
+        except (FileNotFoundError, ConnectionRefusedError):
+            if args.command != "inspect":
+                raise Rejected("reconciliation_required") from None
+            result = _offline(config, args)
+        else:
+            try:
+                result = _result(
+                    await client.request("recovery_" + args.command, params, version=3)
+                )
+            finally:
+                await client.close()
+        print(json.dumps(result, indent=2, ensure_ascii=True))
+        return 0
     if args.group == "run" and args.command in {"list", "inspect"}:
         try:
             client = await _existing(config, config_path)

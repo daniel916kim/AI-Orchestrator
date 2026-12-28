@@ -15,7 +15,13 @@ from fixtures.supervisor_service import ServiceAdapter
 
 from ai_orchestrator.adapters.base import ClientAdapter
 from ai_orchestrator.config import AppConfig
-from ai_orchestrator.domain.events import CleanupObserved, EventScope, EventSource, Observation
+from ai_orchestrator.domain.events import (
+    CleanupObserved,
+    EventScope,
+    EventSource,
+    ExecutionTimingObserved,
+    Observation,
+)
 from ai_orchestrator.domain.models import Capabilities, Support
 from ai_orchestrator.execution import ExecutionRequest, UserInput
 from ai_orchestrator.orchestration.backend import (
@@ -32,6 +38,211 @@ from ai_orchestrator.storage.repositories import Store
 
 
 class PoolTests(IsolatedAsyncioTestCase):
+    async def test_stopping_service_accepts_status_and_subscription_connections(self) -> None:
+        import tempfile
+
+        from ai_orchestrator.orchestration.ipc import receive, send
+
+        await self.start(self.mapping(capacity=1))
+        await self.waiting(1)
+        pool = self.service.pool
+        assert pool is not None
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            path = str(Path(temporary) / "observe.sock")
+            try:
+                server = await asyncio.start_unix_server(self.service.connection, path=path)
+            except PermissionError:
+                self.skipTest("outer sandbox denies Unix socket binding")
+            self.service.stopping.set()
+            reader, writer = await asyncio.open_unix_connection(path)
+            try:
+                for _ in range(2):
+                    identity = str(uuid4())
+                    await send(
+                        writer, {"version": 3, "id": identity, "method": "status", "params": {}}
+                    )
+                    response = await asyncio.wait_for(receive(reader), 1)
+                    self.assertEqual(response["id"], identity)
+                    self.assertNotIn("error", response)
+                await send(
+                    writer,
+                    {
+                        "version": 3,
+                        "id": str(uuid4()),
+                        "method": "subscribe",
+                        "params": {"run_id": str(pool.coordinator.run_id), "after": 0},
+                    },
+                )
+                acknowledgement = await asyncio.wait_for(receive(reader), 1)
+                result = acknowledgement["result"]
+                assert isinstance(result, dict)
+                self.assertIn("subscribed", result)
+                event = await asyncio.wait_for(receive(reader), 1)
+                result = event["result"]
+                assert isinstance(result, dict)
+                self.assertIn("event", result)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+                server.close()
+                await server.wait_closed()
+                connections = tuple(self.service.connections)
+                for connection in connections:
+                    connection.cancel()
+                await asyncio.gather(*connections, return_exceptions=True)
+
+    async def test_uncertain_validation_cleanup_retains_session_reservation(self) -> None:
+        from test_validation import StubChecks
+
+        self.service.validator.runner = StubChecks(cleanup=False)
+        mapping = self.mapping(capacity=1)
+        mapping["tasks"][0]["checks"] = [{"name": "uncertain", "argv": ["tool"]}]
+        await self.start(mapping)
+        await self.waiting(1)
+        pool = self.service.pool
+        assert pool is not None
+        first = pool.coordinator._tasks()[0].task.id
+        await self.answer(first)
+        self.expected_hold = True
+        assert self.service.job is not None
+        await asyncio.wait_for(asyncio.shield(self.service.job), 10)
+        capacity = pool.coordinator.inspect()[2]
+        self.assertTrue(capacity.cleanup_hold)
+        self.assertEqual(capacity.occupied_sessions, 1)
+        self.assertEqual(len(pool.handles), 1)
+
+    async def test_shutdown_during_legacy_preparation_records_cleanup_without_launch(self) -> None:
+        import threading
+
+        entered, release = threading.Event(), threading.Event()
+        original = self.service._prepare
+
+        def blocked(*args: Any) -> Any:
+            prepared = original(*args)
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("legacy preparation barrier expired")
+            return prepared
+
+        with patch.object(self.service, "_prepare", side_effect=blocked):
+            submission = asyncio.create_task(
+                self.service._start(str(uuid4()), {"spec": self.spec.to_mapping()})
+            )
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                self.service.stopping.set()
+            finally:
+                release.set()
+            response = await submission
+        self.assertEqual(response["error"], "submission_rejected")
+        assert self.service.job is not None
+        await self.service.job
+        self.assertIsNone(self.service.handle)
+        run = self.db.connection.execute("SELECT id,state FROM runs").fetchone()
+        self.assertEqual(run["state"], "cancelled")
+        from ai_orchestrator.orchestration.reconciliation import Reconciliation
+
+        replacement = Reconciliation(self.store, str(uuid4()))
+        replacement.startup()
+        self.assertFalse(replacement.records.has_holds())
+
+    async def test_validation_retains_session_slot_until_check_cleanup(self) -> None:
+        import threading
+
+        from test_validation import StubChecks
+
+        entered, release = threading.Event(), threading.Event()
+
+        class BlockedChecks(StubChecks):
+            def run(self, *args: Any, **kwargs: Any) -> Any:
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("check barrier expired")
+                return super().run(*args, **kwargs)
+
+        self.service.validator.runner = BlockedChecks()
+        mapping = self.mapping(capacity=1)
+        mapping["tasks"][0]["checks"] = [{"name": "bounded", "argv": ["tool"]}]
+        await self.start(mapping)
+        await self.waiting(1)
+        pool = self.service.pool
+        assert pool is not None
+        first = pool.coordinator._tasks()[0].task.id
+        try:
+            await self.answer(first)
+            self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+            capacity = pool.coordinator.inspect()[2]
+            self.assertEqual(capacity.occupied_sessions, 1)
+            self.assertEqual(capacity.occupied_validations, 1)
+            self.assertEqual(capacity.dispatch_slots, 0)
+            self.assertEqual(pool.coordinator.reserve_ready(at=datetime.now(UTC)), ())
+            self.assertEqual(len(pool.handles), 1)
+        finally:
+            release.set()
+        await self.until(lambda: len(pool.handles) == 2)
+        await self.waiting(1)
+        self.assertEqual(self.store.tasks.get(first).state.value, "succeeded")
+
+    async def test_shutdown_fences_admission_returning_late(self) -> None:
+        import threading
+
+        entered, release = threading.Event(), threading.Event()
+        original = self.service._admit
+
+        def blocked(*args: Any) -> UUID:
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("admission barrier expired")
+            return original(*args)
+
+        with patch.object(self.service, "_admit", side_effect=blocked):
+            admission = asyncio.create_task(self.start())
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                self.service.stopping.set()
+            finally:
+                release.set()
+            await admission
+        pool = self.service.pool
+        assert pool is not None and pool.cancellation is not None
+        await asyncio.wait_for(asyncio.shield(pool.cancellation), 5)
+        self.assertFalse(pool.handles)
+        self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "cancelled")
+
+    async def test_shutdown_deadline_keeps_cleanup_alive_and_status_available(self) -> None:
+        await self.start()
+        await self.waiting(2)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def blocked() -> None:
+            entered.set()
+            await release.wait()
+
+        with (
+            patch.object(self.service, "_shutdown_owned", side_effect=blocked),
+            patch("ai_orchestrator.orchestration.supervisor.SHUTDOWN_SECONDS", 0.01),
+        ):
+            self.service.stopping.set()
+            try:
+                with self.assertRaises(TimeoutError):
+                    await self.service._bounded_shutdown()
+                self.assertTrue(entered.is_set())
+                self.assertTrue(self.service.reconciliation_required)
+                assert self.service.shutdown_job is not None
+                self.assertFalse(self.service.shutdown_job.done())
+                status = await self.service._dispatch(str(uuid4()), "status", {}, uuid4(), set())
+                self.assertNotIn("error", status)
+                self.assertTrue(
+                    self.db.connection.execute(
+                        "SELECT 1 FROM events WHERE kind='diagnostic' AND "
+                        "json_extract(payload,'$.code')='shutdown_cleanup_unresolved'"
+                    ).fetchone()
+                )
+            finally:
+                release.set()
+                assert self.service.shutdown_job is not None
+                await self.service.shutdown_job
+
     async def test_cancel_during_backend_start_catches_handle_after_cancel_sweep(self) -> None:
         started = asyncio.Event()
         release = asyncio.Event()
@@ -74,6 +285,142 @@ class PoolTests(IsolatedAsyncioTestCase):
         self.assertTrue(all(h.cleanup_confirmed for h in owned))
         self.assertEqual(pool.coordinator.inspect()[2].occupied_sessions, 0)
         self.assertEqual(self.store.runs.get(pool.coordinator.run_id).state.value, "cancelled")
+
+    async def test_pre_submission_transient_retries_once_with_new_identities(self) -> None:
+        import errno
+
+        from ai_orchestrator.storage.history import inspect_run
+        from ai_orchestrator.transport.pty import PtyTransport
+
+        calls = 0
+
+        def transport(*args: Any, **kwargs: Any) -> PtyTransport:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise OSError(errno.EAGAIN, "fixture transient allocation")
+            return PtyTransport(*args, **kwargs)
+
+        mapping = self.mapping(capacity=1)
+        mapping["tasks"] = mapping["tasks"][:1]
+        with patch("ai_orchestrator.orchestration.backend.PtyTransport", side_effect=transport):
+            await self.start(mapping)
+            await self.waiting(1)
+            pool = self.service.pool
+            assert pool is not None
+            self.assertEqual(calls, 2)
+            self.assertEqual(len(pool.handles), 2)
+            first, second = list(pool.handles.values())
+            self.assertNotEqual(first.owner.attempt_id, second.owner.attempt_id)
+            self.assertNotEqual(first.session_id, second.session_id)
+            self.assertNotEqual(first.request.workspace.id, second.request.workspace.id)
+            self.assertEqual(
+                first.request.workspace.base_commit, second.request.workspace.base_commit
+            )
+            self.assertEqual(first.request.profile, second.request.profile)
+            failure = self.store.attempts.get(first.owner.attempt_id)
+            self.assertEqual(failure.submission.value, "not_submitted")
+            self.assertEqual(failure.state.value, "failed")
+            ledger = self.db.connection.execute("SELECT * FROM startup_retries").fetchone()
+            self.assertEqual(ledger["state"], "consumed")
+            self.assertGreater(ledger["active_seconds"], 0)
+            retries = inspect_run(self.store, pool.coordinator.run_id)["startup_retries"]
+            assert isinstance(retries, list)
+            self.assertEqual(len(retries), 1)
+            await self.answer(second.owner.task_id)
+            assert self.service.job is not None
+            await asyncio.wait_for(asyncio.shield(self.service.job), 15)
+            self.assertEqual(self.store.tasks.get(second.owner.task_id).state.value, "succeeded")
+            history = self.store.events.list(
+                pool.coordinator.run_id, attempt_id=second.owner.attempt_id
+            )
+            timing = [e.payload for e in history if isinstance(e.payload, ExecutionTimingObserved)]
+            self.assertGreaterEqual(timing[0].active_seconds, ledger["active_seconds"])
+
+    async def test_second_pre_submission_failure_exhausts_retry(self) -> None:
+        import errno
+
+        mapping = self.mapping(capacity=1)
+        mapping["tasks"] = mapping["tasks"][:1]
+        with patch(
+            "ai_orchestrator.orchestration.backend.PtyTransport",
+            side_effect=OSError(errno.EAGAIN, "fixture transient"),
+        ) as transport:
+            await self.start(mapping)
+            assert self.service.job is not None
+            await asyncio.wait_for(asyncio.shield(self.service.job), 15)
+            self.assertEqual(transport.call_count, 2)
+        pool = self.service.pool
+        assert pool is not None
+        self.assertEqual(pool.coordinator._tasks()[0].task.state.value, "failed")
+        self.assertEqual(
+            self.db.connection.execute("SELECT count(*) FROM attempts").fetchone()[0], 2
+        )
+        self.assertEqual(pool.coordinator.inspect()[2].occupied_sessions, 0)
+
+    async def test_failure_after_submission_intent_never_retries(self) -> None:
+        import errno
+
+        from ai_orchestrator.transport.pty import PtyTransport
+
+        mapping = self.mapping(capacity=1)
+        mapping["tasks"] = mapping["tasks"][:1]
+        with patch.object(
+            PtyTransport, "__enter__", side_effect=OSError(errno.EAGAIN, "after intent")
+        ):
+            await self.start(mapping)
+            assert self.service.job is not None
+            await asyncio.wait_for(asyncio.shield(self.service.job), 15)
+        self.assertEqual(
+            self.db.connection.execute("SELECT count(*) FROM startup_retries").fetchone()[0], 0
+        )
+        self.assertEqual(
+            self.db.connection.execute("SELECT count(*) FROM attempts").fetchone()[0], 1
+        )
+        pool = self.service.pool
+        assert pool is not None
+        handle = next(iter(pool.handles.values()))
+        self.assertEqual(
+            self.store.attempts.get(handle.owner.attempt_id).submission.value, "unknown"
+        )
+
+    async def test_cancel_during_retry_backoff_never_consumes_authorization(self) -> None:
+        import errno
+
+        from ai_orchestrator.orchestration.retry import StartupRetries
+
+        original = StartupRetries.authorize
+        seen = asyncio.Event()
+
+        def authorize(retries: StartupRetries, *args: Any, **kwargs: Any) -> bool:
+            result = original(retries, *args, **kwargs)
+            if result:
+                seen.set()
+            return result
+
+        mapping = self.mapping(capacity=1)
+        mapping["tasks"] = mapping["tasks"][:1]
+        with (
+            patch(
+                "ai_orchestrator.orchestration.backend.PtyTransport",
+                side_effect=OSError(errno.EAGAIN, "fixture transient"),
+            ),
+            patch.object(StartupRetries, "authorize", authorize),
+        ):
+            await self.start(mapping)
+            await asyncio.wait_for(seen.wait(), 5)
+            pool = self.service.pool
+            assert pool is not None
+            pool.request_cancel()
+            assert pool.cancellation is not None
+            await asyncio.wait_for(asyncio.shield(pool.cancellation), 10)
+        self.assertEqual(
+            self.db.connection.execute("SELECT count(*) FROM attempts").fetchone()[0], 1
+        )
+        self.assertEqual(
+            self.db.connection.execute("SELECT state FROM startup_retries").fetchone()[0],
+            "authorized",
+        )
 
     root: Path
     repo: Path
@@ -358,6 +705,7 @@ class PoolTests(IsolatedAsyncioTestCase):
         await self.waiting(2)
         await self.answer(first)
         await self.until(lambda: self.store.tasks.get(first).state.value == "succeeded")
+        await self.until(lambda: pool.coordinator.inspect()[2].occupied_sessions == 1)
         first_handle = next(h for h in pool.handles.values() if h.owner.task_id == first)
         self.store.events.append(
             Observation(
@@ -1040,8 +1388,8 @@ class PoolTests(IsolatedAsyncioTestCase):
         )
         pool = self.service.pool
         assert pool is not None
-        self.assertEqual(pool.coordinator.inspect()[2].occupied_sessions, 1)
         await self.until(lambda: pool.coordinator.inspect()[1].phase == "pending_inspection")
+        self.assertEqual(pool.coordinator.inspect()[2].occupied_sessions, 1)
         self.assertEqual(pool.coordinator.inspect()[1].phase, "pending_inspection")
         self.assertEqual(len(pool.handles), 2)
         self.assertEqual(

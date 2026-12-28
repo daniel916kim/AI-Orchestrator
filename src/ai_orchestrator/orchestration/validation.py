@@ -43,7 +43,7 @@ from ai_orchestrator.storage.paths import require_private
 from ai_orchestrator.storage.repositories import Store
 
 from .artifacts import FileEvidence, verify_file
-from .checks import CheckExecution, CheckRunner, MacReadOnlyChecks
+from .checks import CheckExecution, CheckRunner, native_checks
 from .review import capture_changes
 from .submission import TaskSpec
 from .workspaces import write_private_json
@@ -126,6 +126,10 @@ class ResultValidator:
         self.runner = runner
 
     async def validate(self, owner: AttemptRef) -> ValidationReport:
+        from ai_orchestrator.storage.recovery import RecoveryRepository
+
+        if RecoveryRepository(self.store.db).has_holds():
+            raise ValidationError("durable recovery holds block project checks")
         if self.store.db.connection.in_transaction:
             raise ValidationError("validation cannot run inside an outer transaction")
         cancel = threading.Event()
@@ -255,7 +259,11 @@ class ResultValidator:
                     "Completion, process, timing, or cleanup evidence is insufficient.",
                 )
             started = time.monotonic()
-            deadline = started + max(0, run.limits.active_seconds_per_task - (prior_seconds or 0))
+            deadline = started + (
+                max(0, run.limits.active_seconds_per_task - prior_seconds)
+                if prior_seconds is not None
+                else 0
+            )
             specification: TaskSpec | None = None
             try:
                 metadata = root.parent / "metadata"
@@ -273,8 +281,10 @@ class ResultValidator:
                 specification = loaded
                 if graph is not None:
                     effective = loaded.limits.apply(run.limits)
-                    deadline = started + max(
-                        0, effective.active_seconds_per_task - (prior_seconds or 0)
+                    deadline = started + (
+                        max(0, effective.active_seconds_per_task - prior_seconds)
+                        if prior_seconds is not None
+                        else 0
                     )
             except (OSError, ValueError):
                 eligible = False
@@ -339,7 +349,7 @@ class ResultValidator:
             check_rows: list[dict[str, object]] = []
             outcomes: list[CheckResult] = []
             cleanup_uncertain = False
-            runner = self.runner or MacReadOnlyChecks(output_cap=self.options.check_output_bytes)
+            runner = self.runner or native_checks(output_cap=self.options.check_output_bytes)
             specs = {check.name: check for check in specification.checks} if specification else {}
             for index, name in enumerate(task.criteria.check_names):
                 check = specs.get(name)
@@ -615,12 +625,13 @@ class ResultValidator:
                     )
                 if cleanup_uncertain:
                     _engine(store, owner, CleanupObserved(False, False, False), session.id)
-                _engine(
-                    store,
-                    owner,
-                    ExecutionTimingObserved(
-                        (prior_seconds or 0) + time.monotonic() - started, stopped=True
-                    ),
-                )
+                if prior_seconds is not None:
+                    _engine(
+                        store,
+                        owner,
+                        ExecutionTimingObserved(
+                            prior_seconds + time.monotonic() - started, stopped=True
+                        ),
+                    )
                 _engine(store, owner, ValidationFinished(validation_id, report_reference, accepted))
             return ValidationReport(validation_id, report_path, accepted, result)

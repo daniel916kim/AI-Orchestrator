@@ -17,6 +17,7 @@ from .storage.database import Database
 from .storage.history import client_identity, inspect_run
 from .storage.repositories import Store
 from .transport.pty import safe_display
+from .transport.transcripts import spans
 
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
 
@@ -54,32 +55,15 @@ def present(event: Event, store: Store) -> None:
         path = store.db.paths.resolve(expected)
         if path != store.db.paths.root / expected:
             raise ProtocolError("transcript symlink rejected")
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        try:
-            info = os.fstat(descriptor)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid()
-                or info.st_mode & 0o077
-                or payload.offset + payload.length > info.st_size
-            ):
-                raise ProtocolError("unsafe or incomplete transcript")
-            os.lseek(descriptor, payload.offset, os.SEEK_SET)
-            remaining = payload.length
-            # Decode each committed output span independently: no raw terminal controls survive.
-
-            decoder = codecs.getincrementaldecoder("utf-8")("replace")
-            while remaining:
-                chunk = os.read(descriptor, min(65536, remaining))
-                if not chunk:
-                    raise ProtocolError("transcript ended before committed output")
-                remaining -= len(chunk)
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        for chunk in spans(path.parent, payload.offset, payload.length):
+            if chunk is None:
+                print(safe_display(decoder.decode(b"", final=True)), end="")
+                print("\n[transcript gap: bytes unavailable]", flush=True)
+                decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            else:
                 print(safe_display(decoder.decode(chunk)), end="", flush=True)
-            # A committed span can end mid-line. Keep event metadata on its own
-            # line even when the client's next bytes have not arrived yet.
-            print(safe_display(decoder.decode(b"", final=True)), flush=True)
-        finally:
-            os.close(descriptor)
+        print(safe_display(decoder.decode(b"", final=True)), flush=True)
 
     # JSON escapes event-supplied controls, including ESC, CR, and Unicode format controls.
     print(json.dumps(event.to_dict(), ensure_ascii=True), flush=True)
@@ -306,7 +290,17 @@ def pending_requests(store: Store, run_id: UUID, task_id: UUID | None) -> list[U
             )
             if task_id is None or row["task_id"] == str(task_id)
         )
-    return result
+    from ai_orchestrator.storage.recovery import require_live_request
+    from ai_orchestrator.storage.repositories import StaleRecord
+
+    actionable = []
+    for identity in result:
+        try:
+            require_live_request(store.db, "coordinator_requests", str(identity))
+        except StaleRecord:
+            continue
+        actionable.append(identity)
+    return actionable
 
 
 async def attach(

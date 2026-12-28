@@ -4,6 +4,9 @@ import json
 from dataclasses import asdict
 from uuid import UUID
 
+from ai_orchestrator.transport.transcripts import retention_snapshot
+
+from .accounting import elapsed_checkpoint, usage_summary
 from .codec import encode
 from .repositories import Store
 
@@ -47,6 +50,11 @@ def interventions(store: Store, run_id: UUID) -> dict[str, int]:
         ("inspection_requests", "status='pending'"),
         ("coordinator_requests", "resolved=0"),
     ):
+        if "recovery_records" in tables:
+            condition += (
+                " AND NOT EXISTS (SELECT 1 FROM recovery_records rr "
+                f"WHERE rr.resource_kind='{table}' AND rr.resource_id={table}.id)"
+            )
         counts[table] = (
             store.db.connection.execute(
                 f"SELECT count(*) FROM {table} WHERE run_id=? AND {condition}", (str(run_id),)
@@ -120,14 +128,26 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
     try:
         run = store.runs.get(run_id)
         result: dict[str, object] = {"run": json.loads(encode(run))}
+        from ai_orchestrator.orchestration.maintenance import deletion_history
+
+        result["content_deletions"] = deletion_history(store, run_id)
         for table in ("tasks", "attempts", "sessions", "artifacts", "input_requests"):
             result[table] = [
                 json.loads(row[0])
                 for row in connection.execute(
-                    f"SELECT payload FROM {table} WHERE run_id=? ORDER BY id LIMIT 64",
+                    f"SELECT payload FROM {table} WHERE run_id=? ORDER BY id "
+                    f"LIMIT {128 if table in ('attempts', 'sessions') else 64}",
                     (str(run_id),),
                 )
             ]
+        deletions = result["content_deletions"]
+        assert isinstance(deletions, list)
+        deleted = {row["resource_id"] for row in deletions}
+        artifacts = result["artifacts"]
+        assert isinstance(artifacts, list)
+        for artifact in artifacts:
+            if "artifact:" + artifact["record"]["id"] in deleted:
+                artifact.update(content_available=False, missing_reason="explicit_cleanup")
         result["profiles"] = [
             json.loads(encode(store.profiles.get(UUID(row[0]))))
             for row in connection.execute(
@@ -138,6 +158,44 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
             row[0]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
+        result["transcript_retention"] = [
+            {
+                "session_id": row[0],
+                **retention_snapshot(store.db.paths.root / "transcripts" / row[0]),
+            }
+            for row in connection.execute(
+                "SELECT id FROM sessions WHERE run_id=? ORDER BY id LIMIT 128", (str(run_id),)
+            )
+        ]
+        result["usage_summary"] = usage_summary(store, run_id)
+        result["active_time"] = [
+            {
+                "attempt_id": row[0],
+                **elapsed_checkpoint(
+                    store,
+                    row[0],
+                    owner_lost="recovery_records" in tables
+                    and bool(
+                        connection.execute(
+                            "SELECT 1 FROM recovery_records WHERE attempt_id=? LIMIT 1", (row[0],)
+                        ).fetchone()
+                    ),
+                ),
+            }
+            for row in connection.execute(
+                "SELECT id FROM attempts WHERE run_id=? ORDER BY id LIMIT 128", (str(run_id),)
+            ).fetchall()
+        ]
+        if "recovery_records" in tables:
+            from .recovery import RecoveryRepository
+
+            result["recovery"] = RecoveryRepository(store.db).inspect(run_id=str(run_id))
+            requests = result["input_requests"]
+            assert isinstance(requests, list)
+            for request in requests:
+                request.update(
+                    _request_availability(store, "input_requests", request["record"]["id"])
+                )
         result["pending_interventions"] = interventions(store, run_id)
         result["clients"] = [
             {
@@ -157,7 +215,7 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
             result["inspection_requests"] = [
                 dict(row)
                 for row in connection.execute(
-                    "SELECT * FROM inspection_requests WHERE run_id=? ORDER BY rowid LIMIT 64",
+                    "SELECT * FROM inspection_requests WHERE run_id=? ORDER BY rowid LIMIT 128",
                     (str(run_id),),
                 )
             ]
@@ -293,10 +351,20 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
             result["reservations"] = [
                 dict(row)
                 for row in connection.execute(
-                    "SELECT * FROM dispatch_reservations WHERE run_id=? ORDER BY rowid LIMIT 64",
+                    "SELECT * FROM dispatch_reservations WHERE run_id=? ORDER BY rowid LIMIT 128",
                     (str(run_id),),
                 )
             ]
+        result["startup_retries"] = (
+            [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM startup_retries WHERE run_id=? LIMIT 64", (str(run_id),)
+                )
+            ]
+            if "startup_retries" in tables
+            else []
+        )
         result["cleanup"] = [
             store.events.list(run_id, after_id=row[0] - 1, limit=1)[0].to_dict()
             for row in connection.execute(
@@ -354,7 +422,7 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
                 result[table] = [
                     dict(row)
                     for row in connection.execute(
-                        f"SELECT * FROM {table} WHERE run_id=? ORDER BY rowid LIMIT 64",
+                        f"SELECT * FROM {table} WHERE run_id=? ORDER BY rowid LIMIT 128",
                         (str(run_id),),
                     )
                 ]
@@ -368,7 +436,7 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
                 result[table] = [
                     dict(row)
                     for row in connection.execute(
-                        f"SELECT * FROM {table} WHERE run_id=? ORDER BY rowid LIMIT 64",
+                        f"SELECT * FROM {table} WHERE run_id=? ORDER BY rowid LIMIT 128",
                         (str(run_id),),
                     )
                 ]
@@ -381,6 +449,12 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
                     (str(run_id),),
                 )
             ]
+        if "recovery_records" in tables:
+            for kind in ("inspection_requests", "coordinator_requests"):
+                collection = result.get(kind, [])
+                assert isinstance(collection, list)
+                for request in collection:
+                    request.update(_request_availability(store, kind, request["id"]))
         result["last_event_id"] = connection.execute(
             "SELECT coalesce(max(id),0) FROM events WHERE run_id=?", (str(run_id),)
         ).fetchone()[0]
@@ -388,3 +462,14 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
         return result
     finally:
         connection.execute("RELEASE SAVEPOINT history_snapshot")
+
+
+def _request_availability(store: Store, kind: str, identity: str) -> dict[str, object]:
+    row = store.db.connection.execute(
+        "SELECT id FROM recovery_records WHERE resource_kind=? AND resource_id=?", (kind, identity)
+    ).fetchone()
+    return {
+        "live_route_available": row is None,
+        "unavailable_reason": "supervisor_lost_request_non_actionable" if row else None,
+        "recovery_id": row[0] if row else None,
+    }

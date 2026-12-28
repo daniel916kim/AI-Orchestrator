@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 from ai_orchestrator.domain.events import Diagnostic, EventScope, EventSource, Observation
 from ai_orchestrator.domain.models import AttemptRef
 from ai_orchestrator.domain.states import AttemptState, ProcessState
-from ai_orchestrator.storage.repositories import Store
+from ai_orchestrator.storage.repositories import StaleRecord, Store
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,10 +42,17 @@ class Inspections:
         )
 
     def current(self, session_id: UUID) -> InspectionRequest | None:
+        from ai_orchestrator.storage.recovery import require_live_request
+
         row = self.db.connection.execute(
             "SELECT id FROM inspection_requests WHERE session_id=? AND status='pending'",
             (str(session_id),),
         ).fetchone()
+        if row:
+            try:
+                require_live_request(self.db, "inspection_requests", row[0])
+            except StaleRecord:
+                return None
         return self.get(UUID(row[0])) if row else None
 
     def cursor(self, session_id: UUID) -> int:
@@ -95,6 +102,9 @@ class Inspections:
             return request
 
     def active(self, identifier: UUID, owner: AttemptRef, session_id: UUID) -> InspectionRequest:
+        from ai_orchestrator.storage.recovery import require_live_request
+
+        require_live_request(self.db, "inspection_requests", str(identifier))
         request = self.get(identifier)
         attempt = self.store.attempts.get(owner.attempt_id)
         session = self.store.sessions.get(session_id)
@@ -123,6 +133,9 @@ class Inspections:
             return self.get(identifier)
 
     def release(self, identifier: UUID, operator: UUID) -> None:
+        from ai_orchestrator.storage.recovery import require_live_request
+
+        require_live_request(self.db, "inspection_requests", str(identifier))
         with self.db.transaction():
             request = self.get(identifier)
             if request.owner_id != operator:
@@ -133,6 +146,9 @@ class Inspections:
             self.event(request, "inspection_released", operator=True)
 
     def inspected(self, request: InspectionRequest, operator: UUID, cursor: int) -> None:
+        from ai_orchestrator.storage.recovery import require_live_request
+
+        require_live_request(self.db, "inspection_requests", str(request.id))
         if (
             request.owner_id is None
             or not isinstance(operator, UUID)

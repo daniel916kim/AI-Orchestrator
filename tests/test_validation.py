@@ -190,6 +190,23 @@ class ValidationFixture(IsolatedAsyncioTestCase):
 
 
 class ValidationTests(ValidationFixture):
+    async def test_missing_execution_timing_is_not_replaced_with_zero(self) -> None:
+        owner, _, _ = await self.execute()
+        self.db.connection.execute(
+            "DELETE FROM events WHERE attempt_id=? AND kind='execution_timing_observed'",
+            (str(owner.attempt_id),),
+        )
+        runner = StubChecks()
+        report = await ResultValidator(self.store, runner=runner).validate(owner)
+        self.assertFalse(report.accepted)
+        self.assertEqual(runner.calls, [])
+        self.assertFalse(
+            self.db.connection.execute(
+                "SELECT 1 FROM events WHERE attempt_id=? AND kind='execution_timing_observed'",
+                (str(owner.attempt_id),),
+            ).fetchone()
+        )
+
     async def test_success_accepts_all_records_and_captures_binary_and_untracked_changes(
         self,
     ) -> None:
@@ -457,7 +474,7 @@ class ValidationTests(ValidationFixture):
 
     async def test_unavailable_native_policy_does_not_fall_back_to_unsandboxed_checks(self) -> None:
         owner, _, _ = await self.execute()
-        with patch("platform.system", return_value="Linux"):
+        with patch("platform.system", return_value="Windows"):
             report = await ResultValidator(self.store).validate(owner)
         self.assertFalse(report.accepted)
         self.assertEqual(report.result.checks[0].status, CheckStatus.UNKNOWN)
@@ -486,9 +503,7 @@ class ValidationTests(ValidationFixture):
         )
 
 
-@skipUnless(
-    os.environ.get("AI_ORCHESTRATOR_NATIVE_CHECKS") == "1", "opt-in native macOS sandbox checks"
-)
+@skipUnless(os.environ.get("AI_ORCHESTRATOR_NATIVE_CHECKS") == "1", "opt-in native sandbox checks")
 class NativeValidationTests(ValidationFixture):
     async def test_real_read_only_project_check_accepts_temporary_repository_task(self) -> None:
         owner, workspace, _ = await self.execute()
@@ -543,3 +558,68 @@ class NativeValidationTests(ValidationFixture):
         report = await ResultValidator(self.store).validate(owner)
         self.assertTrue(report.accepted, report.result.failure)
         self.assertEqual(report.result.checks[0].exit_code, 7)
+
+    @skipUnless(sys.platform == "linux", "Linux policy denials")
+    async def test_linux_policy_denies_metadata_signals_sockets_and_new_sessions(self) -> None:
+        operations = {
+            "chmod": "os.chmod('code.txt', 0o777)",
+            "utime": "os.utime('code.txt', (0, 0))",
+            "truncate": "os.truncate('code.txt', 0)",
+            "unlink": "os.unlink('code.txt')",
+            "mkdir": "os.mkdir('created')",
+            "xattr": "os.setxattr('code.txt', 'user.x', b'x')",
+            "signal-parent": "os.kill(os.getppid(), 0)",
+            "signal-group": "os.killpg(os.getpgrp(), 0)",
+            "setsid": "os.setsid()",
+            "setpgid": "os.setpgid(0, 0)",
+            "unix-socket": "socket.socket(socket.AF_UNIX)",
+            "datagram-pair": "socket.socketpair(type=socket.SOCK_DGRAM)",
+            "flock": "fcntl.flock(os.open('code.txt', os.O_RDONLY), fcntl.LOCK_EX)",
+            "fowner": "fcntl.fcntl(1, fcntl.F_SETOWN, os.getppid())",
+            "tty-inject": "fcntl.ioctl(1, termios.TIOCSTI, b'x')",
+        }
+        code = (
+            "import errno, fcntl, os, socket, termios\n"
+            f"for name, operation in {operations!r}.items():\n"
+            "    try:\n"
+            "        exec(operation)\n"
+            "    except OSError as error:\n"
+            "        allowed = (errno.EPERM, errno.EACCES, errno.ENOTTY)\n"
+            "        assert error.errno in allowed, (name, error.errno)\n"
+            "    else:\n"
+            "        raise SystemExit('allowed: ' + name)\n"
+        )
+        check = CheckSpec("denials", (sys.executable, "-B", "-c", code))
+        owner, workspace, _ = await self.execute(self.specification(checks=(check,)))
+        mode = (workspace.path / "code.txt").stat().st_mode
+        report = await ResultValidator(self.store).validate(owner)
+        self.assertTrue(report.accepted, report.result.failure)
+        self.assertEqual((workspace.path / "code.txt").stat().st_mode, mode)
+
+    @skipUnless(sys.platform == "linux", "Linux policy allowances")
+    async def test_linux_policy_permits_threads_and_event_loops(self) -> None:
+        code = (
+            "import asyncio, threading\n"
+            "thread = threading.Thread(target=lambda: None); thread.start(); thread.join()\n"
+            "async def main():\n"
+            "    await asyncio.to_thread(sum, [1, 2])\n"
+            "asyncio.run(main())\n"
+        )
+        check = CheckSpec("threads", (sys.executable, "-B", "-c", code))
+        owner, _, _ = await self.execute(self.specification(checks=(check,)))
+        report = await ResultValidator(self.store).validate(owner)
+        self.assertTrue(report.accepted, report.result.failure)
+
+    @skipUnless(sys.platform == "linux", "Linux launcher failure")
+    async def test_linux_launcher_exec_failure_cannot_satisfy_an_expected_exit(self) -> None:
+        script = self.root / "not-a-program"
+        script.write_text("not an executable format\n")
+        script.chmod(0o700)
+        check = CheckSpec("broken", (str(script),), expected_exit_code=1)
+        owner, _, _ = await self.execute(self.specification(checks=(check,)))
+        report = await ResultValidator(self.store).validate(owner)
+        self.assertFalse(report.accepted)
+        self.assertEqual(report.result.checks[0].status, CheckStatus.FAILED)
+        code = report.result.checks[0].exit_code
+        assert code is not None
+        self.assertLess(code, 0)

@@ -1,92 +1,82 @@
 # Process containment
 
-A PTY process group cannot cover arbitrary client tools: descendants may create
-new groups or sessions and survive forced client death. Registered Linux
-container profiles provide a separate owned cleanup boundary on macOS 26.3 arm64.
-Native arbitrary-tool cleanup remains unknown and blocked by the default cleanup
-requirement. Client declarations or fixture tests cannot expand that guarantee.
+Native PTY groups cannot contain tools that escape into other groups/sessions;
+forced native tool cleanup remains unknown and blocked by default. Registered
+Linux containers provide independent cleanup on macOS 26.3 arm64. Client
+capability declarations and fixture success cannot expand that guarantee.
 
 ## Owned container boundary
 
-Registered production clients execute in owned containers.
-`transport/container.py` owns the local engine/container scope;
-`ClientProfile.container` persists immutable runtime
-settings, while legacy records decode with `container=None`. TOML accepts only a
-fixed image ID, explicit Unix socket, guest executable/Python paths, and an
-optional existing local credential volume. Arbitrary engine flags are rejected.
+`transport/container.py` accepts only a pinned local image, explicit Unix socket,
+registered guest paths and optional existing credential volume. No arbitrary
+engine flags, image pulls, host-home/engine-socket mounts or credential copying.
+Legacy `container=None` remains native; omitted credential layout means Codex.
 
-Before launch, the scope verifies Linux/cgroup-v2 engine identity, the pinned
-image, absence of image-declared volumes, non-root user, private namespaces,
-capability drop/no-new-privileges, read-only root, resource limits, and exact
-mounts. The writable attempt is `/workspace`; the guest PTY shim is mounted
-read-only. The shim sets real terminal dimensions and disables echo/output newline
-translation before exec. Engine configuration is private and inherited Docker
-endpoint/context overrides are removed. Images are never pulled automatically.
+| Verified launch constraint | Value |
+|---|---|
+| Engine/image | Same Linux/cgroup-v2 engine identity; exact registered image without declared volumes |
+| Privilege/isolation | Non-root UID/GID, dropped capabilities, no-new-privileges, private PID/cgroup/IPC namespaces, init, no restart, bridge networking, read-only root |
+| Resources | 256 PIDs, 2 GiB RAM, two CPUs; `/tmp` and `/home/agent` tmpfs each 256 MiB |
+| Mounts | Writable attempt only at `/workspace`; read-only PTY shim; optional exact credential volume |
+| Invocation | Exact entrypoint/argv/cwd/environment; private engine configuration with inherited endpoint/context overrides removed |
+| Terminal | Shim sets actual dimensions and disables echo/output newline translation before exec |
 
-The scope journals creation before any workload start and captures the full ID
-and owner token before attachment. Failed create replies are resolved only by the
-same live scope's random name/token, never from a restored record. The attach CLI
-may die without invalidating the container handle. Stop/removal targets the exact
-verified container; a successful engine query must confirm absence afterward.
-A changed/unavailable engine or unverified removal yields unresolved cleanup and
-blocks replacement. Scope journals remain beside run history for explicit
-reconciliation; there is no automatic adoption after supervisor loss.
+Creation intent precedes workload start; immutable ID and random owner token are
+journalled before attach. Attach-CLI death does not invalidate the boundary.
+Cleanup requires engine-confirmed scope absence and local cleanup independently
+of guest exit status; a successful Docker attach exit is insufficient. Host
+[project checks](CHECK_EXECUTION.md) use their own execution boundary.
 
-The backend cleans the execution boundary even on persistence/adapter failure,
-requires its cleanup proof independently of the client's capability declarations,
-and records the inspected guest exit status rather than trusting a successful
-host attach process. Project checks remain independently executed on the host by
-the existing verified checker; their executable paths are not guest commands.
+Abandoned cleanup treats journals as evidence. Version-2 private, bounded,
+no-symlink journals must match database attempt/session/workspace bindings and
+unchanged profile registration, endpoint/image/credential policy and all launch
+constraints. Verify engine, immutable ID, exact name and owner labels immediately
+before destruction. Only exact-name/ID lookups are allowed; never broad labels,
+prefixes or scope adoption.
+
+SQLite records cleanup intent/discovered IDs before engine mutations; journals
+remain unchanged. Same-engine ID/name absence completes cleanup idempotently,
+including a crash after removal. Missing ID plus absent name cannot exclude a late
+create and stays held. Legacy/unbound/malformed journals, engine loss/change,
+foreign labels, name reuse, drift or contradictions retain holds. Container removal
+cannot release unrelated process/workspace/request/coordinator holds.
+
+| Deadline | Bound |
+|---|---|
+| Engine commands | Normally 10 seconds; stop/removal 5 seconds; direct CLI reaping up to 2 seconds |
+| Live startup/version probe | Remaining startup/task deadline, cancellation polled within 100 ms |
+| Cleanup | Independent bounded commands; interrupted create/start can leave daemon-effect uncertainty even after CLI reaping |
+
+Native signalling requires a live protected handle. Host/boot/process-start
+observations are diagnostic; missing/reused PIDs cannot prove escaped descendants
+absent. There is no persisted-PID signalling or generic force-clear.
 
 ## Registered profiles
 
-| Client | Immutable local image | Layout | Nested sandbox |
+| Protocol | Guest / layout | Nested sandbox | Exact build/image |
 |---|---|---|---|
-| Codex `0.179.0-alpha.5.1` | `sha256:7f96df7a00fe7258f919fe345cf880fc52160271ebf0d8c69e9923b56482184f` | `codex` | `true` |
-| Claude `2.1.319` | `sha256:5de777b78d8de0635821bd838fdb5163a5b737ec8423a99f0030de5ea94e3c53` | `claude` | `false` |
+| Codex exec | `/usr/local/bin/codex`, `codex` | `true` | [Codex registry](CODEX_COMPATIBILITY.md#registered-configuration) |
+| Claude print/supervised | `/usr/local/bin/claude`, `claude` | `false` | [Claude registry](CLAUDE_COMPATIBILITY.md#registered-configuration) |
 
-Profiles fix the guest CLI under `/usr/local/bin/` and Python at
-`/usr/local/bin/python3`. Preflight rejects unregistered images, changed versions,
-unsupported hosts and substituted layouts. Actual runtime versions are checked
-inside disposable owned scopes before client launch. Registration is reviewed
-source, rather than a user-provided receipt. New images, engines or host versions
-need separate evidence.
-
-The scope verifies private PID/cgroup/IPC isolation, dropped capabilities,
-no-new-privileges, non-root UID/GID, init, no restart, bridge networking, 256 PIDs,
-2 GiB RAM, two CPUs, exact entrypoint/arguments/working directory, environment and
-mount inventory. Private `/tmp` and `/home/agent` tmpfs mounts each have 256-MiB
-limits. The writable checkout is mounted only at `/workspace`.
-
-Codex credentials mount at `/home/agent/.codex`; Claude credentials mount at
-`/home/agent/.claude` with fixed `CLAUDE_CONFIG_DIR`. Each client uses its own
-existing named volume. Legacy settings/history without an explicit layout retain
-Codex semantics; unknown layouts and cross-client substitutions are rejected.
-The boundary supplies cleanup, rather than declaring client filesystem/network
-policies verified. See [Codex](CODEX_COMPATIBILITY.md) and
-[Claude](CLAUDE_COMPATIBILITY.md) for those independent limits.
+Guest Python is `/usr/local/bin/python3`. Actual versions are checked in disposable
+owned scopes before launch; registration is reviewed source, not a user receipt.
+Changed builds/images/hosts/engines need separate verification. Codex authentication
+mounts at `/home/agent/.codex`; Claude at `/home/agent/.claude` with fixed
+`CLAUDE_CONFIG_DIR`. Unknown/cross-client layouts are rejected. Containment does
+not establish client filesystem/network policy support.
 
 ## Codex image and login setup
 
-Use [the profile example](../examples/orchestrator-container.toml) and
-[the image recipe](../containers/codex-linux/Dockerfile) for Linux Codex setup.
-The recipe's private build context must contain the checksum-verified official
-`codex-package-<target>.tar.gz` extracted under `codex-package/`, with a reviewed
-Python base supplied as `BASE_IMAGE` by digest. Preserve the package layout,
-including `bin/codex-code-mode-host`, `bin/codex-exec-server`, `codex-package.json`,
-`codex-path/`, and `codex-resources/`. The standalone CLI archive omits helpers
-required for tools in the observed release. The recipe checks required files
-before completing its build.
-Building/pulling an image and logging in are explicit operator actions; the
-application does neither. Use the Linux client's own login flow into the selected
-credential volume, initialized for the host UID/GID. Do not mount the Docker
-socket, host home, or host Codex credentials into the worker.
+Use the [profile](../examples/orchestrator-container.toml) and
+[image recipe](../containers/codex-linux/Dockerfile). Its private build context must
+contain the checksum-verified official `codex-package-<target>.tar.gz` extracted as
+`codex-package/`, with reviewed `BASE_IMAGE` by digest. Preserve `bin/codex-code-mode-host`,
+`bin/codex-exec-server`, `codex-package.json`, `codex-path/` and `codex-resources/`;
+the standalone CLI archive omits required helpers. The recipe checks these files.
+Building/pulling and client login are explicit operator actions.
 
-To authenticate deliberately in a terminal, create a **fresh** named volume and
-initialize only that volume for your host UID/GID. The following login uses the
-Linux client itself; it does not copy any host credential files. The temporary
-root process is used solely to set ownership of the newly created volume, never
-for an application attempt:
+Initialize only a **fresh** volume for the host UID/GID. The temporary root process
+below only sets that volume's ownership; application attempts remain non-root.
 
 ```sh
 codex_image=sha256:7f96df7a00fe7258f919fe345cf880fc52160271ebf0d8c69e9923b56482184f
@@ -107,65 +97,53 @@ docker run --rm -it --init --pull=never --read-only \
   --entrypoint /usr/local/bin/codex "$codex_image" login --device-auth
 ```
 
-Complete the client-provided authentication in your browser, then set
-`credential_volume` to that exact volume name in a private profile TOML. Do not
-share authentication codes or credential file contents. Authentication alone does
-not enable production execution; the exact image/version must also match the
-reviewed compatibility registry.
+Complete the client-provided browser flow, then set that exact `credential_volume`
+in private TOML. Do not share codes/files or mount host authentication. Login alone
+does not register an image/version or enable production execution.
 
 ### Constrained inner-sandbox support
 
-Docker's built-in filter denied creation of the user namespace required by this
-Codex build. `nested_sandbox = true` explicitly selects a packaged derivative of
-the pinned Docker default-deny syscall baseline. It adds only clone, unshare,
-mount, umount2, pivot_root, and setns operations required by rootless inner
-sandboxing. This expands the reachable syscall surface relative to the engine's
-built-in profile; all other baseline rules remain intact. The kernel still
-requires capabilities in the appropriate namespace. The outer container retains
-its dropped capabilities, private PID/cgroup namespaces, read-only root and
-no-new-privileges. Privileged containers, extra capabilities, and unconfined
-filters are not available through this option.
+`nested_sandbox=true` selects a packaged derivative of Docker's pinned default-deny
+seccomp baseline. It adds only clone, unshare, mount, umount2, pivot_root and setns
+for rootless inner sandboxing; other baseline rules remain. The syscall surface
+expands, while namespace capabilities, dropped outer capabilities, private namespaces,
+read-only root and no-new-privileges still apply. Privileged mode, extra capabilities
+and unconfined filters are unavailable.
 
-The original baseline, source commit, and Apache-2.0 license are bundled in
-`transport/policies/`. The scope verifies the applied policy and records its
-digest. A changed baseline fails closed pending review. Controlled tests run the
-actual Codex sandbox helper and verify it denies writing a file on the outer
-container's otherwise writable workspace. This is local enforcement evidence,
-not authenticated model/tool completion evidence or a broad permission claim.
+Baseline/source/Apache-2.0 license live in [transport/policies](../src/ai_orchestrator/transport/policies/SOURCE.md).
+The boundary verifies and records its digest; drift fails closed. Helper tests must
+deny a write permitted by the outer workspace mount. This proves local enforcement,
+not authenticated model completion or broader client policy support.
 
 ## Claude image and login setup
 
-See the [Claude container guide](../containers/claude-linux/README.md) for verified
-binary provenance, deliberate image building, client-managed login and probe
-commands. Claude uses the engine's normal syscall profile; the expanded Codex
-nested-sandbox policy is not applied to it. The normal production file-tool
-profile exposes only Read, Write and Edit. Bounded Bash cleanup probes remain
-separate diagnostic variants.
+The [Claude container guide](../containers/claude-linux/README.md) owns binary
+provenance, deliberate building/login and probe commands. Claude uses the normal
+engine syscall filter and file-only production tools; Bash cleanup probes are
+separate diagnostic variants. The Codex nested policy is not applied to Claude.
 
 ## Workspaces
 
-Container attempts use a self-contained Git checkout at the recorded commit.
-The controller fetches only committed objects into private metadata, without a
-remote, source configuration, shared object storage or host gitdir references.
-The guest can run Git at `/workspace` without mounting source Git metadata.
-Review verifies the controller-recorded Git directory identity and branch before
-capturing changes. Native attempts use linked worktrees.
+Container checkouts contain only the recorded commit, without source configuration,
+remote, shared objects or host gitdir references. Review rechecks Git identity/branch.
+Native attempts use linked worktrees; see [preparation](EXECUTION.md#workspace-preparation).
 
 ## Verification
 
-Run controlled containment tests only with an existing reviewed Linux Python
-image without declared volumes. Tests do not pull images:
+Use an existing reviewed Linux Python image without declared volumes. Tests never
+pull images. Export both variables so every command receives them:
 
 ```sh
-AI_ORCHESTRATOR_CONTAINER_IMAGE=sha256:YOUR_FULL_LOCAL_IMAGE_ID \
-AI_ORCHESTRATOR_CONTAINER_SOCKET=/absolute/local/docker.sock \
+export AI_ORCHESTRATOR_CONTAINER_IMAGE=sha256:YOUR_FULL_LOCAL_IMAGE_ID
+export AI_ORCHESTRATOR_CONTAINER_SOCKET=/absolute/local/docker.sock
 python -m unittest discover -s tests -p test_container.py -v
+python -m unittest discover -s tests -p test_abandoned_cleanup.py -v
 ```
 
-Real compatibility and [production acceptance](CLI_ACCEPTANCE.md) are separate
-opt-in gates. Required evidence includes tools surviving forced client death
-before scope removal, stopped heartbeats afterward, engine-confirmed absence,
-local PTY/group cleanup and surviving unrelated host/container controls. A stopped
-attach process or expired tool is insufficient. Preserve original failed attempts,
-raw captures and results outside Git. Never signal saved PIDs, adopt journalled
-containers or clear uncertain-cleanup holds automatically.
+The latter abandons/reconciles an owned scope while preserving an unrelated
+container. Docker Desktop/macOS and the declared [Linux fixture host](CHECK_EXECUTION.md)
+(Docker 29.1, cgroup v2) are distinct from registered client acceptance. Optional client version/helper
+probes require `AI_ORCHESTRATOR_CONTAINER_CLIENT_VERSION` matching the candidate.
+[Real acceptance](CLI_ACCEPTANCE.md) independently requires live escaped tools,
+forced client death, heartbeat cessation after scope removal, engine-confirmed
+absence, local cleanup and surviving unrelated controls. Keep originals private.

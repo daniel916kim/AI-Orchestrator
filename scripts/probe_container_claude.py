@@ -29,6 +29,7 @@ from ai_orchestrator.domain.models import ClientProfile
 from ai_orchestrator.orchestration.workspaces import write_private_json
 from ai_orchestrator.transport.container import ContainerScope
 from ai_orchestrator.transport.pty import PtyConfig, PtyTransport
+from ai_orchestrator.transport.transcripts import read_complete
 from scripts.probe_claude_compatibility import analyze, bounded_file, path_absent
 
 EXPECTED = b"caf\xc3\xa9\ncontainer Claude probe\n"
@@ -134,7 +135,7 @@ def metadata(profile: ClientProfile, root: Path, workspace: Path) -> dict[str, o
             if transport is not None:
                 transport.close()
             report[name + "_cleanup"] = removed
-        raw = (directory / "transcript/raw.bin").read_bytes()
+        raw = read_complete(directory / "transcript", 65536)
         passed = bool(
             removed
             and scope.exit_code == 0
@@ -336,8 +337,12 @@ def run_case(profile: ClientProfile, root: Path, case: str, timeout: float) -> d
         result["seconds_from_tool_observation_to_removal"] = (
             round(time.monotonic() - marker_time, 3) if marker_time is not None else None
         )
-        raw_path = root / "transcript/raw.bin"
-        observation = analyze(raw_path.read_bytes() if raw_path.exists() else b"")
+        try:
+            raw = read_complete(root / "transcript", 2 * 1024 * 1024)
+        except (OSError, ValueError):
+            raw = b""
+            result["failure"] = "capture_incomplete"
+        observation = analyze(raw)
         result["observations"] = observation
         clean = bool(
             result["cleanup_confirmed"]

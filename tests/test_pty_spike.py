@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from fixtures.fake_terminal_client import BURST, SPLIT_CHUNKS
 
+from ai_orchestrator.transport.transcripts import manifest
 from scripts.codex_pty_spike import PtySpike, SpikeConfig, SpikeTimeout, operator_line, safe_display
 
 FIXTURE = Path(__file__).parent.resolve() / "fixtures" / "fake_terminal_client.py"
@@ -203,7 +204,7 @@ class PtySpikeTests(unittest.TestCase):
             reader.line("completed")
             self.assertEqual(reader.finish(), 0)
             spike.close()
-            self.assertEqual((spike.config.output_dir / "raw.bin").stat().st_size, 200)
+            self.assertLessEqual(manifest(spike.config.output_dir)["retained_bytes"], 200)
             self.assertGreater(spike.total_output, len(BURST))
             names = [event["event"] for event in spike.events]
             self.assertEqual(names.count("output_truncated"), 1)

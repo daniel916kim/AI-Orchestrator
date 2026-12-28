@@ -2,6 +2,7 @@
 
 import asyncio
 import concurrent.futures
+import errno
 import json
 import queue
 import threading
@@ -70,6 +71,7 @@ from ai_orchestrator.transport.container import ContainerScope
 from ai_orchestrator.transport.pty import PtyConfig, PtyTransport
 
 from .inspection import Inspections
+from .retry import carried_seconds, proven_startup_failure
 from .submission import SpecificationError, TaskSpec
 from .workspaces import write_private_json
 
@@ -373,6 +375,10 @@ class PtyExecutionBackend:
         self._require_capacity()
 
     def _require_capacity(self, *, graph: bool = False) -> None:
+        from ai_orchestrator.storage.recovery import RecoveryRepository, unresolved_resource
+
+        if RecoveryRepository(self.store.db).has_holds():
+            raise BackendBusy("durable recovery holds block execution")
         if self._active is not None and not graph:
             if not self._active._done.is_set() or not self._active.cleanup_confirmed:
                 raise BackendBusy("execution or cleanup is unresolved")
@@ -381,6 +387,9 @@ class PtyExecutionBackend:
             "SELECT 1 FROM events s WHERE s.kind='validation_started' AND NOT EXISTS "
             "(SELECT 1 FROM events f WHERE f.attempt_id=s.attempt_id "
             "AND f.kind='validation_finished') "
+            "AND "
+            + unresolved_resource("validation", "CAST(s.id AS TEXT)")
+            + " "
             + (
                 "AND NOT EXISTS (SELECT 1 FROM coordinator_work w WHERE w.kind='validation' "
                 "AND w.released=0 AND w.dispatch_id IN (SELECT d.id FROM dispatch_reservations d "
@@ -392,9 +401,10 @@ class PtyExecutionBackend:
         ).fetchone():
             raise BackendBusy("validation is active or needs explicit reconciliation")
         for row in self.store.db.connection.execute(
-            "SELECT id FROM sessions s WHERE state IN ('starting','running') OR "
+            "SELECT id FROM sessions s WHERE (state IN ('starting','running') OR "
             "(state!='created' AND NOT EXISTS (SELECT 1 FROM events e "
-            "WHERE e.attempt_id=s.attempt_id AND e.kind='cleanup_observed'))"
+            "WHERE e.attempt_id=s.attempt_id AND e.kind='cleanup_observed'))) AND "
+            + unresolved_resource("sessions", "s.id")
         ):
             if not graph or UUID(row["id"]) not in self._handles:
                 raise BackendBusy("persisted execution needs explicit reconciliation")
@@ -403,6 +413,7 @@ class PtyExecutionBackend:
         rows = self.store.db.connection.execute(
             "SELECT id,run_id,attempt_id FROM events WHERE kind='cleanup_observed' AND id IN "
             "(SELECT max(id) FROM events WHERE kind='cleanup_observed' GROUP BY attempt_id)"
+            " AND " + unresolved_resource("attempts", "events.attempt_id")
         )
         for row in rows:
             event = self.store.events.list(
@@ -601,6 +612,7 @@ class _Worker:
         self.output_offset = 0
         self.output_truncated = False
         self.output_events = 0
+        self.capture_failure_reported = False
         self.last_output = time.monotonic()
         self.last_timing = time.monotonic()
         self.timing_events = 0
@@ -620,7 +632,11 @@ class _Worker:
                         self.request.workspace.path.parent / "metadata" / "spec.json"
                     )
                     self.limits = specification.limits.apply(self.limits)
-                self.clock = ActiveClock.start(self.handle.owner, time.monotonic())
+                self.clock = replace(
+                    ActiveClock.start(self.handle.owner, time.monotonic()),
+                    elapsed=carried_seconds(self.store, self.handle.owner.attempt_id),
+                )
+                self.carried_active = self.clock.elapsed
                 try:
                     self._execute()
                 except Exception as error:
@@ -714,8 +730,19 @@ class _Worker:
             raise BackendError("adapter observation buffer exceeded")
         self.pending.extend(observations)
 
+    def _startup_active(self) -> None:
+        if self.handle._cancel.is_set():
+            raise _Abort("cancelled")
+        elapsed = self.clock.seconds(time.monotonic())
+        if elapsed >= self.limits.active_seconds_per_task:
+            raise _Abort("active_deadline")
+        if elapsed - self.carried_active >= self.options.startup_seconds:
+            raise _Abort("startup_deadline")
+
     def _execute(self) -> None:
         self._timing()
+        self._observe(Diagnostic("startup_started", "Fresh execution owner started"))
+        self._startup_active()
         container = self.request.profile.container
         if container is not None:
             factory = self.handle.backend.boundary_factory
@@ -727,6 +754,15 @@ class _Worker:
                     container,
                     self.store.db.paths.directory("containers") / str(self.handle.session_id),
                 )
+            )
+            elapsed = self.clock.seconds(time.monotonic())
+            self.boundary.limit_launches(
+                time.monotonic()
+                + min(
+                    self.options.startup_seconds - (elapsed - self.carried_active),
+                    self.limits.active_seconds_per_task - elapsed,
+                ),
+                self.handle._cancel,
             )
         adapter_request = self.request
         context = ""
@@ -762,13 +798,23 @@ class _Worker:
             )
         if not invocation.requires_process_exit:
             raise BackendError("initial backend requires one-shot process exit")
-        if self.clock.seconds(time.monotonic()) >= self.options.startup_seconds:
-            raise _Abort("startup_deadline")
+        self._startup_active()
         if self.boundary is not None:
-            self.boundary.verify_version(self.request.client_version, self.request.workspace.path)
-            invocation = self.boundary.prepare(invocation)
-            if self.clock.seconds(time.monotonic()) >= self.options.startup_seconds:
-                raise _Abort("startup_deadline")
+            try:
+                self.boundary.verify_version(
+                    self.request.client_version, self.request.workspace.path
+                )
+                self._startup_active()
+                invocation = self.boundary.prepare(invocation)
+            except OSError as error:
+                self._startup_active()
+                if error.errno in (errno.EAGAIN, errno.ENOMEM, errno.ETIMEDOUT):
+                    raise _Abort("startup_transient") from error
+                raise
+            except Exception:
+                self._startup_active()
+                raise
+            self._startup_active()
         evidence = self.store.db.paths.directory("invocations") / f"{self.handle.session_id}.json"
         if evidence.exists() or evidence.is_symlink():
             raise BackendError("existing invocation evidence cannot be replaced")
@@ -825,10 +871,21 @@ class _Worker:
             grace=self.options.grace_seconds,
             transcript_cap=self.limits.transcript_bytes_per_session,
         )
-        self.transport = PtyTransport(config, on_output=self._receive)
+        try:
+            self.transport = PtyTransport(config, on_output=self._receive)
+        except OSError as error:
+            if error.errno in (errno.EAGAIN, errno.ENOMEM, errno.ETIMEDOUT):
+                raise _Abort("startup_transient") from error
+            raise
         if self.handle._cancel.is_set():
             raise _Abort("cancelled")
-        self._update_attempt(replace(self.attempt, submission=SubmissionState.UNKNOWN))
+        if self.clock.seconds(time.monotonic()) >= self.limits.active_seconds_per_task:
+            raise _Abort("active_deadline")
+        with self.store.db.transaction():
+            self._observe(
+                Diagnostic("submission_intent", "Client launch may execute supplied task")
+            )
+            self._update_attempt(replace(self.attempt, submission=SubmissionState.UNKNOWN))
         self.handle._notify()
         self.spawn_attempted = True
         self.transport.__enter__()
@@ -857,6 +914,8 @@ class _Worker:
             ):
                 raise _Abort("ambiguous_completion")
             self._output()
+            if self.capture_failure_reported:
+                raise _Abort("transcript_capture_failed")
             if time.monotonic() - self.last_timing >= 30 and self.timing_events < 64:
                 self._timing()
             if self.store.db.connection.total_changes != changes_before:
@@ -869,7 +928,7 @@ class _Worker:
         if remaining <= 0:
             raise _Abort("active_deadline")
         if self.attempt.submission is not SubmissionState.SUBMITTED:
-            startup = self.options.startup_seconds - elapsed
+            startup = self.options.startup_seconds - (elapsed - self.carried_active)
             if startup <= 0:
                 raise _Abort("startup_deadline")
             remaining = min(remaining, startup)
@@ -1393,12 +1452,9 @@ class _Worker:
         with self.store.db.transaction():
             Inspections(self.store).close(self.session.id)
             if self.attempt.pending_input_id is not None:
-                request = self.store.inputs.get(self.attempt.pending_input_id)
-                owner = request.input_owner_id
-                if owner is None:
-                    owner = self.cleanup_owner
-                    self.store.inputs.claim(request.id, owner, at=_now())
-                self.store.inputs.resolve(request.id, owner, InputStatus.CANCELLED, at=_now())
+                self.store.inputs.cancel_for_cleanup(
+                    self.attempt.pending_input_id, self.cleanup_owner, at=_now()
+                )
             self._update_attempt(
                 replace(
                     self.attempt.transition(target),
@@ -1408,7 +1464,11 @@ class _Worker:
                 )
             )
             self.task = self.store.tasks.get(self.task.id)
-            if self.task.state in (
+            if not (
+                self.request.dispatch_id is not None
+                and not cancelled
+                and proven_startup_failure(self.attempt.submission, self.failure)
+            ) and self.task.state in (
                 TaskState.RUNNING,
                 TaskState.WAITING_FOR_INPUT,
                 TaskState.WAITING_FOR_INSPECTION,
@@ -1429,6 +1489,15 @@ class _Worker:
         transport = self.transport
         if transport is None or transport.raw is None:
             return
+        if transport.capture_failed and not self.capture_failure_reported:
+            self.capture_failure_reported = True
+            self.failure = self.failure or Failure(
+                "transcript_capture_failed", "Transcript retention is incomplete."
+            )
+            self.aborting = True
+            self._observe(
+                Diagnostic("transcript_capture_failed", "Transcript retention is incomplete.")
+            )
         changed = (
             transport.captured > self.output_offset or transport.truncated != self.output_truncated
         )
@@ -1570,8 +1639,8 @@ class _Worker:
             )
         if self.attempt.state is AttemptState.WAITING_FOR_INSPECTION and self.failure is None:
             self.failure = Failure("inspection_unresolved", "Client exited during inspection.")
-        self._terminate()
         self._output(force=True)
+        self._terminate()
         self.clock = self.clock.stop(time.monotonic())
         result = AttemptResult(
             self.handle.owner,

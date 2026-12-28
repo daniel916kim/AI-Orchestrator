@@ -50,6 +50,9 @@ class Clarifications:
             return identity
 
     def _pending(self, identity: UUID) -> None:
+        from ai_orchestrator.storage.recovery import require_live_request
+
+        require_live_request(self.db, "coordinator_requests", str(identity))
         self.coordinator._active()
         if not self.db.connection.execute(
             "SELECT 1 FROM coordinator_requests r JOIN tasks t ON t.id=r.task_id "

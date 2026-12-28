@@ -206,6 +206,12 @@ class ClaudeAdapter:
             subtype = record.get("subtype")
             if subtype == "ui_invalidate":
                 return ()  # Observed control-only event, including before init.
+            if subtype == "thinking_tokens" and self._initialized:
+                for name in ("estimated_tokens", "estimated_tokens_delta"):
+                    count = record.get(name)
+                    if type(count) is not int or count < 0:
+                        raise ValueError("invalid thinking progress")
+                return ()  # Progress only; not evidence that the task was consumed.
             if subtype != "init" or self._initialized:
                 raise ValueError("unsupported system event")
             if record.get("claude_code_version") != TESTED_VERSION.split()[0]:

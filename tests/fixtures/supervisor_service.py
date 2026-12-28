@@ -1,7 +1,11 @@
 """Trusted process fixture: fake capability evidence never enters the production CLI."""
 
 import asyncio
+import os
+import shutil
+import subprocess
 import sys
+import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -9,15 +13,23 @@ from unittest.mock import patch
 from uuid import UUID
 
 from ai_orchestrator.adapters.base import Invocation
-from ai_orchestrator.config import AppConfig, ClientSettings
-from ai_orchestrator.domain.models import Capabilities, SandboxMode, Support
+from ai_orchestrator.config import AppConfig, ClientSettings, load_config
+from ai_orchestrator.domain.models import (
+    Capabilities,
+    CheckResult,
+    CheckStatus,
+    ContainerSettings,
+    SandboxMode,
+    Support,
+)
 from ai_orchestrator.execution import ExecutionRequest
 from ai_orchestrator.orchestration.backend import BackendOptions, PtyExecutionBackend
+from ai_orchestrator.orchestration.checks import CheckExecution
 from ai_orchestrator.orchestration.clarification import Clarifications
 from ai_orchestrator.orchestration.coordinator import Coordinator
 from ai_orchestrator.orchestration.integration import Integration
 from ai_orchestrator.orchestration.ipc import AlreadyRunning, Ownership
-from ai_orchestrator.orchestration.submission import FINAL_MESSAGE
+from ai_orchestrator.orchestration.submission import FINAL_MESSAGE, CheckSpec
 from ai_orchestrator.orchestration.supervisor import Supervisor
 from ai_orchestrator.orchestration.workspaces import write_private_json
 from ai_orchestrator.storage.database import Database
@@ -39,6 +51,71 @@ class ServiceAdapter(BackendFakeAdapter):
                 str(request.workspace.path / FINAL_MESSAGE),
             ),
         )
+
+
+GUEST_PYTHON = "/usr/local/bin/python3"
+# Scripted stand-in for a client inside a real owned container.
+GUEST_PROGRAM = """
+import json, sys, time
+from pathlib import Path
+def emit(event):
+    print(json.dumps({{'event': event}}), flush=True)
+emit('ready')
+emit('submitted')
+if {complete!r}:
+    for _ in range(40):
+        emit('answer')
+    Path('/workspace/result.txt').write_text('done\\n')
+    Path('/workspace/{final}').write_text('Fixture completed.\\n')
+    emit('completed')
+else:
+    emit('hanging')
+    time.sleep(60)
+"""
+
+
+class ContainerAdapter(BackendFakeAdapter):
+    def prepare(self, request: ExecutionRequest) -> Invocation:
+        self.request = request
+        program = GUEST_PROGRAM.format(complete=self.scenario == "complete", final=FINAL_MESSAGE)
+        return Invocation(
+            Path(GUEST_PYTHON),
+            ("-I", "-B", "-u", "-c", program),
+            request.workspace.path,
+            request.session.size,
+        )
+
+
+def container_client(client: ClientSettings) -> ClientSettings:
+    """Register the fixture against the opt-in local engine and image."""
+    engine = shutil.which("docker")
+    assert engine is not None
+    settings = ContainerSettings(
+        os.environ["AI_ORCHESTRATOR_CONTAINER_IMAGE"],
+        Path(os.environ["AI_ORCHESTRATOR_CONTAINER_SOCKET"]),
+        GUEST_PYTHON,
+    )
+    version = subprocess.run(
+        [
+            engine,
+            "--host",
+            f"unix://{settings.socket}",
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--entrypoint",
+            GUEST_PYTHON,
+            settings.image,
+            "--version",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=30,
+    ).stdout.decode()
+    return replace(
+        client, executable=engine, tested_versions=(version.strip(),), container=settings
+    )
 
 
 class ClarifyingCoordinator(Coordinator):
@@ -72,6 +149,29 @@ class WaitingIntegration(Integration):
         return result
 
 
+def barrier(state: Path, name: str) -> None:
+    """Hold this process at a named lifecycle boundary until the test kills it."""
+    write_private_json(state / f"{name}-ready.json", {"waiting": True})
+    time.sleep(30)
+    raise RuntimeError(f"{name} fixture barrier expired")
+
+
+class WaitingChecks:
+    def __init__(self, state: Path) -> None:
+        self.state = state
+
+    def run(
+        self,
+        check: CheckSpec,
+        workspace: Path,
+        directory: Path,
+        cancel: object,
+        remaining_seconds: float,
+    ) -> CheckExecution:
+        barrier(self.state, "combined")
+        return CheckExecution(CheckResult(check.name, CheckStatus.UNKNOWN), True)
+
+
 def main() -> None:
     state = Path(sys.argv[1]).absolute()
     scenario = sys.argv[2]
@@ -99,6 +199,10 @@ def main() -> None:
             ),
         ),
     )
+    if len(sys.argv) > 3:
+        config = load_config(Path(sys.argv[3]))  # Rehearse a prepared acceptance case.
+    elif scenario.startswith("container-"):
+        config = replace(config, clients=(container_client(config.clients[0]),))
     if scenario == "mixed-manual":
         first = config.clients[0]
         config = replace(
@@ -122,9 +226,17 @@ def main() -> None:
                 adapter_factory=lambda request: (
                     ManualFixtureAdapter(confirmation=True)
                     if scenario in {"manual", "mixed-manual"} and request.profile.name == "fixture"
+                    else ContainerAdapter(scenario.removeprefix("container-"))
+                    if scenario.startswith("container-")
                     else ServiceAdapter(
                         "complete"
-                        if scenario in {"complete-unknown", "integration-wait"}
+                        if scenario
+                        in {
+                            "complete-unknown",
+                            "integration-wait",
+                            "combined-wait",
+                            "combined-native",
+                        }
                         else "input-wait"
                         if scenario in {"input-unsupported", "coordinator-wait", "mixed-manual"}
                         else scenario
@@ -132,8 +244,17 @@ def main() -> None:
                 ),
             )
             service = Supervisor(config, store, backend=backend)
+            if scenario == "combined-wait":
+                service.validator.runner = WaitingChecks(state)
             with (
-                patch("ai_orchestrator.orchestration.submission.validate_profile"),
+                patch(
+                    "ai_orchestrator.orchestration.submission.validate_profile",
+                    side_effect=(
+                        (lambda *args, **kwargs: barrier(state, "admission"))
+                        if scenario == "admission-wait"
+                        else None
+                    ),
+                ),
                 patch(
                     "ai_orchestrator.orchestration.supervisor.Coordinator",
                     ClarifyingCoordinator if scenario == "coordinator-wait" else Coordinator,

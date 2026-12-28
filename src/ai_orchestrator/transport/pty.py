@@ -3,6 +3,7 @@
 import codecs
 import errno
 import fcntl
+import io
 import json
 import math
 import os
@@ -27,6 +28,7 @@ from ai_orchestrator.domain import validation as v
 from ai_orchestrator.domain.models import ProcessIdentity, TerminalSize
 
 from .process import OwnedProcessGroup
+from .transcripts import Retention
 
 
 class PtyTimeout(TimeoutError):
@@ -53,8 +55,12 @@ class PtyConfig:
     transcript_cap: int = DEFAULT_LIMITS.transcript_bytes_per_session
     environment: tuple[tuple[str, str], ...] = ()
 
+    rotating: bool = True
+
     def validate(self) -> None:
         validate_environment(self.environment)
+        if type(self.rotating) is not bool:
+            raise ValueError("rotating must be boolean")
         if (
             not isinstance(self.executable, Path)
             or not isinstance(self.cwd, Path)
@@ -122,6 +128,9 @@ class PtyTransport:
         self.process: subprocess.Popen[bytes] | None = None
         self.owned_group: OwnedProcessGroup | None = None
         self.selector = selectors.DefaultSelector()
+        self.retention: Retention | None = None
+        self.capture_failed = False
+        self.metadata_bytes = 0
         self.raw: BinaryIO | None = None
         self.display: TextIO | None = None
         self.history: TextIO | None = None
@@ -134,6 +143,7 @@ class PtyTransport:
         self.output_eof = False
         self.last_display = ""
         self.captured = 0
+        self.capture_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.total_output = 0
         self.truncated = False
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -148,9 +158,14 @@ class PtyTransport:
             "event": name,
             **fields,
         }
+        encoded = json.dumps(record) + "\n"
+        # Auxiliary metadata is separate from authoritative SQLite control records.
+        if len(self.events) >= 4096 or self.metadata_bytes + len(encoded) > 1024 * 1024:
+            return
         self.events.append(record)
+        self.metadata_bytes += len(encoded)
         if self.history is not None:
-            self.history.write(json.dumps(record) + "\n")
+            self.history.write(encoded)
             self.history.flush()
 
     def __enter__(self) -> Self:
@@ -162,6 +177,11 @@ class PtyTransport:
                 ("display.txt", "display"),
                 ("events.jsonl", "history"),
             ):
+                if self.config.rotating and attribute in ("raw", "display"):
+                    # Lifetime markers only: keeping evicted files open would
+                    # retain their disk blocks beyond the on-disk byte budget.
+                    setattr(self, attribute, io.BytesIO() if attribute == "raw" else io.StringIO())
+                    continue
                 fd = os.open(
                     self.config.output_dir / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
                 )
@@ -171,6 +191,8 @@ class PtyTransport:
                     else os.fdopen(fd, "w", encoding="utf-8")
                 )
                 setattr(self, attribute, stream)
+            if self.config.rotating:
+                self.retention = Retention(self.config.output_dir, self.config.transcript_cap)
             self._launch()
             return self
         except BaseException:
@@ -226,15 +248,30 @@ class PtyTransport:
 
     def _capture(self, data: bytes) -> None:
         self.total_output += len(data)
-        kept = data[: max(0, self.config.transcript_cap - self.captured)]
-        self.captured += len(kept)
+        self.last_display = safe_display(self.decoder.decode(data))
         assert self.raw is not None and self.display is not None
-        self.raw.write(kept)
-        self.last_display = safe_display(self.decoder.decode(kept))
-        self.display.write(self.last_display)
-        self.raw.flush()
-        self.display.flush()
-        if len(kept) < len(data) and not self.truncated:
+        if self.retention is not None:
+            self.retention.append(data, self.last_display)
+            self.captured = self.total_output
+            self.capture_failed = self.retention.failure
+            lost = self.retention.rotations > 0 or (
+                sum(s["raw_bytes"] for s in self.retention.segments) < self.total_output
+            )
+        else:
+            # Checks retain a bounded prefix and a stable display.txt reference.
+            remaining = max(0, self.config.transcript_cap - self.captured)
+            kept = b"" if self.capture_failed else data[: remaining // 12]
+            rendered = safe_display(self.capture_decoder.decode(kept))
+            try:
+                self.raw.write(kept)
+                self.display.write(rendered)
+                self.raw.flush()
+                self.display.flush()
+                self.captured += len(kept) + len(rendered.encode("utf-8"))
+            except OSError:
+                self.capture_failed = True
+            lost = len(kept) < len(data)
+        if (lost or self.capture_failed) and not self.truncated:
             self.truncated = True
             self.event("output_truncated", cap=self.config.transcript_cap)
 
@@ -266,9 +303,9 @@ class PtyTransport:
                 continue
             if key.data == "output":
                 output.extend(data)
-                self._capture(data)
                 if self.on_output is not None:
                     self.on_output(data)
+                self._capture(data)
             else:
                 self.status_buffer.extend(data)
                 while b"\n" in self.status_buffer:
@@ -381,8 +418,12 @@ class PtyTransport:
                         self._signal_owned_group(signal.SIGKILL, record=False)
                         self.process.wait(timeout=self.config.grace + 1)
                 finally:
-                    if self.display is not None:
-                        self.display.write(safe_display(self.decoder.decode(b"", final=True)))
+                    if self.retention is not None:
+                        tail = safe_display(self.decoder.decode(b"", final=True))
+                        if tail:
+                            self.retention.append(b"", tail)
+                        self.retention.close()
+                        self.capture_failed = self.retention.failure
 
     def __exit__(
         self,

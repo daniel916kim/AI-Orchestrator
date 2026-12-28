@@ -1,7 +1,7 @@
 """Live Docker execution scopes independent of the attached CLI or client leader.
 
-Only handles created in this process may remove containers. Journals are evidence,
-never authority for automatic adoption. An unavailable/changed engine fails closed.
+Live handles and separately verified abandoned scopes may remove exact containers.
+Journals alone grant no authority. An unavailable/changed engine fails closed.
 """
 
 import hashlib
@@ -11,6 +11,7 @@ import re
 import selectors
 import stat
 import subprocess
+import threading
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -18,7 +19,7 @@ from uuid import uuid4
 from ai_orchestrator.adapters.base import Invocation
 from ai_orchestrator.domain.models import ContainerSettings, CredentialLayout
 from ai_orchestrator.orchestration.workspaces import write_private_json
-from ai_orchestrator.storage.paths import private_directory
+from ai_orchestrator.storage.paths import private_directory, read_private_file, require_private
 
 from .seccomp import nested_policy
 
@@ -38,6 +39,12 @@ class ContainerError(RuntimeError):
 
 class ContainerScope:
     def __init__(self, executable: Path, settings: ContainerSettings, directory: Path) -> None:
+        self._initialize(executable, settings, directory)
+        if self.journal.exists() or self.journal.is_symlink():
+            raise ContainerError("existing scope evidence cannot be adopted or replaced")
+        self._record("unallocated")
+
+    def _initialize(self, executable: Path, settings: ContainerSettings, directory: Path) -> None:
         self.executable = executable
         self.settings = settings
         self.directory = directory
@@ -64,15 +71,37 @@ class ContainerScope:
         self._command_uncertain = False
         self._failed_commands: list[subprocess.Popen[bytes]] = []
         self.journal = directory / "scope.json"
-        if self.journal.exists() or self.journal.is_symlink():
-            raise ContainerError("existing scope evidence cannot be adopted or replaced")
-        self._record("unallocated")
+        self._workspace: Path | None = None
+        self._launch_deadline: float | None = None
+        self._cancel: threading.Event | None = None
+        self._closing = False
+
+    def limit_launches(self, deadline: float, cancel: threading.Event) -> None:
+        """Bound live startup commands; cleanup keeps its independent deadlines."""
+        self._launch_deadline = deadline
+        self._cancel = cancel
+
+    def _command_deadline(self, timeout: float) -> float:
+        deadline = time.monotonic() + timeout
+        if not self._closing:
+            if self._cancel is not None and self._cancel.is_set():
+                raise ContainerError("container startup cancelled")
+            if self._launch_deadline is not None:
+                deadline = min(deadline, self._launch_deadline)
+        if deadline <= time.monotonic():
+            raise ContainerError("container engine command timed out")
+        return deadline
 
     def _record(self, state: str) -> None:
         write_private_json(
             self.journal,
             {
-                "version": 1,
+                "version": 2,
+                "directory": str(self.directory.resolve()),
+                "workspace": str(self._workspace) if self._workspace else None,
+                "socket": str(self.settings.socket),
+                "credential_volume": self.settings.credential_volume,
+                "nested_sandbox": self.settings.nested_sandbox,
                 "state": state,
                 "name": self.name,
                 "token": self.token,
@@ -92,6 +121,7 @@ class ContainerScope:
         )
 
     def _run(self, *arguments: str, timeout: float = 10) -> tuple[int, bytes]:
+        deadline = self._command_deadline(timeout)
         environment = {
             key: value for key, value in os.environ.items() if not key.startswith("DOCKER_")
         }
@@ -110,8 +140,9 @@ class ContainerScope:
             output = bytearray()
             os.set_blocking(process.stdout.fileno(), False)
             selector.register(process.stdout, selectors.EVENT_READ)
-            deadline = time.monotonic() + timeout
             while selector.get_map():
+                if not self._closing and self._cancel is not None and self._cancel.is_set():
+                    raise ContainerError("container startup cancelled")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ContainerError("container engine command timed out")
@@ -123,8 +154,20 @@ class ContainerScope:
                     output.extend(chunk)
                     if len(output) > MAX_REPLY:
                         raise ContainerError("container engine reply exceeded limit")
-            return process.wait(timeout=max(0.001, deadline - time.monotonic())), bytes(output)
+            while process.poll() is None:
+                if not self._closing and self._cancel is not None and self._cancel.is_set():
+                    raise ContainerError("container startup cancelled")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ContainerError("container engine command timed out")
+                try:
+                    process.wait(timeout=min(0.1, remaining))
+                except subprocess.TimeoutExpired:
+                    pass
+            return process.returncode, bytes(output)
         except BaseException:
+            if arguments[:2] in (("container", "create"), ("container", "start")):
+                self._command_uncertain = True  # A daemon mutation can finish after CLI death.
             try:
                 process.kill()  # This live, unreaped engine CLI only; never a container PID.
                 process.wait(timeout=2)
@@ -182,7 +225,7 @@ class ContainerScope:
                 raise ValueError()
             self.container_id = item["Id"]
             return dict(item)
-        except (ValueError, KeyError, IndexError, TypeError) as error:
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
             raise ContainerError("container ownership could not be verified") from error
 
     def prepare(self, invocation: Invocation) -> Invocation:
@@ -199,7 +242,7 @@ class ContainerScope:
                 or image["Config"].get("Volumes")
             ):
                 raise ValueError()
-        except (ValueError, KeyError, IndexError, TypeError) as error:
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
             raise ContainerError(
                 "pinned Linux image is unavailable or declares implicit volumes"
             ) from error
@@ -283,7 +326,7 @@ class ContainerScope:
                 volume = json.loads(raw)[0]
                 if code or volume["Driver"] != "local" or volume.get("Options"):
                     raise ValueError()
-            except (ValueError, KeyError, IndexError, TypeError) as error:
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
                 raise ContainerError(
                     "explicit credential volume must exist without driver options"
                 ) from error
@@ -312,6 +355,7 @@ class ContainerScope:
                 *self.guest_arguments[1:],
             )
         )
+        self._workspace = invocation.cwd.resolve()
         self.creation_attempted = True
         self._record("creating")  # No workload can start until identity/constraints are verified.
         code, _ = self._run(*arguments)
@@ -320,6 +364,40 @@ class ContainerScope:
                 "container creation failed; cleanup must reconcile this live scope"
             )
         item = self._inspect(self.name)
+        self._verify_boundary(item, invocation.cwd)
+        self._record("created")
+        return Invocation(
+            self.executable,
+            (
+                *self.prefix[1:],
+                "container",
+                "start",
+                "--attach",
+                "--interactive",
+                str(self.container_id),
+            ),
+            invocation.cwd,
+            invocation.size,
+            environment=ENVIRONMENT,
+        )
+
+    def _verify_boundary(self, item: dict[str, object], workspace: Path) -> None:
+        helper = Path(__file__).with_name("_container_entry.py").resolve()
+        tmpfs = {
+            "/tmp": "rw,nosuid,nodev,size=268435456,mode=1777",
+            "/home/agent": (
+                f"rw,nosuid,nodev,size=268435456,mode=0700,uid={os.getuid()},gid={os.getgid()}"
+            ),
+        }
+        client_environment = (
+            ("CODEX_HOME=/home/agent/.codex",)
+            if self.settings.credential_layout is CredentialLayout.CODEX
+            else (
+                "CLAUDE_CONFIG_DIR=/home/agent/.claude",
+                "DISABLE_AUTOUPDATER=1",
+                "DISABLE_TELEMETRY=1",
+            )
+        )
         host = item["HostConfig"]
         config = item["Config"]
         assert isinstance(host, dict) and isinstance(config, dict)
@@ -368,7 +446,7 @@ class ContainerScope:
             if len(actual) != 1 or json.loads(actual[0]) != self.seccomp:
                 raise ContainerError("engine syscall filter differs from the reviewed profile")
         expected = {
-            "/workspace": (str(invocation.cwd.resolve()), True),
+            "/workspace": (str(workspace.resolve()), True),
             "/opt/ai-orchestrator-entry.py": (str(helper), False),
         }
         bindings = [mount for mount in mounts if mount["Type"] == "bind"]
@@ -385,24 +463,11 @@ class ContainerScope:
             or volumes[0]["RW"] is not True
         ):
             raise ContainerError("unexpected credential mount")
-        self._record("created")
-        return Invocation(
-            self.executable,
-            (
-                *self.prefix[1:],
-                "container",
-                "start",
-                "--attach",
-                "--interactive",
-                str(self.container_id),
-            ),
-            invocation.cwd,
-            invocation.size,
-            environment=ENVIRONMENT,
-        )
 
     def verify_version(self, expected: str, workspace: Path) -> None:
         probe = ContainerScope(self.executable, self.settings, self.directory / "version-probe")
+        if self._launch_deadline is not None and self._cancel is not None:
+            probe.limit_launches(self._launch_deadline, self._cancel)
         self._probes.append(probe)
         try:
             invocation = probe.prepare(
@@ -421,6 +486,7 @@ class ContainerScope:
                 raise ContainerError("version probe cleanup is unresolved")
 
     def close(self) -> bool:
+        self._closing = True
         if self.removed:
             return True
         if not all(probe.close() for probe in self._probes):
@@ -485,4 +551,211 @@ class ContainerScope:
             return True
         except (OSError, ValueError, ContainerError, subprocess.SubprocessError):
             self._record("unresolved")
+            return False
+
+
+class AbandonedContainerScope(ContainerScope):
+    """Verified cleanup only; never start, attach, or execute journal arguments.
+
+    The caller supplies a database-bound workspace and currently registered settings,
+    holds exclusive supervisor ownership, and persists cleanup intent before close().
+    Legacy journals lack these bindings and require independent resolution.
+    """
+
+    def __init__(
+        self,
+        executable: Path,
+        settings: ContainerSettings,
+        directory: Path,
+        workspace: Path,
+        *,
+        state_dir: Path,
+        expected_digest: str,
+        saved_container_id: str | None = None,
+    ) -> None:
+        relative = directory.relative_to(state_dir)
+        if (
+            len(relative.parts) < 2
+            or relative.parts[0] != "containers"
+            or any(part != "version-probe" for part in relative.parts[2:])
+            or not workspace.is_relative_to(state_dir / "runs")
+        ):
+            raise ContainerError("scope is outside its registered state bindings")
+        for target in (directory, workspace):
+            for parent in reversed(target.relative_to(state_dir).parents):
+                require_private(state_dir / parent, directory=True)
+            require_private(target, directory=True)
+        require_private(directory / "docker-config", directory=True)
+        raw = read_private_file(state_dir, directory / "scope.json")
+        if len(raw) > 65536 or hashlib.sha256(raw).hexdigest() != expected_digest:
+            raise ContainerError("scope journal changed after inventory")
+        try:
+            value = json.loads(raw)
+            token = value["token"]
+            identity = value["container_id"]
+            arguments = value["guest_arguments"]
+            if (
+                value["version"] != 2
+                or value["directory"] != str(directory)
+                or value["workspace"] not in (str(workspace), None)
+                or value["socket"] != str(settings.socket)
+                or value["image"] != settings.image
+                or value["credential_layout"] != settings.credential_layout.value
+                or value["credential_volume"] != settings.credential_volume
+                or value["nested_sandbox"] is not settings.nested_sandbox
+                or value["command_cleanup_uncertain"] is not False
+                or not isinstance(token, str)
+                or not re.fullmatch(r"[0-9a-f]{32}", token)
+                or value["name"] != f"ai-orchestrator-{token}"
+                or (identity is not None and not re.fullmatch(r"[0-9a-f]{64}", identity))
+                or value["state"]
+                not in {"unallocated", "creating", "created", "removed", "unresolved"}
+                or not isinstance(arguments, list)
+                or not all(isinstance(arg, str) for arg in arguments)
+            ):
+                raise ValueError()
+            if saved_container_id is not None:
+                if not re.fullmatch(r"[0-9a-f]{64}", saved_container_id) or (
+                    identity is not None and identity != saved_container_id
+                ):
+                    raise ValueError()
+                identity = saved_container_id
+            allocated = value["state"] != "unallocated"
+            if allocated and (
+                not isinstance(value["engine_id"], str)
+                or not value["engine_id"]
+                or value["workspace"] != str(workspace)
+                or len(arguments) < 7
+                or arguments[:4]
+                != [settings.python_executable, "-I", "-B", "/opt/ai-orchestrator-entry.py"]
+                or any(not arg.isdigit() or not 1 <= int(arg) <= 65535 for arg in arguments[4:6])
+                or arguments[6] != settings.client_executable
+            ):
+                raise ValueError()
+            if not allocated and (identity is not None or arguments):
+                raise ValueError()
+            policy = nested_policy() if settings.nested_sandbox else None
+            digest = (
+                hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
+                if policy is not None
+                else None
+            )
+            if value["seccomp_sha256"] != digest and allocated:
+                raise ValueError()
+        except (ValueError, KeyError, TypeError, RecursionError) as error:
+            raise ContainerError("abandoned scope evidence is invalid or incompatible") from error
+        self._initialize(executable, settings, directory)
+        self.token, self.name = token, value["name"]
+        self.engine_id, self.container_id = value["engine_id"], identity
+        self.creation_attempted = allocated
+        self._workspace = workspace
+        self.guest_arguments = tuple(arguments)
+        self.seccomp = policy
+        self.journal_digest = expected_digest
+        self.state_dir = state_dir
+
+    def _record(self, state: str) -> None:
+        # Preserve the crash journal byte-for-byte. The recovery repository records
+        # intent and completion, including a crash after removal and before commit.
+        pass
+
+    def _lookup(self, identity: str, *, by_name: bool = False) -> list[str]:
+        code, raw = self._run(
+            "container",
+            "ls",
+            "--all",
+            "--no-trunc",
+            "--filter",
+            f"name=^/{identity}$" if by_name else f"id={identity}",
+            "--format",
+            "{{.ID}}",
+        )
+        values = raw.decode("ascii").splitlines()
+        if code or len(values) > 1 or any(not re.fullmatch(r"[0-9a-f]{64}", v) for v in values):
+            raise ContainerError("scope lookup is unavailable or contradictory")
+        if values and not by_name and values != [identity]:
+            raise ContainerError("engine returned a different immutable identity")
+        return values
+
+    def _verified(self) -> dict[str, object]:
+        self._engine()
+        try:
+            item = self._inspect(str(self.container_id))
+            assert self._workspace is not None
+            self._verify_boundary(item, self._workspace)
+            return item
+        except (ValueError, KeyError, TypeError, AttributeError, AssertionError) as error:
+            raise ContainerError("abandoned container constraints differ") from error
+
+    def prepare(self, invocation: Invocation) -> Invocation:
+        raise ContainerError("abandoned scopes cannot launch or adopt execution")
+
+    def verify_version(self, expected: str, workspace: Path) -> None:
+        raise ContainerError("abandoned scopes cannot launch probes")
+
+    def discover(self) -> bool:
+        """Read and validate a target before the owner durably saves its immutable ID.
+
+        An absent name with no saved ID cannot rule out a still pending create.
+        Keep that hold instead of certifying a momentary empty lookup as cleanup.
+        """
+        if not self.creation_attempted:
+            return False
+        self._engine()
+        found = self._lookup(self.name, by_name=True)
+        if self.container_id is None and found:
+            self.container_id = found[0]
+        if self.container_id is None:
+            raise ContainerError("partial creation has no verified immutable identity")
+        if found and found != [self.container_id]:
+            raise ContainerError("scope name was reused")
+        present = self._lookup(self.container_id)
+        if bool(found) != bool(present):
+            raise ContainerError("scope observations contradict each other")
+        if present:
+            self._verified()
+        return bool(present)
+
+    def close(self) -> bool:
+        if self.removed:
+            return True
+        try:
+            raw = read_private_file(self.state_dir, self.journal)
+            if hashlib.sha256(raw).hexdigest() != self.journal_digest:
+                raise ContainerError("scope journal changed before cleanup")
+            if not self.creation_attempted:
+                self.removed = True
+                return True
+            if self.discover():
+                assert self.container_id is not None
+                item = self._verified()
+                state = item["State"]
+                if not isinstance(state, dict) or not isinstance(state.get("Running"), bool):
+                    raise ContainerError("invalid container state")
+                if state["Running"]:
+                    if self._run("container", "stop", "--time", "1", self.container_id, timeout=5)[
+                        0
+                    ]:
+                        raise ContainerError("scope stop is unconfirmed")
+                self._verified()  # Recheck engine, ID, labels and constraints before removal.
+                if self._run("container", "rm", "--force", self.container_id, timeout=5)[0]:
+                    raise ContainerError("scope removal is unconfirmed")
+            self._engine()
+            if (
+                self._lookup(self.name, by_name=True)
+                or (self.container_id and self._lookup(self.container_id))
+                or self._command_uncertain
+            ):
+                raise ContainerError("scope absence is unconfirmed")
+            self.removed = True
+            return True
+        except (
+            OSError,
+            ValueError,
+            AssertionError,
+            KeyError,
+            TypeError,
+            ContainerError,
+            subprocess.SubprocessError,
+        ):
             return False

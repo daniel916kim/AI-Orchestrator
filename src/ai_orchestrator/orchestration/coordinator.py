@@ -23,6 +23,7 @@ from ai_orchestrator.domain.events import (
 )
 from ai_orchestrator.domain.models import Attempt
 from ai_orchestrator.domain.states import RunState, TaskState
+from ai_orchestrator.storage.recovery import require_live_request, unresolved_resource
 from ai_orchestrator.storage.repositories import Store
 
 from .scheduler import (
@@ -129,6 +130,11 @@ class Coordinator:
             self._event("coordinator_initialized", "Graph coordinator ownership recorded", at)
 
     def _capacity(self) -> Capacity:
+        recovery_available = bool(
+            self.db.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='recovery_records'"
+            ).fetchone()
+        )
         row = self.db.connection.execute(
             "SELECT * FROM coordinators WHERE run_id=?", (str(self.run_id),)
         ).fetchone()
@@ -137,27 +143,41 @@ class Coordinator:
         counts = {
             item["kind"]: item["n"]
             for item in self.db.connection.execute(
-                "SELECT kind,count(*) n FROM coordinator_work WHERE released=0 GROUP BY kind"
+                "SELECT kind,count(*) n FROM coordinator_work WHERE released=0 AND "
+                + unresolved_resource(
+                    "coordinator_work", "coordinator_work.id", available=recovery_available
+                )
+                + " GROUP BY kind"
             )
         }
         occupied = self.db.connection.execute(
-            "SELECT count(*) FROM dispatch_reservations WHERE state!='released'"
+            "SELECT count(*) FROM dispatch_reservations WHERE state!='released' AND "
+            + unresolved_resource(
+                "dispatch_reservations", "dispatch_reservations.id", available=recovery_available
+            )
         ).fetchone()[0]
-        hold = bool(
+        hold = any(
             self.db.connection.execute(
-                "SELECT 1 FROM dispatch_reservations WHERE cleanup_uncertain=1 "
-                "UNION ALL SELECT 1 FROM coordinator_work WHERE cleanup_uncertain=1 "
-                "UNION ALL SELECT 1 FROM integrations WHERE state='interrupted' "
-                "UNION ALL SELECT 1 FROM run_validations WHERE state='interrupted' "
-                "UNION ALL SELECT 1 FROM coordinators WHERE ownership_lost=1 LIMIT 1"
+                f"SELECT 1 FROM {table} WHERE {condition} AND "
+                + unresolved_resource(table, f"{table}.{key}", available=recovery_available)
+                + " LIMIT 1"
             ).fetchone()
+            is not None
+            for table, key, condition in (
+                ("dispatch_reservations", "id", "cleanup_uncertain=1"),
+                ("coordinator_work", "id", "cleanup_uncertain=1"),
+                ("integrations", "run_id", "state='interrupted'"),
+                ("run_validations", "run_id", "state='interrupted'"),
+                ("coordinators", "run_id", "ownership_lost=1"),
+            )
         )
         # Preserve the Phase 2 global cleanup fence, including evidence from runs
         # outside this graph. Running owned graph sessions already consume slots.
         for cleanup in self.db.connection.execute(
             "SELECT id,run_id,attempt_id FROM events WHERE kind='cleanup_observed' "
             "AND id IN (SELECT max(id) FROM events WHERE kind='cleanup_observed' "
-            "GROUP BY attempt_id)"
+            "GROUP BY attempt_id) AND "
+            + unresolved_resource("attempts", "events.attempt_id", available=recovery_available)
         ).fetchall():
             event = self.store.events.list(
                 UUID(cleanup["run_id"]),
@@ -172,8 +192,9 @@ class Coordinator:
             "(SELECT 1 FROM dispatch_reservations d WHERE d.attempt_id=s.attempt_id "
             "AND d.state!='released') AND (s.state IN ('starting','running') OR NOT EXISTS "
             "(SELECT 1 FROM events e WHERE e.attempt_id=s.attempt_id "
-            "AND e.kind='cleanup_observed')) "
-            "LIMIT 1"
+            "AND e.kind='cleanup_observed')) AND "
+            + unresolved_resource("sessions", "s.id", available=recovery_available)
+            + " LIMIT 1"
         ).fetchone():
             hold = True
         return Capacity(
@@ -194,7 +215,8 @@ class Coordinator:
             "SELECT s.task_id,g.handoffs_ready,g.clarification_resolved,d.id dispatch_id,"
             "d.attempt_id,d.state dispatch_state FROM submitted_tasks s "
             "JOIN task_gates g ON g.task_id=s.task_id "
-            "LEFT JOIN dispatch_reservations d ON d.task_id=s.task_id "
+            "LEFT JOIN dispatch_reservations d ON d.rowid=(SELECT max(latest.rowid) "
+            "FROM dispatch_reservations latest WHERE latest.task_id=s.task_id) "
             "WHERE s.run_id=? ORDER BY s.topological_position",
             (str(self.run_id),),
         ).fetchall():
@@ -259,6 +281,14 @@ class Coordinator:
             )
 
     def _active(self) -> None:
+        try:
+            require_live_request(self.db, "coordinators", str(self.run_id))
+        except ValueError as error:
+            raise OwnershipError("interrupted coordinator cannot resume") from error
+        from ai_orchestrator.storage.recovery import RecoveryRepository
+
+        if RecoveryRepository(self.db).has_holds():
+            raise OwnershipError("durable recovery holds block coordinator execution")
         self._owned()
         if self.db.connection.execute(
             "SELECT cancelled FROM coordinators WHERE run_id=?", (str(self.run_id),)

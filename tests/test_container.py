@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -33,6 +34,10 @@ from ai_orchestrator.transport.pty import PtyConfig, PtyTransport
 
 IMAGE = "sha256:" + "a" * 64
 CID = "b" * 64
+
+
+# Docker Desktop shares /private/tmp; a Linux engine sees the host temporary directory.
+ENGINE_TMP = "/private/tmp" if sys.platform == "darwin" else None
 
 
 class SimulatedScope(ContainerScope):
@@ -141,6 +146,40 @@ class SimulatedScope(ContainerScope):
 
 
 class ContainerTests(TestCase):
+    def test_live_startup_guard_blocks_launch_and_does_not_block_cleanup_commands(self) -> None:
+        scope = ContainerScope(
+            Path(sys.executable),
+            ContainerSettings(IMAGE, Path("/engine.sock")),
+            self.root / "guarded",
+        )
+        cancel = threading.Event()
+        cancel.set()
+        scope.limit_launches(time.monotonic() - 1, cancel)
+        with patch("ai_orchestrator.transport.container.subprocess.Popen") as launch:
+            with self.assertRaises(ContainerError):
+                scope._run("container", "create")
+            launch.assert_not_called()
+        self.assertTrue(scope.close())
+        scope.prefix = (sys.executable, "-c", "pass")
+        self.assertEqual(scope._run()[0], 0)
+
+    def test_startup_deadline_bounds_engine_command_and_preserves_mutation_uncertainty(
+        self,
+    ) -> None:
+        scope = ContainerScope(
+            Path(sys.executable),
+            ContainerSettings(IMAGE, Path("/engine.sock")),
+            self.root / "deadline",
+        )
+        scope.prefix = (sys.executable, "-c", "import time; time.sleep(10)")
+        scope.limit_launches(time.monotonic() + 0.05, threading.Event())
+        started = time.monotonic()
+        with self.assertRaises(ContainerError):
+            scope._run("container", "create")
+        self.assertLess(time.monotonic() - started, 2.5)
+        self.assertTrue(scope._command_uncertain)
+        self.assertFalse(scope.close())
+
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(temporary.cleanup)
@@ -333,7 +372,7 @@ class NativeContainerTests(TestCase):
         "opt-in candidate client version required",
     )
     def test_real_client_version_probe_is_owned_and_removed(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="ao-client-version-", dir="/private/tmp")
+        temporary = tempfile.TemporaryDirectory(prefix="ao-client-version-", dir=ENGINE_TMP)
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name).resolve()
         workspace = root / "workspace"
@@ -357,7 +396,7 @@ class NativeContainerTests(TestCase):
         "opt-in candidate client required",
     )
     def test_inner_sandbox_launches_and_denies_a_write_allowed_by_outer_mount(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="ao-inner-sandbox-", dir="/private/tmp")
+        temporary = tempfile.TemporaryDirectory(prefix="ao-inner-sandbox-", dir=ENGINE_TMP)
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name).resolve()
         workspace = root / "workspace"
@@ -401,7 +440,7 @@ class NativeContainerTests(TestCase):
     def test_escaped_tools_die_after_client_and_attach_cli_death_without_harming_control(
         self,
     ) -> None:
-        root = Path(tempfile.mkdtemp(prefix="ao-container-test-", dir="/private/tmp"))
+        root = Path(tempfile.mkdtemp(prefix="ao-container-test-", dir=ENGINE_TMP))
         self.addCleanup(shutil.rmtree, root)
         workspace = root / "workspace"
         workspace.mkdir(mode=0o700)

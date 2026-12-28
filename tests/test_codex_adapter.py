@@ -375,6 +375,39 @@ class CodexAdapterTests(unittest.TestCase):
                 self.feed(adapter, START + body + COMPLETE, eof=True)
                 self.assertEqual(adapter.completion, CompletionState.AMBIGUOUS)
 
+    def test_file_change_items_are_supported_and_failures_block_acceptance(self) -> None:
+        def change(event: str, status: str, kind: str = "add") -> bytes:
+            item = {
+                "id": "f",
+                "type": "file_change",
+                "changes": [{"path": "/workspace/result.txt", "kind": kind}],
+                "status": status,
+            }
+            return record({"type": event, "item": item})
+
+        started = change("item.started", "in_progress")
+        done = change("item.completed", "completed")
+        for body, failed in (
+            (done, False),
+            (started + done, False),
+            (change("item.completed", "failed"), True),
+        ):
+            with self.subTest(body=body):
+                adapter = self.prepared()
+                self.feed(adapter, START + body + COMPLETE, eof=True)
+                self.assertEqual(adapter.completion, CompletionState.CONFIRMED)
+                self.assertEqual(adapter.failure is not None, failed)
+        for body in (
+            started,
+            done + done,
+            change("item.completed", "in_progress"),
+            change("item.completed", "completed", "rename"),
+        ):
+            with self.subTest(body=body):
+                adapter = self.prepared()
+                self.feed(adapter, START + body + COMPLETE, eof=True)
+                self.assertEqual(adapter.completion, CompletionState.AMBIGUOUS)
+
     def test_known_item_update_and_extra_metadata_fields_are_supported(self) -> None:
         adapter = self.prepared()
         start = record(

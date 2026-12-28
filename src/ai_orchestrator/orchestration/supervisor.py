@@ -1,4 +1,4 @@
-"""Single-owner detached execution service. Crash reconciliation is deliberately manual."""
+"""Single-owner detached execution service with durable startup recovery inventory."""
 
 import argparse
 import asyncio
@@ -17,7 +17,16 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from ai_orchestrator.config import AppConfig, ConfigurationError, load_config
+from ai_orchestrator.domain.events import (
+    CleanupObserved,
+    Diagnostic,
+    EventScope,
+    EventSource,
+    ExecutionTimingObserved,
+    Observation,
+)
 from ai_orchestrator.domain.models import Capability
+from ai_orchestrator.domain.states import AttemptState, RunState, TaskState
 from ai_orchestrator.execution import ExecutionRequest, UserInput
 from ai_orchestrator.storage.database import Database
 from ai_orchestrator.storage.history import client_identity, inspect_run, list_runs
@@ -41,6 +50,7 @@ from .ipc import (
     send,
 )
 from .pool import RunPool
+from .reconciliation import Reconciliation
 from .submission import (
     MAX_SPEC_BYTES,
     PreparedSubmission,
@@ -53,6 +63,7 @@ from .validation import ResultValidator
 
 TERMINAL_RUNS = "'succeeded','failed','cancelled','interrupted'"
 MAX_CONNECTIONS = 32
+SHUTDOWN_SECONDS = 60.0
 
 
 def configuration_digest(config: AppConfig) -> str:
@@ -87,6 +98,9 @@ class Supervisor:
         backend: PtyExecutionBackend | None = None,
         validator: ResultValidator | None = None,
     ) -> None:
+        from .maintenance import require_no_pending_cleanup
+
+        require_no_pending_cleanup(store)
         self.config = config
         self.store = store
         self.backend = backend or PtyExecutionBackend(store)
@@ -99,20 +113,12 @@ class Supervisor:
         self.handle: PtyExecutionHandle | None = None
         self.pool: RunPool | None = None
         self.admitting = False
-        self.reconciliation_required = bool(
-            store.db.connection.execute(
-                f"SELECT 1 FROM runs WHERE state NOT IN ({TERMINAL_RUNS}) LIMIT 1"
-            ).fetchone()
-            or store.db.connection.execute(
-                "SELECT 1 FROM start_requests WHERE response IS NULL "
-                "UNION ALL SELECT 1 FROM dispatch_reservations WHERE state!='released' "
-                "UNION ALL SELECT 1 FROM coordinator_work WHERE released=0 "
-                "UNION ALL SELECT 1 FROM integrations "
-                "WHERE state IN ('preparing','running','interrupted') "
-                "UNION ALL SELECT 1 FROM run_validations WHERE state IN ('running','interrupted') "
-                "UNION ALL SELECT 1 FROM coordinators WHERE ownership_lost=1 LIMIT 1"
-            ).fetchone()
-        )
+        self.shutdown_job: asyncio.Task[None] | None = None
+        self.recovery = Reconciliation(store, self.instance_id)
+        self.recovery.startup()
+        self.recovery.reconcile_containers(config)
+        self.recovery.inspect_git_effects()
+        self.reconciliation_required = self.recovery.records.has_holds()
 
         try:
             self.backend.require_capacity()
@@ -136,6 +142,41 @@ class Supervisor:
         ready = self.ready
         try:
             prepared = await asyncio.to_thread(self._prepare, spec)
+            if self.stopping.is_set() or self.shutdown_job is not None:
+                with self.store.db.transaction():
+                    self.store.attempts.update(
+                        prepared.attempt,
+                        prepared.attempt.transition(AttemptState.CANCELLED),
+                        at=_now(),
+                    )
+                    self.store.tasks.transition(prepared.task, TaskState.CANCELLED, at=_now())
+                    self.store.runs.transition(prepared.run, RunState.CANCELLED, at=_now())
+                    for payload in (
+                        CleanupObserved(True, True, True),
+                        ExecutionTimingObserved(0, stopped=True),
+                    ):
+                        self.store.events.append(
+                            Observation(
+                                EventScope.for_attempt(prepared.attempt.owner, prepared.session.id),
+                                payload,
+                                _now(),
+                                EventSource.ENGINE,
+                            )
+                        )
+                    self.store.events.append(
+                        Observation(
+                            EventScope(prepared.run.id),
+                            Diagnostic(
+                                "cancellation_requested", "Shutdown fenced prepared execution"
+                            ),
+                            _now(),
+                            EventSource.ENGINE,
+                        )
+                    )
+                response = _reply(identity, error="submission_rejected")
+                self._remember(identity, response)
+                ready.set_result(response)
+                return
             request = ExecutionRequest(
                 prepared.task,
                 prepared.attempt,
@@ -208,6 +249,8 @@ class Supervisor:
             self.pool = RunPool(
                 self.config, self.store, self.backend, self.validator, coordinator, spec
             )
+            if self.stopping.is_set() or self.shutdown_job is not None:
+                self.pool.request_cancel()
             self.job = asyncio.create_task(self.pool.run())
             self.job.add_done_callback(self._job_finished)
             row = self.store.db.connection.execute(
@@ -312,6 +355,42 @@ class Supervisor:
     ) -> dict[str, object]:
         if method == "start":
             return await self._start(identity, params)
+        if method == "recovery_inspect":
+            _fields(params, {"run_id", "after"})
+            recovery_run_id = (
+                None if params["run_id"] is None else str(identifier(params["run_id"]))
+            )
+            after = "" if params["after"] == "" else str(identifier(params["after"]))
+            return _reply(
+                identity, result=self.recovery.records.inspect(run_id=recovery_run_id, after=after)
+            )
+        if method == "recovery_reconcile":
+            _fields(params, {"recovery_id", "expected_revision"})
+            recovery_id = str(identifier(params["recovery_id"]))
+            revision = params["expected_revision"]
+            if type(revision) is not int or revision < 0:
+                raise ProtocolError("invalid recovery revision")
+            if self.admitting or (self.job is not None and not self.job.done()):
+                return _reply(identity, error="busy")
+            try:
+                record = self.recovery.reconcile(recovery_id, revision, config=self.config)
+            except ValueError:
+                return _reply(identity, error="cleanup_unresolved")
+            self.reconciliation_required = self.recovery.records.has_holds()
+            try:
+                self.backend.require_capacity()
+            except RuntimeError:
+                self.reconciliation_required = True
+            from dataclasses import asdict
+
+            return _reply(
+                identity,
+                result={
+                    "version": 1,
+                    "record": asdict(record),
+                    "reconciliation_required": self.reconciliation_required,
+                },
+            )
         if method == "status":
             _fields(params, set())
             result: object = {
@@ -361,6 +440,8 @@ class Supervisor:
                 ),
                 "active": self.job is not None and not self.job.done(),
                 "reconciliation_required": self.reconciliation_required,
+                "recovery_hold_count": self.recovery.records.inspect()["hold_count"],
+                "recovery": self.recovery.records.inspect(),
                 "stopping": self.stopping.is_set(),
             }
         elif method == "list":
@@ -497,6 +578,10 @@ class Supervisor:
                 except RuntimeError:
                     return _reply(identity, error="cleanup_unresolved")
             self.stopping.set()
+            if self.pool is not None:
+                self.pool.request_cancel()
+            elif self.handle is not None:
+                await self.handle.cancel("supervisor shutdown")
             result = {"acknowledged": True}
         else:
             return _reply(identity, error="unsupported_operation")
@@ -517,7 +602,7 @@ class Supervisor:
         await send(writer, _reply(identity, result={"subscribed": True}, version=version))
         disconnected = asyncio.create_task(reader.read(1))
         try:
-            while not disconnected.done() and not self.stopping.is_set():
+            while not disconnected.done():
                 # Query committed rows after the last sent ID on every iteration.
                 # There is no in-memory replay/live handoff and no subscriber queue.
                 events = self.store.events.list(run_id, after_id=cursor, limit=32)
@@ -548,14 +633,14 @@ class Supervisor:
     async def connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()
         assert task is not None
-        if len(self.connections) >= MAX_CONNECTIONS or self.stopping.is_set():
+        if len(self.connections) >= MAX_CONNECTIONS:
             writer.close()
             return
         self.connections.add(task)
         owner = uuid4()
         claims: set[UUID] = set()
         try:
-            while not self.stopping.is_set():
+            while True:
                 identity = str(uuid4())
                 message = await receive(reader, idle=True)
                 version = VERSION
@@ -568,7 +653,7 @@ class Supervisor:
                     assert isinstance(requested_version, int)
                     version = requested_version
                     identity = str(identifier(message["id"]))
-                    if version not in {1, 2}:
+                    if version not in {1, 2, 3}:
                         await send(
                             writer, _reply(identity, error="unsupported_version", version=version)
                         )
@@ -576,6 +661,11 @@ class Supervisor:
                     method, params = message["method"], message["params"]
                     if not isinstance(method, str) or not isinstance(params, dict):
                         raise ProtocolError("invalid request")
+                    if method in {"recovery_inspect", "recovery_reconcile"} and version != 3:
+                        await send(
+                            writer, _reply(identity, error="unsupported_operation", version=version)
+                        )
+                        continue
                     if (
                         method
                         in {
@@ -587,7 +677,9 @@ class Supervisor:
                         }
                         and message["version"] != 2
                     ):
-                        await send(writer, _reply(identity, error="unsupported_operation"))
+                        await send(
+                            writer, _reply(identity, error="unsupported_operation", version=version)
+                        )
                         continue
                     if method == "subscribe":
                         await self._subscribe(identity, params, reader, writer, message["version"])
@@ -624,6 +716,53 @@ class Supervisor:
             finally:
                 self.connections.discard(task)
 
+    async def _shutdown_owned(self) -> None:
+        # Keep the listener available while joining admission, checks and transports.
+        if self.pool is not None:
+            self.pool.request_cancel()
+        while self.admitting:
+            await asyncio.sleep(0.02)
+        if self.pool is not None:
+            await self.pool.close()
+            if self.job is not None:
+                await asyncio.gather(self.job, return_exceptions=True)
+        elif self.job is not None and not self.job.done():
+            if self.ready is not None:
+                await asyncio.shield(self.ready)
+            if self.handle is not None:
+                await self.handle.cancel("supervisor shutdown")
+            self.job.cancel()
+            await asyncio.gather(self.job, return_exceptions=True)
+        await self.backend.aclose()
+        if self.handle is not None:
+            self.backend.require_capacity()
+
+    async def _bounded_shutdown(self) -> None:
+        if self.shutdown_job is None or (
+            self.shutdown_job.done() and self.shutdown_job.exception() is not None
+        ):
+            self.shutdown_job = asyncio.create_task(self._shutdown_owned())
+        try:
+            await asyncio.wait_for(asyncio.shield(self.shutdown_job), SHUTDOWN_SECONDS)
+        except TimeoutError:
+            # Do not cancel a worker join or abandon live cleanup authority on timeout.
+            self.reconciliation_required = True
+            with self.store.db.transaction():
+                for row in self.store.db.connection.execute(
+                    f"SELECT id FROM runs WHERE state NOT IN ({TERMINAL_RUNS})"
+                ).fetchall():
+                    self.store.events.append(
+                        Observation(
+                            EventScope(UUID(row[0])),
+                            Diagnostic(
+                                "shutdown_cleanup_unresolved", "Shutdown cleanup deadline exceeded"
+                            ),
+                            _now(),
+                            EventSource.ENGINE,
+                        )
+                    )
+            raise
+
     async def serve(self, ownership: Ownership) -> None:
         listener = ownership.listener()
         try:
@@ -642,24 +781,7 @@ class Supervisor:
             while True:
                 await self.stopping.wait()
                 try:
-                    # Admission and preparation retain ownership until their worker joins.
-                    while self.admitting:
-                        await asyncio.sleep(0.02)
-                    if self.pool is not None:
-                        await self.pool.close()
-                        if self.job is not None:
-                            await asyncio.gather(self.job, return_exceptions=True)
-                    elif self.job is not None and not self.job.done():
-                        if self.ready is not None:
-                            await asyncio.shield(self.ready)
-                        if self.handle is not None:
-                            await self.handle.cancel("supervisor shutdown")
-                        self.job.cancel()
-                        await asyncio.gather(self.job, return_exceptions=True)
-                    # Backend close joins the worker; validation cancellation waits for checks.
-                    await self.backend.aclose()
-                    if self.handle is not None:
-                        self.backend.require_capacity()
+                    await self._bounded_shutdown()
                 except Exception:
                     self.reconciliation_required = True
                     self.stopping.clear()
@@ -740,10 +862,17 @@ async def ensure_running(
                     if os.fstat(fd).st_nlink != 1:
                         raise PermissionError("service log must not have hard links")
                     process = subprocess.Popen(
-                        command,
+                        (
+                            sys.executable,
+                            "-m",
+                            "ai_orchestrator.transport._service_log",
+                            str(fd),
+                            *command,
+                        ),
                         stdin=subprocess.DEVNULL,
-                        stdout=fd,
-                        stderr=fd,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        pass_fds=(fd,),
                         start_new_session=True,
                         close_fds=True,
                     )
