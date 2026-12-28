@@ -361,9 +361,11 @@ def prepare_submission(
         raise SpecificationError("workspace preparation cannot hold an outer database transaction")
     if dispatch is not None:
         reserved = store.db.connection.execute(
-            "SELECT d.*,c.cancelled,c.ownership_lost,r.repository "
+            "SELECT d.*,c.cancelled,c.ownership_lost,"
+            "coalesce(r.repository,p.repository) repository "
             "FROM dispatch_reservations d JOIN coordinators c ON c.run_id=d.run_id "
-            "JOIN run_submissions r ON r.run_id=d.run_id WHERE d.id=?",
+            "LEFT JOIN run_submissions r ON r.run_id=d.run_id "
+            "LEFT JOIN planning_runs p ON p.run_id=d.run_id WHERE d.id=?",
             (str(dispatch.id),),
         ).fetchone()
         if (
@@ -379,12 +381,18 @@ def prepare_submission(
             or store.tasks.get(dispatch.task_id).specification_digest != spec.fingerprint()
         ):
             raise SpecificationError("preparation requires the unchanged admitted reservation")
+    role = dispatch is not None and store.tasks.get(dispatch.task_id).role.value != "worker"
     selected_name = spec.client_profile
     evidence = None
     if dispatch is not None:
         selected = store.db.connection.execute(
             "SELECT evidence FROM client_selections WHERE task_id=?", (str(dispatch.task_id),)
         ).fetchone()
+        if selected is None and role:
+            selected = store.db.connection.execute(
+                "SELECT selection evidence FROM role_executions WHERE task_id=?",
+                (str(dispatch.task_id),),
+            ).fetchone()
         if selected is not None:
             evidence = json.loads(selected["evidence"])
             selected_name = str(evidence["selected_profile"])
@@ -409,7 +417,10 @@ def prepare_submission(
     revision = spec.base_revision
     if dispatch is not None:
         revision = store.db.connection.execute(
-            "SELECT base_commit FROM run_submissions WHERE run_id=?", (str(dispatch.run_id),)
+            "SELECT base_commit FROM "
+            + ("planning_runs" if role else "run_submissions")
+            + " WHERE run_id=?",
+            (str(dispatch.run_id),),
         ).fetchone()[0]
     snapshot = inspect_repository(spec.repository, revision)
     now = datetime.now(UTC)
@@ -448,13 +459,22 @@ def prepare_submission(
             raise SpecificationError(
                 "reserved final-message file already exists in the selected snapshot"
             )
-        prompt = focused_brief(
-            spec,
-            setup.workspace,
-            instruction_files(setup.workspace.path),
-            container=profile.container is not None,
+        prompt = (
+            spec.brief
+            if role
+            else focused_brief(
+                spec,
+                setup.workspace,
+                instruction_files(setup.workspace.path),
+                container=profile.container is not None,
+            )
         )
-        if dispatch is not None:
+        if role and any(
+            (setup.workspace.path / path).exists() or (setup.workspace.path / path).is_symlink()
+            for path in spec.artifact_paths
+        ):
+            raise SpecificationError("role output already exists in the recorded base")
+        if dispatch is not None and not role:
             from .clarification import Clarifications
             from .coordinator import Coordinator
             from .handoffs import HandoffError, Handoffs

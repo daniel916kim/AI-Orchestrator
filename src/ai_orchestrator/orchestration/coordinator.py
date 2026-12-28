@@ -379,6 +379,62 @@ class Coordinator:
                 self.store.runs.transition(run, RunState.RUNNING, at=at)
             return tuple(dispatches)
 
+    def reserve_role(self, task_id: UUID, *, at: datetime) -> Dispatch | None:
+        """Reserve an authorized internal role through the ordinary capacity ledger."""
+        with self._transaction():
+            self._active()
+            row = self.db.connection.execute(
+                "SELECT r.role,p.phase FROM role_executions r JOIN planning_runs p "
+                "ON p.run_id=r.run_id WHERE r.task_id=? AND r.run_id=?",
+                (str(task_id), str(self.run_id)),
+            ).fetchone()
+            if row is None or row["phase"] != (
+                "planning" if row["role"] == "planner" else "synthesis"
+            ):
+                raise ValueError("role is outside its authorized phase")
+            task = self.store.tasks.get(task_id)
+            if task.state is not TaskState.PENDING:
+                raise ValueError("role has already been reserved")
+            capacity = self._capacity()
+            if (
+                capacity.cleanup_hold
+                or capacity.occupied_sessions >= capacity.sessions
+                or capacity.occupied_preparations >= capacity.preparation_workers
+            ):
+                return None
+            dispatch = Dispatch(
+                uuid4(), self.run_id, task_id, uuid4(), uuid4(), uuid4(), "preparing"
+            )
+            self.db.connection.execute(
+                "INSERT INTO dispatch_reservations(id,payload_version,run_id,task_id,"
+                "attempt_id,workspace_id,session_id,state) VALUES (?,1,?,?,?,?,?,'preparing')",
+                tuple(
+                    map(
+                        str,
+                        (
+                            dispatch.id,
+                            self.run_id,
+                            task_id,
+                            dispatch.attempt_id,
+                            dispatch.workspace_id,
+                            dispatch.session_id,
+                        ),
+                    )
+                ),
+            )
+            self.db.connection.execute(
+                "INSERT INTO coordinator_work(id,run_id,dispatch_id,kind) "
+                "VALUES (?,?,?,'preparation')",
+                tuple(map(str, (dispatch.id, self.run_id, dispatch.id))),
+            )
+            task = self.store.tasks.transition(task, TaskState.READY, at=at)
+            self.store.tasks.transition(task, TaskState.RUNNING, at=at)
+            run = self.store.runs.get(self.run_id)
+            if run.state is RunState.PENDING:
+                self.store.runs.transition(run, RunState.RUNNING, at=at)
+            self._event("role_reserved", row["role"], at, task_id)
+            return dispatch
+
     def set_gates(
         self,
         task_id: UUID,

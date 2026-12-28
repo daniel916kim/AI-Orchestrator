@@ -31,7 +31,9 @@ from .handoffs import verified_bytes
 from .planning import load_proposal, normalize_authority, parse_goal, proposal_graph
 from .submission import (
     AdmittedSubmission,
+    LimitOverrides,
     RunSpec,
+    TaskSpec,
     materialize_graph,
     persist_selections,
     select_graph,
@@ -156,8 +158,44 @@ class Planning:
         self.coordinator._active()
         require_live_request(self.db, "planning_runs", str(self.run_id))
 
-    def _settled(self) -> None:
+    def _settled(self, role_reservation: tuple[UUID, UUID, UUID] | None = None) -> None:
         capacity = self.coordinator._capacity()
+        if role_reservation is not None:
+            dispatch_id, validation_id, git_id = map(str, role_reservation)
+            dispatch = self.db.connection.execute(
+                "SELECT d.attempt_id FROM dispatch_reservations d JOIN role_executions r "
+                "ON r.task_id=d.task_id WHERE d.id=? AND d.run_id=? AND r.role='planner' "
+                "AND d.state IN ('running','cleanup') AND d.cleanup_uncertain=0",
+                (dispatch_id, str(self.run_id)),
+            ).fetchone()
+            work = self.db.connection.execute(
+                "SELECT id,kind,dispatch_id FROM coordinator_work WHERE run_id=? AND released=0",
+                (str(self.run_id),),
+            ).fetchall()
+            cleanup = (
+                None
+                if dispatch is None
+                else self.db.connection.execute(
+                    "SELECT payload FROM events WHERE attempt_id=? AND kind='cleanup_observed' "
+                    "ORDER BY id DESC LIMIT 1",
+                    (dispatch["attempt_id"],),
+                ).fetchone()
+            )
+            if (
+                dispatch is None
+                or cleanup is None
+                or json.loads(cleanup[0])
+                != {"group_absent": True, "descriptors_closed": True, "tool_cleanup_verified": True}
+                or {(row["id"], row["kind"], row["dispatch_id"]) for row in work}
+                != {(validation_id, "validation", dispatch_id), (git_id, "git", None)}
+                or capacity.cleanup_hold
+                or capacity.occupied_sessions != 1
+                or capacity.occupied_preparations
+                or capacity.occupied_validations != 1
+                or capacity.occupied_git != 1
+            ):
+                raise StaleRecord("role validation requires its exact cleaned reservation")
+            return
         if (
             capacity.cleanup_hold
             or capacity.occupied_sessions
@@ -201,7 +239,11 @@ class Planning:
         return authority
 
     def prepare_role(
-        self, role: SessionRole, *, provenance: dict[str, object] | None = None
+        self,
+        role: SessionRole,
+        *,
+        provenance: dict[str, object] | None = None,
+        brief: str | None = None,
     ) -> Task:
         """Allocate an internal task identity using ordinary attempt/workspace ownership."""
         v.enum(role, SessionRole, "session role")
@@ -221,14 +263,31 @@ class Planning:
         selection = select_profile(
             self.config, contract.profile, (), spec.requirements, verify_native=True
         )
+        execution = (
+            None
+            if brief is None
+            else TaskSpec(
+                repository=spec.repository,
+                base_revision=spec.base_revision,
+                brief=brief,
+                artifact_paths=(
+                    "proposal.json" if role is SessionRole.PLANNER else "synthesis.json",
+                ),
+                client_profile=contract.profile,
+                requirements=spec.requirements,
+                schema_version=3,
+                limits=LimitOverrides(active_seconds_per_task=contract.active_seconds),
+            )
+        )
         task = Task(
             uuid4(),
             self.run_id,
-            spec.goal,
+            brief if brief is not None else spec.goal,
             CompletionCriteria(
                 ("proposal.json" if role is SessionRole.PLANNER else "synthesis.json",)
             ),
             role=role,
+            specification_digest=None if execution is None else execution.fingerprint(),
         )
         with self.db.transaction() as connection:
             self._active()
@@ -239,7 +298,10 @@ class Planning:
                 (str(self.run_id), role.value),
             ).fetchone()
             if saved:
-                if saved["provenance"] != evidence:
+                if saved["provenance"] != evidence or (
+                    brief is not None
+                    and self.store.tasks.get(UUID(saved["task_id"])).brief != brief
+                ):
                     raise StaleRecord("role provenance changed")
                 return self.store.tasks.get(UUID(saved["task_id"]))
             try:
@@ -324,13 +386,16 @@ class Planning:
             self.db.paths.root, row["artifact_path"], row["artifact_bytes"], row["artifact_digest"]
         )
 
-    def validate(self, proposal_id: UUID) -> None:
+    def validate(
+        self, proposal_id: UUID, *, role_reservation: tuple[UUID, UUID, UUID] | None = None
+    ) -> None:
         """Save independent structural/selection evidence; failed evidence remains failed."""
         if self.db.connection.in_transaction:
             raise SpecificationError("proposal validation requires independent transactions")
         operation = uuid4()
         with self.db.transaction():
             self._active()
+            self._settled(role_reservation)
             row = self.records.proposal(self.run_id, proposal_id)
             if row["validation"] is not None:
                 return
@@ -366,7 +431,7 @@ class Planning:
             raise
         with self.db.transaction() as connection:
             self._active()
-            self._settled()
+            self._settled(role_reservation)
             self._artifact(row)
             current = self.records.get(self.run_id)
             self.records.transition(

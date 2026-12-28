@@ -103,6 +103,8 @@ to 32 KiB and JSON nesting to 16. A proposal uses schema version 1 and supplies 
 briefs, outputs, dependencies, artifact bindings, profile preferences and named
 check references. Required checks are inherited; generated commands or policy
 settings are rejected. Structural validity does not establish goal adequacy.
+`context` contains explicitly selected text excerpts, framed as untrusted input
+with saved reference/digest provenance; configuration and transcripts are not collected.
 
 ## Client selection
 

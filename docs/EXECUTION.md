@@ -32,7 +32,12 @@ Cancellation/ownership loss fences new work and late callbacks. See [retry polic
 envelope without tasks. `Planning` records role identities, captures and validates
 proposals, then accepts or rejects an exact proposal ID/revision/digest. Acceptance
 writes the worker graph into the same run in one transaction; repeats return the
-saved result. No planner or synthesis client launches yet.
+saved result. `PlannerExecution` runs the planner through shared reservations,
+registered profiles, isolated preparation and the PTY backend. Its bounded brief
+records context digests; only a declared regular `proposal.json` is captured after
+completion and confirmed cleanup. Unexpected workspace edits fail validation and
+never produce integration bundles. Review releases the cleaned planner capacity;
+CLI goal submission and synthesis execution remain pending.
 
 Cancellation or rejection before workers start ends the run. Restart preserves
 proposals and any accepted graph as interrupted and never dispatches them.
