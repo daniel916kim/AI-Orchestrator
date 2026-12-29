@@ -17,11 +17,18 @@ fail before spawn or retain inspection without guessed input.
 Safe/restricted/manual controls expose only Read/Write/Edit, disable settings,
 customizations/slash commands/external MCP and preallow no write. Approval matches
 the selected one-file creation dialog to an exact declared artifact; automatic-edit
-approval is never selected. Runtime/permission gates apply independently of
+approval is never selected. Long creation previews require the recognized footer
+menu and exact declared filename even when the title has scrolled out of view.
+Runtime/permission gates apply independently of
 configured capabilities. Strict repository-only reads/network denial remain
 rejected. Usage/cost is unknown; a usage requirement rejects this mode.
 
 ## Observation and control
+
+The recognized main interface confirms startup while Claude generates output.
+Submission remains separate and is observed at the first declared-file write
+prompt. Active-time limits continue to apply; readiness grants no tool approval
+or completion intent.
 
 Pinned pyte reconstructs a fixed 24×80 screen with bounded UTF-8, escape strings,
 graphemes and display state. Titles/keyboard queries cannot cause input. Private

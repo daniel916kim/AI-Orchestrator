@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import test_integration
 import test_storage
+from fixtures.schema import PLANNING_DOWNGRADE
 from test_supervisor import SupervisorFixture
 
 from ai_orchestrator.domain.events import CleanupObserved, EventScope, EventSource, Observation
@@ -348,7 +349,7 @@ class CoordinatorRequestRecoveryTests(test_integration.IntegrationFixture):
     def test_offline_phase_four_graph_history_remains_readable_without_migration(self) -> None:
         coordinator, _ = self.graph(count=1)
         self.db.connection.executescript(
-            "DROP TABLE recovery_events; DROP TABLE recovery_records; "
+            PLANNING_DOWNGRADE + "DROP TABLE recovery_events; DROP TABLE recovery_records; "
             "DROP TABLE supervisor_instances; DROP TABLE startup_retries; DROP TABLE data_cleanup; "
             "DELETE FROM schema_migrations WHERE version>=10; PRAGMA user_version=9;"
         )

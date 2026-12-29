@@ -17,14 +17,18 @@ class ManualInputMode:
 
     encode_input supplies the verified framing; no raw terminal control API exists.
     Completion confirmation records intent but still requires exit and cleanup.
+    An opted-in identity observation can confirm interface startup independently
+    of task submission; it never authorizes input or establishes completion.
     """
 
     completion_confirmation: bool = False
     staged_completion: bool = False
+    identity_confirms_startup: bool = False
 
     def __post_init__(self) -> None:
         v.boolean(self.completion_confirmation, "completion_confirmation")
         v.boolean(self.staged_completion, "staged_completion")
+        v.boolean(self.identity_confirms_startup, "identity_confirms_startup")
         if self.staged_completion and not self.completion_confirmation:
             raise ValueError("staged completion requires explicit confirmation")
 

@@ -1,0 +1,16 @@
+{
+  "schema_version": 4,
+  "goal": "Write two independent design notes and a comparison using their declared artifacts.",
+  "repository": "..",
+  "base_revision": "HEAD",
+  "allowed_profiles": ["codex-linux"],
+  "planner": {"profile": "codex-linux", "active_seconds": 300},
+  "synthesis": {"profile": "codex-linux", "active_seconds": 300},
+  "requirements": {"forced_cleanup": true},
+  "checks": [],
+  "required_checks": [],
+  "combined_checks": [],
+  "limits": {"max_sessions": 2, "active_seconds_per_task": 600},
+  "planning_limits": {"max_tasks": 3, "max_edges": 2},
+  "acceptance_mode": "review"
+}

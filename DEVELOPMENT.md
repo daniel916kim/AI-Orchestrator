@@ -65,8 +65,9 @@ client-version/sandbox-helper checks do not submit model tasks.
 Real-client probes and acceptance are separate deliberate operations using
 existing authentication and private disposable repositories. Follow the
 [acceptance runbook](docs/CLI_ACCEPTANCE.md); preparation alone is not acceptance.
-Keep original failed evidence and distinguish deterministic injection from real
-client/platform support.
+The planning drivers prepare bounded goals and audit exact proposals, handoffs and
+synthesis through the production CLI. Keep original failed evidence and distinguish
+deterministic injection from real client/platform support.
 
 ## Source layout
 

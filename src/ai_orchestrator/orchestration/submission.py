@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import re
 import stat
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
@@ -27,11 +26,21 @@ from ai_orchestrator.domain.models import (
     ClientProfile,
     CompletionCriteria,
     Run,
-    RunLimits,
     Session,
     Task,
     TerminalSize,
     Workspace,
+)
+from ai_orchestrator.domain.specifications import ArtifactBinding as ArtifactBinding
+from ai_orchestrator.domain.specifications import ArtifactRule as ArtifactRule
+from ai_orchestrator.domain.specifications import CheckSpec as CheckSpec
+from ai_orchestrator.domain.specifications import LimitOverrides as LimitOverrides
+from ai_orchestrator.domain.specifications import SpecificationError as SpecificationError
+from ai_orchestrator.domain.specifications import (
+    _file_reference,
+    _key,
+    _object,
+    _text,
 )
 from ai_orchestrator.domain.states import TaskState
 from ai_orchestrator.storage.repositories import Store
@@ -50,32 +59,6 @@ MAX_SPEC_BYTES = 128 * 1024
 FINAL_MESSAGE = FINAL_MESSAGE_FILENAME
 
 
-class SpecificationError(ValueError):
-    """Malformed task specification, without echoing sensitive values."""
-
-
-def _object(value: object, allowed: set[str]) -> dict[str, object]:
-    if not isinstance(value, Mapping) or any(key not in allowed for key in value):
-        raise SpecificationError("object contains unknown fields or is not a mapping")
-    return dict(value)
-
-
-def _text(value: object) -> str:
-    v.text(value, "specification field")
-    assert isinstance(value, str)
-    return value
-
-
-def _file_reference(value: str) -> None:
-    v.relative_path(value, "workspace file")
-    if any(
-        part.casefold() in {".git", ".ai-orchestrator", FINAL_MESSAGE} for part in Path(value).parts
-    ):
-        raise SpecificationError(
-            "output/check paths cannot target reserved application or Git files"
-        )
-
-
 def _profile_name(value: object, routing: bool) -> str:
     if routing and value == "":
         return ""
@@ -90,116 +73,6 @@ def _candidates(value: object) -> tuple[str, ...]:
     if len(result) > 64:
         raise SpecificationError("too many client candidates")
     return result
-
-
-@dataclass(frozen=True, slots=True)
-class CheckSpec:
-    name: str
-    argv: tuple[str, ...]
-    cwd: str = "."
-    timeout_seconds: float = 60
-    expected_exit_code: int = 0
-
-    def __post_init__(self) -> None:
-        v.text(self.name, "check name")
-        if not isinstance(self.argv, tuple) or not self.argv:
-            raise SpecificationError("check argv must be a nonempty tuple")
-        for argument in self.argv:
-            v.text(argument, "check argument", empty=True)
-        if not self.argv[0].strip() or self.argv[0].startswith("-"):
-            raise SpecificationError("check argv must start with an executable")
-        if self.cwd != ".":
-            _file_reference(self.cwd)
-        v.number(self.timeout_seconds, "check deadline")
-        if self.timeout_seconds <= 0:
-            raise SpecificationError("check deadline must be positive")
-        v.integer(self.expected_exit_code, "expected exit code", minimum=0)
-        if self.expected_exit_code > 255:
-            raise SpecificationError("expected exit code must be between 0 and 255")
-
-    @classmethod
-    def from_mapping(cls, value: object) -> "CheckSpec":
-        data = _object(value, {"name", "argv", "cwd", "timeout_seconds", "expected_exit_code"})
-        argv = data["argv"]
-        if not isinstance(argv, list):
-            raise SpecificationError("check argv must be an array")
-        timeout = data.get("timeout_seconds", 60)
-        code = data.get("expected_exit_code", 0)
-        v.number(timeout, "check deadline")
-        v.integer(code, "expected exit code", minimum=0)
-        assert isinstance(timeout, (float, int)) and isinstance(code, int)
-        return cls(
-            _text(data["name"]),
-            tuple(_text(arg) if arg != "" else "" for arg in argv),
-            _text(data.get("cwd", ".")),
-            float(timeout),
-            code,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class ArtifactRule:
-    path: str
-    expected_text: str | None = None
-    expected_sha256: str | None = None
-    max_bytes: int = 16 * 1024 * 1024
-
-    def __post_init__(self) -> None:
-        _file_reference(self.path)
-        v.integer(self.max_bytes, "artifact byte limit", minimum=0)
-        if self.expected_text is not None:
-            v.text(self.expected_text, "expected artifact text", empty=True)
-            self.expected_text.encode("utf-8")
-        if self.expected_sha256 is not None:
-            if (
-                not isinstance(self.expected_sha256, str)
-                or len(self.expected_sha256) != 64
-                or any(c not in "0123456789abcdef" for c in self.expected_sha256)
-            ):
-                raise SpecificationError("expected artifact hash must be lowercase SHA-256 hex")
-
-    @classmethod
-    def from_mapping(cls, value: object) -> "ArtifactRule":
-        data = _object(value, {"path", "expected_text", "expected_sha256", "max_bytes"})
-        expected, digest, limit = (
-            data.get("expected_text"),
-            data.get("expected_sha256"),
-            data.get("max_bytes", 16 * 1024 * 1024),
-        )
-        if expected is not None:
-            v.text(expected, "expected artifact text", empty=True)
-        if digest is not None:
-            v.text(digest, "expected artifact hash")
-        v.integer(limit, "artifact byte limit", minimum=0)
-        assert expected is None or isinstance(expected, str)
-        assert digest is None or isinstance(digest, str)
-        assert isinstance(limit, int)
-        return cls(_text(data["path"]), expected, digest, limit)
-
-
-@dataclass(frozen=True, slots=True)
-class LimitOverrides:
-    active_seconds_per_task: float | None = None
-    transcript_bytes_per_session: int | None = None
-
-    def __post_init__(self) -> None:
-        if self.active_seconds_per_task is not None:
-            v.number(self.active_seconds_per_task, "active deadline")
-            if self.active_seconds_per_task <= 0:
-                raise SpecificationError("active deadline must be positive")
-        if self.transcript_bytes_per_session is not None:
-            v.integer(self.transcript_bytes_per_session, "transcript cap", minimum=0)
-
-    def apply(self, defaults: RunLimits) -> RunLimits:
-        return RunLimits(
-            defaults.max_sessions,
-            self.active_seconds_per_task
-            if self.active_seconds_per_task is not None
-            else defaults.active_seconds_per_task,
-            self.transcript_bytes_per_session
-            if self.transcript_bytes_per_session is not None
-            else defaults.transcript_bytes_per_session,
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,10 +297,23 @@ class PreparedSubmission:
 def focused_brief(
     spec: TaskSpec, workspace: Workspace, instructions: tuple[str, ...], *, container: bool = False
 ) -> str:
+    return execution_brief(
+        spec, workspace.path, workspace.base_commit, instructions, container=container
+    )
+
+
+def execution_brief(
+    spec: TaskSpec,
+    workspace_path: Path,
+    base_commit: str | None,
+    instructions: tuple[str, ...],
+    *,
+    container: bool = False,
+) -> str:
     sections = [
         "Task goal:\n" + spec.brief,
-        f"Workspace: {Path('/workspace') if container else workspace.path}\n"
-        f"Recorded committed base: {workspace.base_commit}\n"
+        f"Workspace: {Path('/workspace') if container else workspace_path}\n"
+        f"Recorded committed base: {base_commit}\n"
         "Source uncommitted changes are excluded; work only in this isolated workspace. "
         "Dependencies provide ordering and declared artifacts only; "
         "source edits are not inherited.",
@@ -475,9 +361,14 @@ def prepare_submission(
         raise SpecificationError("workspace preparation cannot hold an outer database transaction")
     if dispatch is not None:
         reserved = store.db.connection.execute(
-            "SELECT d.*,c.cancelled,c.ownership_lost,r.repository "
+            "SELECT d.*,c.cancelled,c.ownership_lost,"
+            "CASE WHEN t.role='synthesis' THEN i.workspace_path "
+            "ELSE coalesce(r.repository,p.repository) END repository "
             "FROM dispatch_reservations d JOIN coordinators c ON c.run_id=d.run_id "
-            "JOIN run_submissions r ON r.run_id=d.run_id WHERE d.id=?",
+            "JOIN tasks t ON t.id=d.task_id "
+            "LEFT JOIN integrations i ON i.run_id=d.run_id "
+            "LEFT JOIN run_submissions r ON r.run_id=d.run_id "
+            "LEFT JOIN planning_runs p ON p.run_id=d.run_id WHERE d.id=?",
             (str(dispatch.id),),
         ).fetchone()
         if (
@@ -493,12 +384,18 @@ def prepare_submission(
             or store.tasks.get(dispatch.task_id).specification_digest != spec.fingerprint()
         ):
             raise SpecificationError("preparation requires the unchanged admitted reservation")
+    role = dispatch is not None and store.tasks.get(dispatch.task_id).role.value != "worker"
     selected_name = spec.client_profile
     evidence = None
     if dispatch is not None:
         selected = store.db.connection.execute(
             "SELECT evidence FROM client_selections WHERE task_id=?", (str(dispatch.task_id),)
         ).fetchone()
+        if selected is None and role:
+            selected = store.db.connection.execute(
+                "SELECT selection evidence FROM role_executions WHERE task_id=?",
+                (str(dispatch.task_id),),
+            ).fetchone()
         if selected is not None:
             evidence = json.loads(selected["evidence"])
             selected_name = str(evidence["selected_profile"])
@@ -523,8 +420,18 @@ def prepare_submission(
     revision = spec.base_revision
     if dispatch is not None:
         revision = store.db.connection.execute(
-            "SELECT base_commit FROM run_submissions WHERE run_id=?", (str(dispatch.run_id),)
+            "SELECT base_commit FROM "
+            + ("planning_runs" if role else "run_submissions")
+            + " WHERE run_id=?",
+            (str(dispatch.run_id),),
         ).fetchone()[0]
+    if dispatch is not None and store.tasks.get(dispatch.task_id).role.value == "synthesis":
+        revision = store.db.connection.execute(
+            "SELECT checkpoint FROM run_syntheses WHERE run_id=? AND state='pending'",
+            (str(dispatch.run_id),),
+        ).fetchone()[0]
+        if revision is None or revision != spec.base_revision:
+            raise SpecificationError("synthesis requires its exact integration checkpoint")
     snapshot = inspect_repository(spec.repository, revision)
     now = datetime.now(UTC)
     run = (
@@ -562,13 +469,22 @@ def prepare_submission(
             raise SpecificationError(
                 "reserved final-message file already exists in the selected snapshot"
             )
-        prompt = focused_brief(
-            spec,
-            setup.workspace,
-            instruction_files(setup.workspace.path),
-            container=profile.container is not None,
+        prompt = (
+            spec.brief
+            if role
+            else focused_brief(
+                spec,
+                setup.workspace,
+                instruction_files(setup.workspace.path),
+                container=profile.container is not None,
+            )
         )
-        if dispatch is not None:
+        if role and any(
+            (setup.workspace.path / path).exists() or (setup.workspace.path / path).is_symlink()
+            for path in spec.artifact_paths
+        ):
+            raise SpecificationError("role output already exists in the recorded base")
+        if dispatch is not None and not role:
             from .clarification import Clarifications
             from .coordinator import Coordinator
             from .handoffs import HandoffError, Handoffs
@@ -586,6 +502,15 @@ def prepare_submission(
             context = Clarifications(coordinator).context(dispatch.task_id)
             if len((prompt + context).encode("utf-8")) > MAX_PROMPT_BYTES:
                 raise SpecificationError("composed graph brief exceeds supported argument framing")
+            goal = store.db.connection.execute(
+                "SELECT envelope FROM planning_runs WHERE run_id=?", (str(dispatch.run_id),)
+            ).fetchone()
+            if goal is not None:
+                cap = json.loads(goal["envelope"])["specification"]["planning_limits"][
+                    "brief_bytes"
+                ]
+                if len((prompt + context).encode("utf-8")) > cap:
+                    raise SpecificationError("composed worker brief exceeds authorized byte limit")
         task = Task(
             owner.task_id,
             run.id,
@@ -670,38 +595,10 @@ def _bounded_payload(value: object) -> None:
         raise SpecificationError("run specification exceeds byte limit")
 
 
-def _key(value: object) -> str:
-    key = _text(value)
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", key):
-        raise SpecificationError("task key must be a local identifier of at most 64 characters")
-    return key
-
-
 def _overlap(first: str, second: str) -> bool:
     # Conservative across supported case-sensitive and case-insensitive hosts.
     a, b = Path(first.casefold()), Path(second.casefold())
     return a == b or a in b.parents or b in a.parents
-
-
-@dataclass(frozen=True, slots=True)
-class ArtifactBinding:
-    dependency: str
-    artifact: str
-    input_path: str
-
-    def __post_init__(self) -> None:
-        _key(self.dependency)
-        _file_reference(self.artifact)
-        _file_reference(self.input_path)
-        if Path(self.input_path).parts[0] != INPUT_DIRECTORY:
-            raise SpecificationError("artifact inputs must be below .ai-orchestrator-inputs/")
-        if len(Path(self.input_path).parts) < 2:
-            raise SpecificationError("artifact input must name a file")
-
-    @classmethod
-    def from_mapping(cls, value: object) -> "ArtifactBinding":
-        data = _object(value, {"dependency", "artifact", "input_path"})
-        return cls(_text(data["dependency"]), _text(data["artifact"]), _text(data["input_path"]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1148,7 +1045,45 @@ def admit_submission(
     prior = existing()
     if prior is not None:
         return prior
-    profiles: dict[UUID, ClientProfile] = {}
+    selections = select_graph(spec, config)
+    snapshot = inspect_repository(spec.repository, spec.base_revision)
+    now = datetime.now(UTC)
+    limits = spec.limits.apply(config.limits)
+    if spec.max_sessions is not None:
+        limits = replace(limits, max_sessions=spec.max_sessions)
+    run = Run(uuid4(), spec.goal, limits, now)
+    with store.db.transaction():
+        prior = existing()
+        if prior is not None:
+            return prior
+        if store.db.connection.execute(
+            "SELECT 1 FROM runs "
+            "WHERE state NOT IN ('succeeded','failed','cancelled','interrupted') "
+            "UNION ALL SELECT 1 FROM start_requests WHERE response IS NULL LIMIT 1"
+        ).fetchone():
+            raise SpecificationError("supervisor already has an unresolved or admitted run")
+        response = {
+            "version": 1,
+            "id": str(request_id),
+            "result": {
+                "run_id": str(run.id),
+                "admitted": True,
+                "launched": False,
+            },
+        }
+        store.db.connection.execute(
+            "INSERT INTO start_requests(id,digest,response) VALUES (?,?,?)",
+            (str(request_id), digest, json.dumps(response)),
+        )
+        store.runs.add(run)
+        tasks = materialize_graph(
+            spec, store, run, request_id, snapshot.commit, snapshot.source_dirty, selections, at=now
+        )
+    return AdmittedSubmission(run, tasks, snapshot.commit, request_id)
+
+
+def select_graph(spec: RunSpec, config: AppConfig) -> dict[str, Selection]:
+    """Shared deterministic selection for explicit admission and goal acceptance."""
     selections: dict[str, Selection] = {}
     for task in spec.tasks:
         selection = select_profile(
@@ -1160,13 +1095,23 @@ def admit_submission(
             validator=validate_profile,
         )
         selections[task.key] = selection
-        profiles[selection.profile.id] = selection.profile
-    snapshot = inspect_repository(spec.repository, spec.base_revision)
-    now = datetime.now(UTC)
-    limits = spec.limits.apply(config.limits)
-    if spec.max_sessions is not None:
-        limits = replace(limits, max_sessions=spec.max_sessions)
-    run = Run(uuid4(), spec.goal, limits, now)
+    return selections
+
+
+def materialize_graph(
+    spec: RunSpec,
+    store: Store,
+    run: Run,
+    request_id: UUID,
+    base_commit: str,
+    source_dirty: bool,
+    selections: dict[str, Selection],
+    *,
+    at: datetime,
+) -> tuple[Task, ...]:
+    """Write a complete validated graph under the caller's admission/acceptance transaction."""
+    if not store.db.connection.in_transaction:
+        raise SpecificationError("graph materialization requires an atomic owner transaction")
     identifiers = {task.key: uuid4() for task in spec.tasks}
     tasks = tuple(
         Task(
@@ -1182,71 +1127,52 @@ def admit_submission(
         for task in spec.tasks
     )
     order = spec.topological_keys()
-    with store.db.transaction():
-        prior = existing()
-        if prior is not None:
-            return prior
-        if store.db.connection.execute(
-            "SELECT 1 FROM runs "
-            "WHERE state NOT IN ('succeeded','failed','cancelled','interrupted') "
-            "UNION ALL SELECT 1 FROM start_requests WHERE response IS NULL LIMIT 1"
-        ).fetchone():
-            raise SpecificationError("supervisor already has an unresolved or admitted run")
-        for profile in profiles.values():
-            try:
-                saved = store.profiles.get(profile.id)
-            except KeyError:
-                store.profiles.add(profile)
-            else:
-                if saved != profile:
-                    raise ConfigurationError("changed client settings require a new profile ID")
-        response = {
-            "version": 1,
-            "id": str(request_id),
-            "result": {
-                "run_id": str(run.id),
-                "admitted": True,
-                "launched": False,
-            },
-        }
-        store.db.connection.execute(
-            "INSERT INTO start_requests(id,digest,response) VALUES (?,?,?)",
-            (str(request_id), digest, json.dumps(response)),
-        )
-        store.runs.add(run)
-        store.tasks.add_many(tasks, at=now)
-        store.db.connection.execute(
-            "INSERT INTO run_submissions VALUES (?,?,?,?,?,?,?,?,?)",
+    persist_selections(store, selections)
+    store.tasks.add_many(tasks, at=at)
+    store.db.connection.execute(
+        "INSERT INTO run_submissions VALUES (?,?,?,?,?,?,?,?,?)",
+        (
+            str(run.id),
+            str(request_id),
+            1,
+            spec.schema_version,
+            spec.fingerprint(),
+            json.dumps(spec.to_mapping(), allow_nan=False),
+            str(spec.repository),
+            base_commit,
+            int(source_dirty),
+        ),
+    )
+    store.db.connection.executemany(
+        "INSERT INTO submitted_tasks VALUES (?,?,?,?,?,?)",
+        (
             (
+                str(task.id),
                 str(run.id),
-                str(request_id),
-                1,
-                spec.schema_version,
-                digest,
-                json.dumps(spec.to_mapping(), allow_nan=False),
-                str(snapshot.repository),
-                snapshot.commit,
-                int(snapshot.source_dirty),
-            ),
-        )
-        store.db.connection.executemany(
-            "INSERT INTO submitted_tasks VALUES (?,?,?,?,?,?)",
-            (
-                (
-                    str(task.id),
-                    str(run.id),
-                    entry.key,
-                    index,
-                    order.index(entry.key),
-                    json.dumps(entry.to_mapping(), allow_nan=False),
-                )
-                for index, (task, entry) in enumerate(zip(tasks, spec.tasks, strict=True))
-            ),
-        )
-        for record_task, entry in zip(tasks, spec.tasks, strict=True):
-            selection = selections[entry.key]
-            store.db.connection.execute(
-                "INSERT INTO client_selections(task_id,payload_version,evidence) VALUES (?,1,?)",
-                (str(record_task.id), json.dumps(selection.to_mapping(), allow_nan=False)),
+                entry.key,
+                index,
+                order.index(entry.key),
+                json.dumps(entry.to_mapping(), allow_nan=False),
             )
-    return AdmittedSubmission(run, tasks, snapshot.commit, request_id)
+            for index, (task, entry) in enumerate(zip(tasks, spec.tasks, strict=True))
+        ),
+    )
+    for record_task, entry in zip(tasks, spec.tasks, strict=True):
+        selection = selections[entry.key]
+        store.db.connection.execute(
+            "INSERT INTO client_selections(task_id,payload_version,evidence) VALUES (?,1,?)",
+            (str(record_task.id), json.dumps(selection.to_mapping(), allow_nan=False)),
+        )
+    return tasks
+
+
+def persist_selections(store: Store, selections: dict[str, Selection]) -> None:
+    """Freeze exact profiles alongside selection evidence before review or execution."""
+    for profile in {item.profile.id: item.profile for item in selections.values()}.values():
+        try:
+            saved = store.profiles.get(profile.id)
+        except KeyError:
+            store.profiles.add(profile)
+        else:
+            if saved != profile:
+                raise ConfigurationError("changed client settings require a new profile ID")

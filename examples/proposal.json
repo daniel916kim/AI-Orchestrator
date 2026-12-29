@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "tasks": [
+    {"key": "first", "brief": "Write the first design note.", "artifact_paths": ["first.md"]},
+    {"key": "second", "brief": "Write an independent alternative.", "artifact_paths": ["second.md"]},
+    {
+      "key": "compare",
+      "brief": "Read both bound design notes and write their comparison. Source remains at the run base.",
+      "artifact_paths": ["comparison.md"],
+      "dependencies": ["first", "second"],
+      "artifact_inputs": [
+        {"dependency": "first", "artifact": "first.md", "input_path": ".ai-orchestrator-inputs/first.md"},
+        {"dependency": "second", "artifact": "second.md", "input_path": ".ai-orchestrator-inputs/second.md"}
+      ]
+    }
+  ]
+}

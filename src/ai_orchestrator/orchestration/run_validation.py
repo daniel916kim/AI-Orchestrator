@@ -11,8 +11,10 @@ from typing import Any
 from uuid import UUID
 
 from ai_orchestrator.domain.models import CheckResult, CheckStatus
+from ai_orchestrator.domain.planning import RunPhase
 from ai_orchestrator.domain.states import RunState
 from ai_orchestrator.storage.history import inspect_run
+from ai_orchestrator.storage.planning import PlanningRepository
 
 from .bundles import digest
 from .checks import CheckRunner, native_checks
@@ -426,6 +428,13 @@ class RunValidator:
         presentation = inspect_run(self.store, coordinator.run_id)
         limits = presentation.get("limitations", [])
         assert isinstance(limits, list)
+        syntheses = (
+            rows("run_syntheses")
+            if self.db.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='run_syntheses'"
+            ).fetchone()
+            else []
+        )
         report = {
             "schema_version": 2,
             "run_id": self.run_id,
@@ -434,10 +443,21 @@ class RunValidator:
             "base_commit": submission["base_commit"],
             "specification_digest": submission["digest"],
             "aggregate": asdict(outcome),
+            **(
+                {
+                    "synthesis": syntheses,
+                    "execution_outcome": json.loads(syntheses[0]["execution_outcome"]),
+                }
+                if syntheses
+                else {}
+            ),
             "report_is_final": outcome.state is not RunState.RUNNING,
             "capacity": asdict(capacity),
             "usage_summary": presentation["usage_summary"],
             "active_time": presentation["active_time"],
+            "planning": presentation["planning"],
+            "role_executions": presentation.get("role_executions", []),
+            "role_usage": presentation.get("role_usage"),
             "dispatch_reservations": rows("dispatch_reservations"),
             "worker_ownership": rows("coordinator_work"),
             "tasks": tasks,
@@ -542,5 +562,11 @@ class RunValidator:
                 run.state is RunState.PENDING and outcome.state is RunState.CANCELLED
             ):
                 self.store.runs.transition(run, outcome.state, at=now())
+                PlanningRepository(self.db).close(
+                    coordinator.run_id,
+                    RunPhase(outcome.state.value)
+                    if outcome.state in (RunState.CANCELLED, RunState.INTERRUPTED)
+                    else RunPhase.COMPLETE,
+                )
             coordinator._event("run_report_published", relative, now())
         return path

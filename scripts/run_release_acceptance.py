@@ -34,12 +34,15 @@ def read(path: Path) -> Any:
 
 
 class ReleaseAcceptance:
+    cases: tuple[str, ...] = CASES
+
     def __init__(self, directory: Path, *, verify_only: bool = False) -> None:
         self.directory = directory
         self.state = directory / "state"
         self.case = read(directory / "case.json")
-        require(self.case["case"] in CASES, "unknown acceptance case")
+        require(self.case["case"] in self.cases, "unknown acceptance case")
         if not verify_only:
+            require(not (directory / "started.json").exists(), "case already attempted")
             require(not (directory / "result.json").exists(), "case already attempted")
             require(not self.state.exists(), "acceptance requires fresh state")
         self.config = directory / "config.toml"

@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import test_integration
 import test_storage
+from fixtures.schema import PLANNING_DOWNGRADE
 
 from ai_orchestrator.domain.events import CleanupObserved, EventScope, EventSource, Observation
 from ai_orchestrator.domain.recovery import RecoveryOutcome
@@ -164,6 +165,7 @@ class RecoveryTests(test_storage.StorageFixture):
         path = self.db.path
         self.db.close()
         connection = sqlite3.connect(path)
+        connection.executescript(PLANNING_DOWNGRADE)
         for table in (
             "startup_retries",
             "data_cleanup",
@@ -281,7 +283,7 @@ class RecoveryTests(test_storage.StorageFixture):
         from importlib.resources import files
 
         self.db.connection.executescript(
-            "DROP TABLE recovery_events; DROP TABLE recovery_records; "
+            PLANNING_DOWNGRADE + "DROP TABLE recovery_events; DROP TABLE recovery_records; "
             "DROP TABLE supervisor_instances; DROP TABLE startup_retries; DROP TABLE data_cleanup;"
             "DELETE FROM schema_migrations WHERE version>=10; PRAGMA user_version=9;"
         )

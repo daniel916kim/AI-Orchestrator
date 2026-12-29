@@ -1,4 +1,4 @@
-# Supervisor IPC v1, v2 and v3
+# Supervisor IPC v1–v4
 
 A private Unix socket serves one trusted OS user. `ipc.Client.connect(state)`
 connects; `supervisor.ensure_running(...)` can also start the detached owner.
@@ -21,7 +21,7 @@ Frames are a four-byte unsigned big-endian length followed by UTF-8 JSON.
 | Validation | Reject duplicate keys, non-finite numbers, invalid UTF-8, excessive nesting and unknown parameters |
 | Failure | Malformed framing disconnects; valid requests get fixed errors without reflecting input |
 | Ordering | Sequential requests per connection; subscription takes over until disconnect |
-| Versions | v1 base operations; v2 adds inspection; v3 adds recovery. Unknown methods/unsupported versions return `unsupported_operation`/`unsupported_version`. |
+| Versions | v1 base operations; v2 adds inspection; v3 adds recovery; v4 adds goals and proposal review. Unknown methods/unsupported versions return `unsupported_operation`/`unsupported_version`. |
 
 `Client.request()` bounds reply waits. A timed-out start may execute: reuse the
 original UUID and normalized spec. Changed content yields `request_id_conflict`;
@@ -44,7 +44,8 @@ or response-content logging occurs.
 | `cancel` | `{"run_id":UUID}` | Durable dispatch/cleanup request acknowledgement |
 | `stop` | `{}` | Shutdown request acknowledgement, independently of cleanup |
 
-Specs support versions 1–3 within 128 KiB; graph admission precedes allocation.
+Specs support versions 1–3, plus opt-in version-4 goals over IPC v4, within
+128 KiB; graph admission precedes allocation.
 Resolve repository paths before sending; remaining relative paths use the service
 configuration base. Version-3 [selection/inheritance](CONFIGURATION.md#client-selection)
 fields do not change IPC envelopes. A start identity cannot reroute an admitted task.
@@ -103,6 +104,24 @@ references and older files retain version 1. New event kinds require reader
 support; unknown payloads are rejected explicitly. Runtime labels derive from
 engine-owned launch evidence, not client prose.
 
+## Proposal review (IPC v4)
+
+| Method | Exact parameters | Result |
+|---|---|---|
+| `plan` | `{"run_id":UUID}` | Saved proposal/graph, validation, authority, selections, phase and decision |
+| `plan_accept` / `plan_reject` | `{"run_id":UUID,"proposal_id":UUID,"revision":N,"digest":SHA256}` | Exact durable decision acknowledgement |
+
+Goals use `start` with specification version 4. Earlier IPC versions explicitly
+reject goal starts/review operations. Review uses the fixed `local_operator`
+identity, independently of connection claims or client input. Exact repeats return
+the saved decision across lost replies; changed targets/decisions fail. Only the
+live admitted owner can make a new decision; restart never resumes workers.
+Saved review remains readable after observers disconnect; reconnecting never
+authorizes acceptance. Snapshots expose `planning`, `role_executions`, `role_usage`
+and synthesis evidence.
+Unknown counters remain null. Large plan sections are explicitly listed in
+`omitted` and remain available through export. All displayed text is escaped.
+
 ## Recovery controls (IPC v3)
 
 | Method | Exact parameters | Result |
@@ -133,7 +152,7 @@ force-clear, signalling saved PIDs, check rerun or graph resume. See
 
 ## Inspection controls (v2)
 
-Select v2 or v3 explicitly. Every method requires canonical `run_id` and
+Select v2 or v4 explicitly. Every method requires canonical `run_id` and
 `request_id`; the supervisor binds them to its current task/attempt/session.
 
 | Method | Additional exact parameters | Result |

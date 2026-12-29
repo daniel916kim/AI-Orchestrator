@@ -153,6 +153,10 @@ class ResultValidator:
                         "validation requires collected execution evidence for this owner"
                     )
                 task = store.tasks.get(owner.task_id)
+                if task.role.value != "worker":
+                    raise ValidationError(
+                        "role artifacts require role validation; patch capture forbidden"
+                    )
                 run = store.runs.get(owner.run_id)
                 workspace = store.workspaces.get(attempt.workspace_id)
                 row = database.connection.execute(

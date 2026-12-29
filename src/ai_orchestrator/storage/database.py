@@ -10,7 +10,7 @@ from types import TracebackType
 
 from .paths import DataPaths, private_directory, require_private
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 15
 
 
 class UnsupportedSchema(ValueError):
@@ -127,6 +127,10 @@ class Database:
                             else "migrations/012_startup_retry.sql"
                             if version == 12
                             else "migrations/013_data_cleanup.sql"
+                            if version == 13
+                            else "migrations/014_planning.sql"
+                            if version == 14
+                            else "migrations/015_synthesis.sql"
                         )
                         .read_text("utf-8")
                     )

@@ -459,6 +459,19 @@ class PtyExecutionBackend:
             selection = self.store.db.connection.execute(
                 "SELECT evidence FROM client_selections WHERE task_id=?", (str(request.task.id),)
             ).fetchone()
+            if request.task.role.value != "worker":
+                if not graph or coordinator_owner is None:
+                    raise BackendError("role execution requires coordinator ownership")
+                # Role launch uses the saved selection and phase, never worker routing.
+                role = self.store.db.connection.execute(
+                    "SELECT r.selection,r.active_seconds,p.phase FROM role_executions r "
+                    "JOIN planning_runs p ON p.run_id=r.run_id WHERE r.task_id=?",
+                    (str(request.task.id),),
+                ).fetchone()
+                expected = "planning" if request.task.role.value == "planner" else "synthesis"
+                if role is None or role["phase"] != expected:
+                    raise BackendError("role phase no longer authorizes launch")
+                selection = {"evidence": role["selection"]}
             if graph and selection is None:
                 submission = self.store.db.connection.execute(
                     "SELECT specification_version FROM run_submissions WHERE run_id=?",
@@ -632,6 +645,12 @@ class _Worker:
                         self.request.workspace.path.parent / "metadata" / "spec.json"
                     )
                     self.limits = specification.limits.apply(self.limits)
+                    if self.task.role.value != "worker":
+                        role = self.store.db.connection.execute(
+                            "SELECT active_seconds FROM role_executions WHERE task_id=?",
+                            (str(self.task.id),),
+                        ).fetchone()
+                        self.limits = replace(self.limits, active_seconds_per_task=role[0])
                 self.clock = replace(
                     ActiveClock.start(self.handle.owner, time.monotonic()),
                     elapsed=carried_seconds(self.store, self.handle.owner.attempt_id),
@@ -766,7 +785,7 @@ class _Worker:
             )
         adapter_request = self.request
         context = ""
-        if self.request.dispatch_id is not None:
+        if self.request.dispatch_id is not None and self.request.task.role.value == "worker":
             from .clarification import Clarifications
             from .coordinator import Coordinator
 
@@ -841,6 +860,9 @@ class _Worker:
                 "environment_overrides": dict(invocation.environment),
                 "requires_process_exit": invocation.requires_process_exit,
                 "manual_input_verified": self.manual_mode is not None,
+                "manual_identity_confirms_startup": bool(
+                    self.manual_mode and self.manual_mode.identity_confirms_startup
+                ),
                 "manual_completion_confirmation": bool(
                     self.manual_mode and self.manual_mode.completion_confirmation
                 ),
@@ -927,7 +949,12 @@ class _Worker:
         remaining = self.limits.active_seconds_per_task - elapsed
         if remaining <= 0:
             raise _Abort("active_deadline")
-        if self.attempt.submission is not SubmissionState.SUBMITTED:
+        interface_ready = bool(
+            self.manual_mode
+            and self.manual_mode.identity_confirms_startup
+            and self.session.client_session_id is not None
+        )
+        if self.attempt.submission is not SubmissionState.SUBMITTED and not interface_ready:
             startup = self.options.startup_seconds - (elapsed - self.carried_active)
             if startup <= 0:
                 raise _Abort("startup_deadline")

@@ -32,6 +32,12 @@ class AttemptRef:
             v.identifier(getattr(self, name), name)
 
 
+class SessionRole(StrEnum):
+    PLANNER = "planner"
+    WORKER = "worker"
+    SYNTHESIS = "synthesis"
+
+
 class Support(StrEnum):
     SUPPORTED = "supported"
     UNSUPPORTED = "unsupported"
@@ -226,11 +232,15 @@ class Task:
     parent_id: UUID | None = None
     state: TaskState = TaskState.PENDING
     specification_digest: str | None = None
+    role: SessionRole = SessionRole.WORKER
 
     def __post_init__(self) -> None:
         v.identifier(self.id, "task id")
         v.identifier(self.run_id, "run id")
         v.text(self.brief, "brief")
+        v.enum(self.role, SessionRole, "task role")
+        if self.role is not SessionRole.WORKER and self.dependencies:
+            raise ValueError("role tasks cannot have worker dependencies")
         if not isinstance(self.criteria, CompletionCriteria):
             raise ValueError("criteria must be CompletionCriteria")
         v.unique_tuple(self.dependencies, UUID, "dependencies")

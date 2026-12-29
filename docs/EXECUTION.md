@@ -26,6 +26,41 @@ trusted handoff/clarification evidence for undispatched tasks. `RunPool` consume
 only new reservations; saved reservations are never a restart launch queue.
 Cancellation/ownership loss fences new work and late callbacks. See [retry policy](ARCHITECTURE.md#startup-retries).
 
+## Planning persistence
+
+`plan_acceptance.admit_goal` reserves the single run slot and records the authority
+envelope without tasks. `Planning` records role identities, captures and validates
+proposals, then accepts or rejects an exact proposal ID/revision/digest. Acceptance
+writes the worker graph into the same run in one transaction; repeats return the
+saved result. `PlannerExecution` runs the planner through shared reservations,
+registered profiles, isolated preparation and the PTY backend. Its bounded brief
+records context digests; only a declared regular `proposal.json` is captured after
+completion and confirmed cleanup. Unexpected workspace edits fail validation and
+never produce integration bundles. Review releases the cleaned planner capacity.
+Submit goals through `run start --spec`; inspect or decide proposals with
+[`run plan`](CLI.md#proposal-review).
+
+`PlannedRun` waits for review, or accepts automatically only under the goal's
+explicit `validated` mode, then dispatches the frozen graph through `RunPool`.
+`Planning.review` reads saved briefs, bindings, selections, checks, limits and
+limitations without discovery. Acceptance rechecks authority, base, artifact and
+selection evidence; composed briefs include instruction and handoff framing.
+Workers retain run-base source semantics and all ordinary launch checks.
+
+Cancellation or rejection before workers start ends the run. Restart preserves
+proposals and any accepted graph as interrupted and never dispatches them.
+
+Optional synthesis runs after workers, integration and combined checks settle, in a
+separate workspace at the recorded integration checkpoint. Its bounded
+`synthesis.json` contains `schema_version: 1`, `summary`, `checkpoint`, exact
+`artifact_references`/`task_references`/`check_references`, `limitations` and
+`unresolved_work`. References bind supplied evidence; prose remains model-authored.
+Unavailable checkpoints, cancellation, lost ownership or unresolved cleanup block
+launch. Failed synthesis leaves accepted code and machine evidence intact but
+makes the requested workflow incomplete. Without synthesis, deterministic reporting
+is unchanged. The [acceptance drivers](CLI_ACCEPTANCE.md#planning-and-synthesis-acceptance)
+verify these boundaries without replacing model-generated proposals.
+
 ## Workspace preparation
 
 Preparation rechecks profile/spec, creates the recorded-base workspace and sibling
@@ -56,6 +91,11 @@ persistence/control. Factories are trusted dependencies, never specification cod
 | `cancel(reason)`, `aclose()` | Durable cancellation acknowledgement, then owned cleanup/join |
 | Timing defaults | Startup 15 s, recognized-input acknowledgement 5 s, control writes 1 s, escalation 1.5 s/stage |
 | Buffers | 256 pending observations, 4096 client events, eight commands; overflow interrupts |
+
+For supervised Claude, a recognized live interface ends startup independently of
+submission. Proposal generation then consumes the ordinary active-time budget;
+the first declared-file write prompt still establishes submission. Unknown output
+cannot confirm startup, grant input or establish completion.
 
 Every drained byte reaches the adapter independently of retention. Use transport
 `returncode`/`client_identity()` rather than its anchor identity. See [transport](ARCHITECTURE.md#shared-terminal-transport)

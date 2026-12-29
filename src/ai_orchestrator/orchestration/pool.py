@@ -95,10 +95,22 @@ class RunPool:
                 self.integration_cancel,
                 self.validator.runner,
             )
+            planning = db.connection.execute(
+                "SELECT * FROM planning_runs WHERE run_id=?", (str(self.coordinator.run_id),)
+            ).fetchone()
+            synthesis = False
+            if planning is not None:
+                from .plan_acceptance import Planning
+
+                synthesis = (
+                    Planning(validator.coordinator, self.config).authority().specification.synthesis
+                    is not None
+                )
             try:
                 validator.validate()
             finally:
-                validator.publish()
+                if not synthesis:
+                    validator.publish()
 
     async def _finalize(self) -> None:
         if self.finalization_job is None:

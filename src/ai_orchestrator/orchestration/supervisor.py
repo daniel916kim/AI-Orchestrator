@@ -26,10 +26,11 @@ from ai_orchestrator.domain.events import (
     Observation,
 )
 from ai_orchestrator.domain.models import Capability
+from ai_orchestrator.domain.planning import GoalSpec, bounded_json
 from ai_orchestrator.domain.states import AttemptState, RunState, TaskState
 from ai_orchestrator.execution import ExecutionRequest, UserInput
 from ai_orchestrator.storage.database import Database
-from ai_orchestrator.storage.history import client_identity, inspect_run, list_runs
+from ai_orchestrator.storage.history import client_identity, inspect_plan, inspect_run, list_runs
 from ai_orchestrator.storage.paths import require_private
 from ai_orchestrator.storage.repositories import Store
 
@@ -49,6 +50,9 @@ from .ipc import (
     receive,
     send,
 )
+from .plan_acceptance import Planning, admit_goal
+from .planned_run import PlannedRun
+from .planning import parse_goal
 from .pool import RunPool
 from .reconciliation import Reconciliation
 from .submission import (
@@ -112,6 +116,7 @@ class Supervisor:
         self.ready: asyncio.Future[dict[str, object]] | None = None
         self.handle: PtyExecutionHandle | None = None
         self.pool: RunPool | None = None
+        self.planned: PlannedRun | None = None
         self.admitting = False
         self.shutdown_job: asyncio.Task[None] | None = None
         self.recovery = Reconciliation(store, self.instance_id)
@@ -246,6 +251,7 @@ class Supervisor:
             run_id = await asyncio.to_thread(self._admit, spec, identity)
             coordinator = Coordinator(self.store, run_id, UUID(self.instance_id))
             coordinator.initialize(at=_now())
+            self.planned = None
             self.pool = RunPool(
                 self.config, self.store, self.backend, self.validator, coordinator, spec
             )
@@ -266,10 +272,81 @@ class Supervisor:
         finally:
             self.admitting = False
 
+    async def _start_goal(self, identity: str, spec: GoalSpec) -> dict[str, object]:
+        digest = hashlib.sha256(bounded_json(spec.to_mapping())).hexdigest()
+        existing = self.store.db.connection.execute(
+            "SELECT digest,response FROM start_requests WHERE id=?", (identity,)
+        ).fetchone()
+        if existing is not None:
+            if existing["digest"] != digest:
+                return _reply(identity, error="request_id_conflict")
+            return (
+                dict(json.loads(existing["response"]))
+                if existing["response"] is not None
+                else _reply(identity, error="reconciliation_required")
+            )
+        if self.reconciliation_required or self.stopping.is_set():
+            return _reply(identity, error="reconciliation_required")
+        if self.admitting or (self.job is not None and not self.job.done()):
+            return _reply(identity, error="busy")
+        if self.store.db.connection.execute(
+            f"SELECT 1 FROM runs WHERE state NOT IN ({TERMINAL_RUNS}) LIMIT 1"
+        ).fetchone():
+            return _reply(identity, error="busy")
+        self.backend.require_capacity()
+        self.admitting = True
+        try:
+
+            def admit() -> UUID:
+                with Database(self.config.state_dir) as db:
+                    return admit_goal(
+                        spec,
+                        self.config,
+                        Store(db),
+                        request_id=UUID(identity),
+                        owner_id=UUID(self.instance_id),
+                    ).id
+
+            run_id = await asyncio.to_thread(admit)
+            self.pool = None
+            self.handle = None
+            self.planned = PlannedRun(
+                self.config,
+                self.store,
+                self.backend,
+                self.validator,
+                Coordinator(self.store, run_id, UUID(self.instance_id)),
+            )
+            if self.stopping.is_set() or self.shutdown_job is not None:
+                self.planned.request_cancel()
+            self.job = asyncio.create_task(self.planned.run())
+            self.job.add_done_callback(self._job_finished)
+            row = self.store.db.connection.execute(
+                "SELECT response FROM start_requests WHERE id=?", (identity,)
+            ).fetchone()
+            return dict(json.loads(row["response"]))
+        except Exception:
+            if self.store.db.connection.execute(
+                "SELECT 1 FROM planning_runs WHERE request_id=?", (identity,)
+            ).fetchone():
+                self.reconciliation_required = True
+            raise
+        finally:
+            self.admitting = False
+
+    def _live_coordinator(self) -> Coordinator | None:
+        if self.planned is not None:
+            return self.planned.coordinator
+        return self.pool.coordinator if self.pool is not None else None
+
     async def _start(self, identity: str, params: dict[str, object]) -> dict[str, object]:
         _fields(params, {"spec"})
         if len(json.dumps(params["spec"], ensure_ascii=False).encode()) > MAX_SPEC_BYTES:
             raise ProtocolError("specification exceeds size limit")
+        if isinstance(params["spec"], dict) and params["spec"].get("schema_version") == 4:
+            return await self._start_goal(
+                identity, parse_goal(params["spec"], base_dir=self.config.base_dir)
+            )
         graph_spec = RunSpec.from_mapping(params["spec"], base_dir=self.config.base_dir)
         if graph_spec.schema_version in (2, 3):
             return await self._start_graph(identity, graph_spec)
@@ -311,6 +388,7 @@ class Supervisor:
                 (identity, digest),
             )
         self.pool = None
+        self.planned = None
         self.ready = asyncio.get_running_loop().create_future()
         self.job = asyncio.create_task(self._execute(identity, spec))
         self.job.add_done_callback(self._job_finished)
@@ -322,9 +400,11 @@ class Supervisor:
         if not task.cancelled() and task.exception() is not None:
             self.reconciliation_required = True
         try:
-            if self.pool is not None:
-                _, _, capacity = self.pool.coordinator.inspect()
-                self.reconciliation_required |= capacity.cleanup_hold or self.pool.failed
+            coordinator = self._live_coordinator()
+            if coordinator is not None:
+                _, _, capacity = coordinator.inspect()
+                pool = self.planned.pool if self.planned is not None else self.pool
+                self.reconciliation_required |= capacity.cleanup_hold or bool(pool and pool.failed)
             else:
                 self.backend.require_capacity()
         except (RuntimeError, sqlite3.Error):
@@ -337,6 +417,15 @@ class Supervisor:
         return run_id
 
     def _owned_handle(self, run_id: UUID, attempt_id: UUID | None = None) -> PtyExecutionHandle:
+        if self.planned is not None and self.planned.coordinator.run_id == run_id:
+            for role in (self.planned.planner, self.planned.synthesis):
+                handle = role.handle
+                if handle is not None and handle.owner.attempt_id == attempt_id:
+                    return handle
+            pool = self.planned.pool
+            if pool is not None and attempt_id in pool.handles:
+                return pool.handles[attempt_id]
+            raise ProtocolError("input attempt is not owned by this supervisor")
         if self.pool is not None and self.pool.coordinator.run_id == run_id:
             if attempt_id is None or attempt_id not in self.pool.handles:
                 raise ProtocolError("input attempt is not owned by this supervisor")
@@ -393,13 +482,14 @@ class Supervisor:
             )
         if method == "status":
             _fields(params, set())
+            coordinator = self._live_coordinator()
             result: object = {
                 "instance_id": self.instance_id,
                 "config_digest": configuration_digest(self.config),
                 "configured_capacity": self.config.limits.max_sessions,
                 "effective_capacity": (
-                    self.store.runs.get(self.pool.coordinator.run_id).limits.max_sessions
-                    if self.pool
+                    self.store.runs.get(coordinator.run_id).limits.max_sessions
+                    if coordinator
                     else 1
                 ),
                 "reservations": dict(
@@ -418,18 +508,18 @@ class Supervisor:
                     "SELECT count(*) FROM sessions WHERE state IN ('starting','running')"
                 ).fetchone()[0],
                 "capacity": (
-                    self.store.runs.get(self.pool.coordinator.run_id).limits.max_sessions
-                    if self.pool
+                    self.store.runs.get(coordinator.run_id).limits.max_sessions
+                    if coordinator
                     else 1
                 ),
                 "occupied_sessions": (
-                    self.pool.coordinator.inspect()[2].occupied_sessions
-                    if self.pool
+                    coordinator.inspect()[2].occupied_sessions
+                    if coordinator
                     else int(self.job is not None and not self.job.done())
                 ),
                 "cleanup_hold": (
-                    self.pool.coordinator.inspect()[2].cleanup_hold
-                    if self.pool
+                    coordinator.inspect()[2].cleanup_hold
+                    if coordinator
                     else self.reconciliation_required
                     or bool(
                         self.handle is not None
@@ -455,8 +545,53 @@ class Supervisor:
         elif method == "inspect":
             run_id = self._run(params)
             result = inspect_run(self.store, run_id)
+        elif method == "plan":
+            result = inspect_plan(self.store, self._run(params))
+        elif method in {"plan_accept", "plan_reject"}:
+            run_id = self._run(params, {"proposal_id", "revision", "digest"})
+            proposal_id = identifier(params["proposal_id"])
+            revision, digest = params["revision"], params["digest"]
+            if type(revision) is not int or not 0 <= revision <= 2**63 - 1:
+                raise ProtocolError("invalid proposal revision")
+            if (
+                not isinstance(digest, str)
+                or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)
+            ):
+                raise ProtocolError("invalid proposal digest")
+            # Fixed local operator identity survives reconnects; model text cannot supply it.
+            flow = self.planned
+            if flow is not None and flow.coordinator.run_id == run_id:
+                if method == "plan_accept":
+                    flow.accept(proposal_id, revision, digest, operator="local_operator")
+                else:
+                    flow.reject(proposal_id, revision, digest, operator="local_operator")
+            else:
+                # A saved decision can be acknowledged after owner loss, never executed again.
+                from ai_orchestrator.storage.planning import PlanningRepository
+
+                row = PlanningRepository(self.store.db).proposal(run_id, proposal_id)
+                if row["decision"] is None:
+                    raise ProtocolError("proposal has no live review owner")
+                planning = Planning(
+                    Coordinator(self.store, run_id, UUID(self.instance_id)), self.config
+                )
+                if method == "plan_accept":
+                    planning.accept(proposal_id, revision, digest, operator="local_operator")
+                else:
+                    planning.reject(proposal_id, revision, digest, operator="local_operator")
+            result = {
+                "run_id": str(run_id),
+                "proposal_id": str(proposal_id),
+                "revision": revision,
+                "digest": digest,
+                "decision": "accepted" if method == "plan_accept" else "rejected",
+            }
         elif method == "cancel":
             run_id = self._run(params)
+            if self.planned is not None and self.planned.coordinator.run_id == run_id:
+                self.planned.request_cancel()
+                return _reply(identity, result={"acknowledged": True, "cleanup_confirmed": False})
             if self.pool is not None and self.pool.coordinator.run_id == run_id:
                 self.pool.request_cancel()
                 return _reply(identity, result={"acknowledged": True, "cleanup_confirmed": False})
@@ -530,13 +665,14 @@ class Supervisor:
                 "SELECT run_id FROM coordinator_requests WHERE id=?", (str(request_id),)
             ).fetchone()
             if coordinator_request is not None:
+                coordinator = self._live_coordinator()
                 if (
-                    self.pool is None
+                    coordinator is None
                     or coordinator_request[0] != str(run_id)
-                    or self.pool.coordinator.run_id != run_id
+                    or coordinator.run_id != run_id
                 ):
                     raise ProtocolError("clarification is not owned by this supervisor")
-                clarification = Clarifications(self.pool.coordinator)
+                clarification = Clarifications(coordinator)
                 if method == "claim":
                     clarification.claim(request_id, owner, at=_now())
                     claims.add(request_id)
@@ -570,7 +706,8 @@ class Supervisor:
             result = {"acknowledged": True}
         elif method == "stop":
             _fields(params, set())
-            if self.pool is not None and self.pool.coordinator.inspect()[2].cleanup_hold:
+            coordinator = self._live_coordinator()
+            if coordinator is not None and coordinator.inspect()[2].cleanup_hold:
                 return _reply(identity, error="cleanup_unresolved")
             if self.handle is not None and (self.job is None or self.job.done()):
                 try:
@@ -578,7 +715,9 @@ class Supervisor:
                 except RuntimeError:
                     return _reply(identity, error="cleanup_unresolved")
             self.stopping.set()
-            if self.pool is not None:
+            if self.planned is not None:
+                self.planned.request_cancel()
+            elif self.pool is not None:
                 self.pool.request_cancel()
             elif self.handle is not None:
                 await self.handle.cancel("supervisor shutdown")
@@ -653,7 +792,7 @@ class Supervisor:
                     assert isinstance(requested_version, int)
                     version = requested_version
                     identity = str(identifier(message["id"]))
-                    if version not in {1, 2, 3}:
+                    if version not in {1, 2, 3, 4}:
                         await send(
                             writer, _reply(identity, error="unsupported_version", version=version)
                         )
@@ -661,22 +800,30 @@ class Supervisor:
                     method, params = message["method"], message["params"]
                     if not isinstance(method, str) or not isinstance(params, dict):
                         raise ProtocolError("invalid request")
-                    if method in {"recovery_inspect", "recovery_reconcile"} and version != 3:
+                    goal_start = (
+                        method == "start"
+                        and isinstance(params.get("spec"), dict)
+                        and params["spec"].get("schema_version") == 4
+                    )
+                    if (
+                        method in {"plan", "plan_accept", "plan_reject"} or goal_start
+                    ) and version < 4:
                         await send(
                             writer, _reply(identity, error="unsupported_operation", version=version)
                         )
                         continue
-                    if (
-                        method
-                        in {
-                            "inspection_claim",
-                            "inspection_release",
-                            "inspection_action",
-                            "manual_input",
-                            "confirm_completion",
-                        }
-                        and message["version"] != 2
-                    ):
+                    if method in {"recovery_inspect", "recovery_reconcile"} and version < 3:
+                        await send(
+                            writer, _reply(identity, error="unsupported_operation", version=version)
+                        )
+                        continue
+                    if method in {
+                        "inspection_claim",
+                        "inspection_release",
+                        "inspection_action",
+                        "manual_input",
+                        "confirm_completion",
+                    } and message["version"] not in {2, 4}:
                         await send(
                             writer, _reply(identity, error="unsupported_operation", version=version)
                         )
@@ -704,8 +851,9 @@ class Supervisor:
                         continue
                     except KeyError:
                         pass
-                    if self.pool is not None:
-                        Clarifications(self.pool.coordinator).release(request_id, owner, at=_now())
+                    coordinator = self._live_coordinator()
+                    if coordinator is not None:
+                        Clarifications(coordinator).release(request_id, owner, at=_now())
                     self.store.inputs.release(request_id, owner, at=_now())
                 except sqlite3.Error:
                     self.reconciliation_required = True
@@ -718,11 +866,28 @@ class Supervisor:
 
     async def _shutdown_owned(self) -> None:
         # Keep the listener available while joining admission, checks and transports.
-        if self.pool is not None:
+        if self.planned is not None:
+            self.planned.request_cancel()
+        elif self.pool is not None:
             self.pool.request_cancel()
         while self.admitting:
             await asyncio.sleep(0.02)
-        if self.pool is not None:
+        if self.planned is not None:
+            self.planned.request_cancel()
+            if self.job is not None:
+                await asyncio.gather(self.job, return_exceptions=True)
+            if self.planned.pool is not None:
+                await self.planned.pool.close()
+            capacity = self.planned.coordinator.inspect()[2]
+            if (
+                capacity.cleanup_hold
+                or capacity.occupied_sessions
+                or capacity.occupied_preparations
+                or capacity.occupied_validations
+                or capacity.occupied_git
+            ):
+                raise RuntimeError("owned role cleanup remains unresolved")
+        elif self.pool is not None:
             await self.pool.close()
             if self.job is not None:
                 await asyncio.gather(self.job, return_exceptions=True)

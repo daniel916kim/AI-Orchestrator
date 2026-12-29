@@ -8,17 +8,22 @@ from ai_orchestrator.domain.models import Usage
 from .repositories import Store
 
 
-def usage_summary(store: Store, run_id: UUID) -> dict[str, object]:
+def usage_summary(store: Store, run_id: UUID, *, role: str | None = None) -> dict[str, object]:
     """Sum each known counter once per attempt, retaining missing coverage."""
+    condition = "run_id=?"
+    params: tuple[str, ...] = (str(run_id),)
+    if role is not None:
+        condition += " AND task_id IN (SELECT id FROM tasks WHERE role=?)"
+        params += (role,)
     count = store.db.connection.execute(
-        "SELECT count(*) FROM attempts WHERE run_id=?", (str(run_id),)
+        f"SELECT count(*) FROM attempts WHERE {condition}", params
     ).fetchone()[0]
     fields = {}
     for name in Usage.__dataclass_fields__:
         row = store.db.connection.execute(
             "SELECT sum(json_extract(payload,?)),count(json_extract(payload,?)) "
-            "FROM attempts WHERE run_id=?",
-            (f"$.record.result.usage.{name}", f"$.record.result.usage.{name}", str(run_id)),
+            f"FROM attempts WHERE {condition}",
+            (f"$.record.result.usage.{name}", f"$.record.result.usage.{name}", *params),
         ).fetchone()
         fields[name] = {
             "known_total": row[0],

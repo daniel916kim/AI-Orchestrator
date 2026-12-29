@@ -12,6 +12,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import test_submission
+from fixtures.schema import PLANNING_DOWNGRADE
 
 from ai_orchestrator.config import AppConfig
 from ai_orchestrator.domain.events import CleanupObserved, EventScope, EventSource, Observation
@@ -440,7 +441,7 @@ class IntegrationTests(IntegrationFixture):
         self.accept(coordinator, dispatches[0], {})
         attempt = self.store.attempts.get(dispatches[0].attempt_id)
         self.db.connection.executescript(
-            "DROP TABLE run_reports; DROP TABLE combined_check_results; "
+            PLANNING_DOWNGRADE + "DROP TABLE run_reports; DROP TABLE combined_check_results; "
             "DROP TABLE run_validations; "
             "DROP TABLE integration_steps; DROP TABLE integrations; DROP TABLE change_bundles; "
             "DROP TABLE inspection_requests; DROP TABLE input_deliveries; "
