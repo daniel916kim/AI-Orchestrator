@@ -207,3 +207,12 @@ exercise request replacement, claim ownership, uncertain delivery, wait timing,
 append-only completion intent and clean-exit validation through the production
 backend. Real compatibility is established only by the separately retained
 opt-in production acceptance results.
+
+## Planning acceptance fixtures
+
+`planning_acceptance.py` scripts planner, worker and synthesis artifacts inside
+owned containers for `test_planning_acceptance.py`; no authentication or model is
+used. Task keys deliberately differ from output names. Rehearsal evidence is
+labelled `scripted_engine_fixture` and cannot close real-client gates. Proposal
+attacks and capture/acceptance/synthesis crashes remain deterministic lifecycle
+injections. See the [planning runbook](../../docs/CLI_ACCEPTANCE.md#planning-and-synthesis-acceptance).

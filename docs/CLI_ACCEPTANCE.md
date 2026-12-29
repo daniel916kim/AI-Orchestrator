@@ -33,8 +33,8 @@ Cleanup uncertainty is a blocked gate: never signal journal PIDs, adopt scopes,
 waive holds or relabel failures. Inspect any `supervisor_left_running` result and
 request stop with that case's configuration.
 
-For graph, mixed, manual and release drivers, replace `--run-real-clients` with
-`--verify-only` to audit saved evidence without starting a supervisor/client/engine.
+For graph, mixed, manual, release and planning drivers, replace
+`--run-real-clients` with `--verify-only` to audit saved evidence without starting a supervisor/client/engine.
 Audits write separate receipts and preserve original results. Exit 0 establishes
 only that case; missing evidence fails. Legacy per-case `phase*_complete` flags
 remain false and do not certify the full acceptance set.
@@ -211,19 +211,70 @@ Rehearse the driver without model usage or logins using real-engine fixture opt-
 python -m unittest discover -s tests -p test_release_acceptance.py -v
 ```
 
+## Planning and synthesis acceptance
+
+Use one registered container profile per preparation, repeating for each configuration:
+
+```sh
+python -m scripts.prepare_planning_acceptance --config /private/path/mixed.toml \
+  --client codex-linux --output-dir /private/tmp/ao-planning
+python -m scripts.run_planning_acceptance \
+  --case-dir /private/tmp/ao-planning/review --run-real-clients
+```
+
+Run/audit `review`, `validated`, `reject`, `cancel-planner`, `cancel-synthesis`,
+`partial` and `graph`. Preparation launches no clients and writes no accepted
+proposal. The planner chooses task keys; the driver checks two independent outputs
+and a consumer with exact bindings before deciding the saved ID/revision/digest.
+`validated` alone authorizes automatic acceptance in the original goal.
+
+Require live planner detach, saved-review reconnect, two observed worker containers,
+digest-matching handoffs, integrated exact outputs, combined checks and synthesis
+citing the final checkpoint. `reject` launches no workers; role cancellations must
+settle within twelve seconds. `partial` uses a user-defined failing worker check
+and requires failed execution with labelled partial synthesis. `graph` invokes no
+AI roles. Missing observation windows are inconclusive and require fresh cases.
+
+Retain original proposals, inspections, invocations, engine observations, role
+provenance, budgets, usage availability and result/audit receipts privately.
+Source preservation, removed owned containers and surviving unrelated process and
+container controls are mandatory. Offline `--verify-only` checks saved evidence
+without launching a service, model or engine; it never upgrades a failed result.
+
+`test_planning_acceptance.py` rehearses the driver with opt-in scripted containers.
+Malformed/authority attacks and crash windows use `test_planning_persistence.py`,
+`test_planner_execution.py`, `test_planned_run.py`, `test_planning_cli.py` and
+`test_synthesis.py`. These are deterministic injection, separate from real-client
+proof. Goal acceptance covers registered Codex exec, Claude print and supervised
+Claude roles. Supervised roles use the operator-gated procedure:
+
+```sh
+python -m scripts.prepare_supervised_planning_acceptance \
+  --config /private/path/mixed.toml --output-dir /private/tmp/ao-role-manual
+python -m scripts.run_supervised_planning_acceptance \
+  --case-dir /private/tmp/ao-role-manual/review --run-real-clients
+```
+
+These cases use Codex workers with supervised Claude planner/synthesis roles.
+Use the exact private `operator.json` decisions described above; no trust/write
+approval or completion intent is automatic. `awaiting-operator.json` identifies
+its role, session, request and declared artifact. `--verify-only` audits saved
+operator receipts and the ordinary planning evidence without launching clients.
+
 ## Acceptance scope
 
-The complete set includes all graph, mixed, supervised, release and separate
-Claude-tool cases, the native refusal audit and deterministic regressions.
+The complete set includes all graph, mixed, supervised, release, planning and
+separate Claude-tool cases, the native refusal audit and deterministic regressions.
 Each new host, image, build or policy needs its own evidence before registration.
 
 | Scenario | Procedure |
 |---|---|
-| Overlap, handoffs, observer reconnect | Graph and mixed |
+| Overlap, handoffs, observer reconnect | Graph, mixed and planning |
 | Conflicts, combined checks, cancellation/tools | Graph, mixed and Claude diagnostics |
 | Approval, manual control, claimed waits | Supervised |
 | Unsupported policies | Native refusal plus independent profile/check-policy tests |
 | Supervisor crash, uncertain effects, limits, retention, export/cleanup | Release and injected recovery |
+| Goal review, validated acceptance, role cancellation, partial synthesis | Planning |
 | Unknown prompts, ambiguous completion, backpressure, disk faults | Deterministic backend/pool/retention injection; not reliably inducible with real clients |
 
 Fixture results never replace real permission, containment or live-session proof.

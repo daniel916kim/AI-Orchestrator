@@ -22,8 +22,11 @@ from scripts.run_graph_acceptance import TERMINAL, read, replay_ids, require
 from scripts.run_mixed_acceptance import MixedAcceptance
 
 
-class ManualAcceptance(MixedAcceptance):
-    adapter_kinds = frozenset({"codex", "claude-interactive"})
+class ManualControls:
+    """Exact operator-file and named-input controls shared by acceptance drivers."""
+
+    command: list[str]
+    run_id: str
 
     @staticmethod
     def operator_decision(path: Path) -> dict[str, str]:
@@ -49,47 +52,6 @@ class ManualAcceptance(MixedAcceptance):
             return cast(dict[str, str], value)
         finally:
             os.close(descriptor)
-
-    def live(self) -> list[dict[str, Any]]:
-        with Database(self.directory / "state", read_only=True) as database:
-            rows = database.connection.execute(
-                "SELECT s.id,s.attempt_id,s.task_id,w.path,t.task_key,s.payload,a.payload "
-                "FROM sessions s JOIN workspaces w ON w.attempt_id=s.attempt_id "
-                "JOIN attempts a ON a.id=s.attempt_id "
-                "JOIN submitted_tasks t ON t.task_id=s.task_id "
-                "WHERE s.run_id=?",
-                (self.run_id,),
-            ).fetchall()
-        live = []
-        for sid, attempt, task, workspace, key, payload, attempt_payload in rows:
-            if key not in {"left", "right"}:
-                continue
-            session, record = json.loads(payload)["record"], json.loads(attempt_payload)["record"]
-            journal = self.directory / f"state/containers/{sid}/scope.json"
-            if (
-                session["state"] != "running"
-                or not session["client_session_id"]
-                or not journal.exists()
-            ):
-                continue
-            scope = read(journal)
-            if scope["state"] != "created":
-                continue
-            live.append(
-                {
-                    "session": sid,
-                    "attempt": attempt,
-                    "task": task,
-                    "key": key,
-                    "workspace": workspace,
-                    "client": session["client_session_id"],
-                    "scope": scope,
-                    "profile": self.case["profiles"][key],
-                    "adapter": self.profiles[key].adapter_kind,
-                    "submission": record["submission"],
-                }
-            )
-        return sorted(live, key=lambda item: item["key"]) if len(live) == 2 else []
 
     def pending(self, snapshot: Any) -> tuple[dict[str, Any], dict[str, Any]] | None:
         for control in snapshot["manual_controls"]:
@@ -158,6 +120,51 @@ class ManualAcceptance(MixedAcceptance):
             if expected in captured:
                 return
         raise TimeoutError("inspection acknowledgement deadline")
+
+
+class ManualAcceptance(ManualControls, MixedAcceptance):
+    adapter_kinds = frozenset({"codex", "claude-interactive"})
+
+    def live(self) -> list[dict[str, Any]]:
+        with Database(self.directory / "state", read_only=True) as database:
+            rows = database.connection.execute(
+                "SELECT s.id,s.attempt_id,s.task_id,w.path,t.task_key,s.payload,a.payload "
+                "FROM sessions s JOIN workspaces w ON w.attempt_id=s.attempt_id "
+                "JOIN attempts a ON a.id=s.attempt_id "
+                "JOIN submitted_tasks t ON t.task_id=s.task_id "
+                "WHERE s.run_id=?",
+                (self.run_id,),
+            ).fetchall()
+        live = []
+        for sid, attempt, task, workspace, key, payload, attempt_payload in rows:
+            if key not in {"left", "right"}:
+                continue
+            session, record = json.loads(payload)["record"], json.loads(attempt_payload)["record"]
+            journal = self.directory / f"state/containers/{sid}/scope.json"
+            if (
+                session["state"] != "running"
+                or not session["client_session_id"]
+                or not journal.exists()
+            ):
+                continue
+            scope = read(journal)
+            if scope["state"] != "created":
+                continue
+            live.append(
+                {
+                    "session": sid,
+                    "attempt": attempt,
+                    "task": task,
+                    "key": key,
+                    "workspace": workspace,
+                    "client": session["client_session_id"],
+                    "scope": scope,
+                    "profile": self.case["profiles"][key],
+                    "adapter": self.profiles[key].adapter_kind,
+                    "submission": record["submission"],
+                }
+            )
+        return sorted(live, key=lambda item: item["key"]) if len(live) == 2 else []
 
     def wait_checks(self, request: Any, control: Any) -> None:
         self.action(request, control, "wait")

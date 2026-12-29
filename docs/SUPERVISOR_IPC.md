@@ -116,7 +116,9 @@ reject goal starts/review operations. Review uses the fixed `local_operator`
 identity, independently of connection claims or client input. Exact repeats return
 the saved decision across lost replies; changed targets/decisions fail. Only the
 live admitted owner can make a new decision; restart never resumes workers.
-Snapshots expose `planning`, `role_executions`, `role_usage` and synthesis evidence.
+Saved review remains readable after observers disconnect; reconnecting never
+authorizes acceptance. Snapshots expose `planning`, `role_executions`, `role_usage`
+and synthesis evidence.
 Unknown counters remain null. Large plan sections are explicitly listed in
 `omitted` and remain available through export. All displayed text is escaped.
 

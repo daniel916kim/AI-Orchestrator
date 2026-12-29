@@ -16,10 +16,12 @@ from ai_orchestrator.adapters.registry import create_adapter
 from ai_orchestrator.adapters.requirements import TaskRequirements
 from ai_orchestrator.domain.events import (
     ClientFailureObserved,
+    ClientSessionObserved,
     CompletionObserved,
     Event,
     EventSource,
     ManualControlObserved,
+    SubmissionObserved,
 )
 from ai_orchestrator.domain.models import Support
 from ai_orchestrator.execution import UserInput
@@ -63,11 +65,86 @@ class InteractiveAdapterTests(unittest.TestCase):
             invocation.arguments[invocation.arguments.index("--session-id") + 1],
             str(self.request.session.id),
         )
-        self.assertTrue(invocation.manual_input and invocation.manual_input.staged_completion)
+        assert invocation.manual_input is not None
+        self.assertTrue(invocation.manual_input.staged_completion)
+        self.assertTrue(invocation.manual_input.identity_confirms_startup)
         return adapter
 
     def response(self, content: str) -> UserInput:
         return UserInput(uuid4(), self.request.attempt.owner, uuid4(), content)
+
+    def test_processing_interface_confirms_startup_without_submission_or_input(self) -> None:
+        text = (
+            "\n" * 19
+            + "✢ Processing…\n"
+            + "─" * 80
+            + "\n❯\n"
+            + "─" * 80
+            + "\n  ⏸ manual mode on · esc to interrupt"
+        )
+        working = b"\x1b[?1049h\x1b[2J\x1b[H" + text.replace("\n", "\r\n").encode()
+        for split in range(len(working) + 1):
+            adapter = self.adapter()
+            seen = adapter.feed(working[:split], observed_at=NOW)
+            seen += adapter.feed(working[split:], observed_at=NOW)
+            identities = [o.payload for o in seen if isinstance(o.payload, ClientSessionObserved)]
+            self.assertEqual(identities, [ClientSessionObserved(str(self.request.session.id))])
+            self.assertFalse(
+                any(isinstance(o.payload, (SubmissionObserved, CompletionObserved)) for o in seen)
+            )
+            self.assertEqual(adapter.classify().actions, ())
+            with self.assertRaises(ValueError):
+                adapter.encode_input(self.response("approve-once"))
+            self.assertFalse(
+                any(
+                    isinstance(o.payload, ClientSessionObserved)
+                    for o in adapter.feed(working, observed_at=NOW)
+                )
+            )
+            submitted = adapter.feed(WRITE, observed_at=NOW)
+            self.assertEqual(sum(isinstance(o.payload, SubmissionObserved) for o in submitted), 1)
+
+    def test_initial_interface_is_ready_before_model_processing_or_first_write(self) -> None:
+        text = (
+            "\n" * 19
+            + "* Preparing…\n"
+            + "─" * 80
+            + "\n❯\n"
+            + "─" * 80
+            + "\n  ⏸ manual mode on · ? for shortcuts · ← for agents"
+        )
+        data = frame(text)
+        for split in range(len(data) + 1):
+            adapter = self.adapter()
+            seen = adapter.feed(data[:split], observed_at=NOW)
+            seen += adapter.feed(data[split:], observed_at=NOW)
+            self.assertEqual(sum(isinstance(o.payload, ClientSessionObserved) for o in seen), 1)
+            self.assertFalse(
+                any(isinstance(o.payload, (SubmissionObserved, CompletionObserved)) for o in seen)
+            )
+            self.assertEqual(adapter.classify().actions, ())
+
+    def test_startup_identity_requires_complete_recognized_main_screen(self) -> None:
+        text = (
+            "\n" * 19
+            + "✢ Processing…\n"
+            + "─" * 80
+            + "\n❯\n"
+            + "─" * 80
+            + "\n  ⏸ manual mode on · esc to interrupt"
+        )
+        main = b"\x1b[?1049h\x1b[2J\x1b[H" + text.replace("\n", "\r\n").encode()
+        for data in (
+            main.replace(b"?1049h", b"?1049l"),  # Plain output is not the full-screen interface.
+            main.replace("─".encode(), b"-"),
+            main.replace(b"esc to interrupt", b"? for shortcuts"),
+            main + b"\x1b[",
+            b"Claude is ready and working on the proposal.",
+        ):
+            adapter = self.adapter()
+            seen = adapter.feed(data, observed_at=NOW)
+            self.assertFalse(any(isinstance(o.payload, ClientSessionObserved) for o in seen))
+            self.assertFalse(adapter.submitted)
 
     def test_split_redraws_select_only_one_current_declared_artifact_write(self) -> None:
         for split in range(len(WRITE) + 1):
@@ -77,6 +154,35 @@ class InteractiveAdapterTests(unittest.TestCase):
             self.assertEqual(adapter.classify().stage, "write")
             self.assertFalse(any(isinstance(o.payload, CompletionObserved) for o in seen))
             self.assertEqual(adapter.encode_input(self.response("approve-once")), b"\r")
+            with self.assertRaises(ValueError):
+                adapter.encode_input(self.response("approve-once"))
+
+    def test_scrolled_creation_preview_still_requires_exact_file_and_current_menu(self) -> None:
+        preview = (
+            "\n" * 14
+            + " 31 long JSON preview\n"
+            + "╌" * 80
+            + "\n Do you want to create result.txt?\n ❯ 1. Yes\n"
+            + "   2. Yes, and switch to accept edits (auto-approve file edits and common file\n"
+            + "      commands) for this session (shift+tab)\n   3. No\n\n"
+            + " Esc to cancel · Tab to amend"
+        )
+        data = frame(preview)
+        adapter = self.adapter()
+        seen = adapter.feed(data, observed_at=NOW)
+        self.assertEqual(adapter.classify().stage, "write")
+        self.assertTrue(any(isinstance(o.payload, SubmissionObserved) for o in seen))
+        self.assertEqual(adapter.encode_input(self.response("approve-once")), b"\r")
+        for changed in (
+            data.replace(b"result.txt", b"other.txt"),
+            data.replace(b"?1049h", b"?1049l"),
+            data.replace("╌".encode(), b"-"),
+            data.replace("❯ 1. Yes".encode(), b"1. Yes"),
+            data.replace(b"Esc to cancel", b"Unrelated text"),
+        ):
+            adapter = self.adapter()
+            adapter.feed(changed, observed_at=NOW)
+            self.assertEqual(adapter.classify().actions, ())
             with self.assertRaises(ValueError):
                 adapter.encode_input(self.response("approve-once"))
 

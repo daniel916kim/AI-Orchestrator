@@ -14,6 +14,7 @@ from unittest.mock import patch
 from uuid import UUID
 
 from ai_orchestrator.adapters.base import Invocation
+from ai_orchestrator.adapters.registry import REGISTRY
 from ai_orchestrator.config import AppConfig, ClientSettings, load_config
 from ai_orchestrator.domain.models import (
     Capabilities,
@@ -39,6 +40,7 @@ from ai_orchestrator.storage.repositories import Store
 
 from .backend_adapter import BackendFakeAdapter, ManualFixtureAdapter
 from .fake_adapter import VERSION
+from .planning_acceptance import PlanningContainerAdapter
 
 
 class ServiceAdapter(BackendFakeAdapter):
@@ -278,7 +280,9 @@ def main() -> None:
                 store,
                 options=BackendOptions(grace_seconds=0.1),
                 adapter_factory=lambda request: (
-                    PlanningAdapter(wait=scenario == "planning-wait")
+                    PlanningContainerAdapter(state.parent.name)
+                    if scenario == "container-planning"
+                    else PlanningAdapter(wait=scenario == "planning-wait")
                     if scenario.startswith("planning")
                     and request.task.role is not SessionRole.WORKER
                     else ServiceAdapter("complete")
@@ -306,6 +310,12 @@ def main() -> None:
             if scenario == "combined-wait":
                 service.validator.runner = WaitingChecks(state)
             with (
+                patch(
+                    "ai_orchestrator.adapters.registry.REGISTRY",
+                    {**REGISTRY, "codex": replace(REGISTRY["codex"], validate=lambda p, r: None)},
+                )
+                if scenario == "container-planning"
+                else patch.dict({}, {}),
                 patch("ai_orchestrator.adapters.codex_profile.TESTED_VERSION", VERSION)
                 if scenario.startswith("planning")
                 else patch.dict({}, {}),

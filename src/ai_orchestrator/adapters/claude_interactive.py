@@ -223,7 +223,23 @@ class ClaudeInteractiveAdapter:
             base.cwd,
             base.size,
             environment=(("TERM", "xterm-256color"),),
-            manual_input=ManualInputMode(True, True),
+            manual_input=ManualInputMode(True, True, identity_confirms_startup=True),
+        )
+
+    def _interface_ready(self) -> bool:
+        """Pinned main-screen chrome proves startup, never submission or approval."""
+        if self.view.fault or self.view.pending or not self.view.alternate:
+            return False
+        lines = self.view.text.splitlines()
+        return (
+            len(lines) >= 4
+            and lines[-3].strip() == "❯"
+            and all(re.fullmatch("─{20,80}", lines[index].strip()) for index in (-4, -2))
+            and " ".join(lines[-1].split())
+            in {
+                "⏸ manual mode on · esc to interrupt",
+                "⏸ manual mode on · ? for shortcuts · ← for agents",
+            }
         )
 
     def classify(self) -> ManualControlObserved:
@@ -252,21 +268,39 @@ class ClaudeInteractiveAdapter:
             )
         ):
             stage, actions, body = "trust", ("trust-workspace", "deny"), text
-        elif (
-            self.view.alternate and "Create file" in compact and "Do you want to create" in compact
-        ):
+        elif self.view.alternate and "Do you want to create" in compact:
             matches = list(re.finditer(r"Do you want to create ([^?\n]+)\?", compact))
             match = matches[-1] if matches else None
             target = match.group(1).strip() if match else ""
+            # Long previews scroll the title out of the fixed viewport. Require
+            # the pinned bottom dialog layout instead of guessing from prose.
+            lines = text.splitlines()
+            menu = next(
+                (
+                    i
+                    for i, line in enumerate(lines)
+                    if line.strip() == f"Do you want to create {target}?"
+                ),
+                -1,
+            )
+            scrolled_dialog = (
+                menu > 0
+                and menu + 1 < len(lines)
+                and re.fullmatch("╌{20,80}", lines[menu - 1].strip()) is not None
+                and lines[menu + 1].strip() == "❯ 1. Yes"
+                and "2. Yes, and switch to accept edits" in " ".join(lines[menu + 2 :])
+                and lines[-1].strip() == "Esc to cancel · Tab to amend"
+            )
             if (
-                self.request is not None
+                ("Create file" in compact or scrolled_dialog)
+                and self.request is not None
                 and target in self.request.task.criteria.artifact_paths
                 and "❯ 1. Yes" in compact
                 and "3. No" in compact
                 and "Esc to cancel" in compact
             ):
                 stage, actions = "write", ("approve-once", "deny")
-                body = text[text.rfind("Create file") :]
+                body = text if scrolled_dialog else text[text.rfind("Create file") :]
         elif "Ctrl+D again to exit" in compact or "Ctrl-D again to exit" in compact:
             stage, actions, body = "exit-confirm", ("exit",), "exit-confirm"
         elif (
@@ -334,7 +368,7 @@ class ClaudeInteractiveAdapter:
                 )
             )
             self.failure_reported = True
-        if control.stage != "unknown" and not self.identity_reported:
+        if not self.identity_reported and (control.stage != "unknown" or self._interface_ready()):
             # --session-id is fixed to this fresh owned attempt's session UUID.
             payloads.append(ClientSessionObserved(str(self.request.session.id)))
             self.identity_reported = True

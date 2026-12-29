@@ -20,7 +20,7 @@ from fixtures.backend_adapter import BackendFakeAdapter, ManualFixtureAdapter
 from fixtures.fake_adapter import VERSION
 from fixtures.schema import PLANNING_DOWNGRADE
 
-from ai_orchestrator.adapters.base import ClientAdapter, Invocation
+from ai_orchestrator.adapters.base import ClientAdapter, Invocation, ManualInputMode
 from ai_orchestrator.adapters.codex import CodexAdapter
 from ai_orchestrator.adapters.codex_linux import LinuxCodexAdapter
 from ai_orchestrator.adapters.codex_profile import (
@@ -32,6 +32,7 @@ from ai_orchestrator.config import ConfigurationError
 from ai_orchestrator.domain.events import (
     CleanupObserved,
     ClientFailureObserved,
+    ClientSessionObserved,
     CompletionObserved,
     Diagnostic,
     Event,
@@ -84,6 +85,59 @@ from ai_orchestrator.storage.repositories import EventRepository, Store
 from ai_orchestrator.transport.container import ContainerScope
 from ai_orchestrator.transport.pty import PtyConfig, PtyTransport
 from ai_orchestrator.transport.transcripts import Retention, manifest
+
+
+class ReadyManualAdapter(BackendFakeAdapter):
+    """A trusted synthetic readiness handshake separate from delayed submission."""
+
+    def __init__(
+        self,
+        *,
+        confirms_startup: bool = True,
+        silent: bool = False,
+        submit_delay: float | None = None,
+    ) -> None:
+        super().__init__("hang")
+        self.confirms_startup, self.silent, self.submit_delay = (
+            confirms_startup,
+            silent,
+            submit_delay,
+        )
+
+    def prepare(self, request: ExecutionRequest) -> Invocation:
+        invocation = super().prepare(request)
+        program = f"""
+import json, time
+def emit(event):
+    print(json.dumps({{'event': event}}), flush=True)
+if not {self.silent!r}:
+    emit('ready')
+submit_delay = {self.submit_delay!r}
+if submit_delay is not None:
+    time.sleep(submit_delay)
+    emit('submitted'); emit('hanging')
+time.sleep(30)
+"""
+        return replace(
+            invocation,
+            arguments=("-u", "-c", program),
+            manual_input=ManualInputMode(True, True, self.confirms_startup),
+        )
+
+    def feed(
+        self, data: bytes, *, observed_at: datetime, eof: bool = False
+    ) -> tuple[Observation, ...]:
+        observations = super().feed(data, observed_at=observed_at, eof=eof)
+        if any(
+            isinstance(o.payload, Diagnostic) and o.payload.code == "fixture_ready"
+            for o in observations
+        ):
+            assert self.request is not None
+            observations = (
+                *observations,
+                self._observation(ClientSessionObserved(str(self.request.session.id)), observed_at),
+            )
+        return observations
 
 
 class BackendTests(IsolatedAsyncioTestCase):
@@ -836,6 +890,57 @@ class BackendTests(IsolatedAsyncioTestCase):
         self.assertFalse(handle._done.is_set())
         await handle.cancel("explicit cancellation after detach")
         await self.result(handle)
+
+    async def test_verified_manual_startup_allows_delayed_submission(self) -> None:
+        backend = self.backend(
+            factory=lambda r: ReadyManualAdapter(submit_delay=1.0),
+            options=replace(self.options, startup_seconds=0.5),
+        )
+        handle = await backend.start(self.request(seconds=2.5))
+        await self.wait_code(handle, "fixture_hanging")
+        self.assertEqual(
+            self.store.attempts.get(handle.owner.attempt_id).submission, SubmissionState.SUBMITTED
+        )
+        await handle.cancel("test complete")
+        result = await self.result(handle)
+        assert result.failure is not None
+        self.assertEqual(result.failure.code, "cancelled")
+        self.assertTrue(handle.cleanup_confirmed)
+
+    async def test_ready_manual_client_still_obeys_active_budget_without_submission(self) -> None:
+        backend = self.backend(
+            factory=lambda r: ReadyManualAdapter(),
+            options=replace(self.options, startup_seconds=0.5),
+        )
+        handle = await backend.start(self.request(seconds=1.2))
+        result = await self.result(handle)
+        assert result.failure is not None
+        self.assertEqual(result.failure.code, "active_deadline")
+        self.assertTrue(result.failure.effects_uncertain)
+        self.assertEqual(result.submission, SubmissionState.UNKNOWN)
+        self.assertIsNotNone(self.store.sessions.get(handle.session_id).client_session_id)
+        self.assertTrue(handle.cleanup_confirmed)
+        self.assertEqual(
+            self.db.connection.execute("SELECT count(*) FROM attempts").fetchone()[0], 1
+        )
+
+    async def test_manual_startup_still_requires_opted_in_readiness_evidence(self) -> None:
+        for silent, confirms_startup in ((True, True), (False, False)):
+
+            def factory(
+                request: ExecutionRequest, silent: bool = silent, confirms: bool = confirms_startup
+            ) -> ClientAdapter:
+                return ReadyManualAdapter(silent=silent, confirms_startup=confirms)
+
+            backend = self.backend(
+                factory=factory, options=replace(self.options, startup_seconds=0.5)
+            )
+            handle = await backend.start(self.request(seconds=2.5))
+            result = await self.result(handle)
+            assert result.failure is not None
+            self.assertEqual(result.failure.code, "startup_deadline")
+            self.assertEqual(result.submission, SubmissionState.UNKNOWN)
+            self.assertTrue(handle.cleanup_confirmed)
 
     async def test_startup_deadline_and_preflight_failure_do_not_trigger_retry(self) -> None:
         class StartupHang(BackendFakeAdapter):

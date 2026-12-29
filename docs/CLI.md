@@ -43,7 +43,9 @@ workers wait for the exact saved proposal identity. Repeating the same decision
 returns its saved result; stale or opposing decisions fail. Decisions require the
 live supervisor, while saved proposal inspection works offline. Explicit
 `acceptance_mode: validated` authorizes structural acceptance without review.
-Structural validity does not prove goal adequacy. Rejection/cancellation launches
+The [planning acceptance procedure](CLI_ACCEPTANCE.md#planning-and-synthesis-acceptance)
+exercises exact review through these commands. Structural validity does not prove
+goal adequacy. Rejection/cancellation launches
 no further work; revisions require a fresh submission.
 
 ## Observing runs

@@ -36,7 +36,7 @@ saved result. `PlannerExecution` runs the planner through shared reservations,
 registered profiles, isolated preparation and the PTY backend. Its bounded brief
 records context digests; only a declared regular `proposal.json` is captured after
 completion and confirmed cleanup. Unexpected workspace edits fail validation and
-never produce integration bundles. Review releases the cleaned planner capacity;
+never produce integration bundles. Review releases the cleaned planner capacity.
 Submit goals through `run start --spec`; inspect or decide proposals with
 [`run plan`](CLI.md#proposal-review).
 
@@ -58,7 +58,8 @@ separate workspace at the recorded integration checkpoint. Its bounded
 Unavailable checkpoints, cancellation, lost ownership or unresolved cleanup block
 launch. Failed synthesis leaves accepted code and machine evidence intact but
 makes the requested workflow incomplete. Without synthesis, deterministic reporting
-is unchanged.
+is unchanged. The [acceptance drivers](CLI_ACCEPTANCE.md#planning-and-synthesis-acceptance)
+verify these boundaries without replacing model-generated proposals.
 
 ## Workspace preparation
 
@@ -90,6 +91,11 @@ persistence/control. Factories are trusted dependencies, never specification cod
 | `cancel(reason)`, `aclose()` | Durable cancellation acknowledgement, then owned cleanup/join |
 | Timing defaults | Startup 15 s, recognized-input acknowledgement 5 s, control writes 1 s, escalation 1.5 s/stage |
 | Buffers | 256 pending observations, 4096 client events, eight commands; overflow interrupts |
+
+For supervised Claude, a recognized live interface ends startup independently of
+submission. Proposal generation then consumes the ordinary active-time budget;
+the first declared-file write prompt still establishes submission. Unknown output
+cannot confirm startup, grant input or establish completion.
 
 Every drained byte reaches the adapter independently of retention. Use transport
 `returncode`/`client_identity()` rather than its anchor identity. See [transport](ARCHITECTURE.md#shared-terminal-transport)

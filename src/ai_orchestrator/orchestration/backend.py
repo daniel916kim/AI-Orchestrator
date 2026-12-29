@@ -860,6 +860,9 @@ class _Worker:
                 "environment_overrides": dict(invocation.environment),
                 "requires_process_exit": invocation.requires_process_exit,
                 "manual_input_verified": self.manual_mode is not None,
+                "manual_identity_confirms_startup": bool(
+                    self.manual_mode and self.manual_mode.identity_confirms_startup
+                ),
                 "manual_completion_confirmation": bool(
                     self.manual_mode and self.manual_mode.completion_confirmation
                 ),
@@ -946,7 +949,12 @@ class _Worker:
         remaining = self.limits.active_seconds_per_task - elapsed
         if remaining <= 0:
             raise _Abort("active_deadline")
-        if self.attempt.submission is not SubmissionState.SUBMITTED:
+        interface_ready = bool(
+            self.manual_mode
+            and self.manual_mode.identity_confirms_startup
+            and self.session.client_session_id is not None
+        )
+        if self.attempt.submission is not SubmissionState.SUBMITTED and not interface_ready:
             startup = self.options.startup_seconds - (elapsed - self.carried_active)
             if startup <= 0:
                 raise _Abort("startup_deadline")

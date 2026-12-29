@@ -102,7 +102,9 @@ artifact ceilings and 32 KiB context/composed-brief bounds. Strings are limited
 to 32 KiB and JSON nesting to 16. A proposal uses schema version 1 and supplies only task keys,
 briefs, outputs, dependencies, artifact bindings, profile preferences and named
 check references. Required checks are inherited; generated commands or policy
-settings are rejected. Structural validity does not establish goal adequacy.
+settings are rejected. The proposal example illustrates the schema; it is never
+substituted for a planner artifact during acceptance. Structural validity does not
+establish goal adequacy.
 `context` contains explicitly selected text excerpts, framed as untrusted input
 with saved reference/digest provenance; configuration and transcripts are not collected.
 

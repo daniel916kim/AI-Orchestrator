@@ -5,7 +5,7 @@
     {"key": "second", "brief": "Write an independent alternative.", "artifact_paths": ["second.md"]},
     {
       "key": "compare",
-      "brief": "Compare both declared design notes.",
+      "brief": "Read both bound design notes and write their comparison. Source remains at the run base.",
       "artifact_paths": ["comparison.md"],
       "dependencies": ["first", "second"],
       "artifact_inputs": [

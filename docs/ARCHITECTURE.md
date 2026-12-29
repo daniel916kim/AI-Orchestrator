@@ -1,7 +1,8 @@
 # Architecture
 
-AI Orchestrator executes explicit coding task graphs through supervised CLI
-clients. See [configuration](CONFIGURATION.md), [commands](CLI.md),
+AI Orchestrator executes coding task graphs through supervised CLI clients,
+with optional bounded planning and synthesis roles. See
+[configuration](CONFIGURATION.md), [commands](CLI.md),
 [execution contracts](EXECUTION.md) and [development setup](../DEVELOPMENT.md).
 
 ## Scope and defaults
@@ -11,16 +12,17 @@ clients. See [configuration](CONFIGURATION.md), [commands](CLI.md),
 | Runtime | Python 3.12+; asynchronous supervision with thread-owned PTY/SQLite work |
 | Platforms | Production clients: macOS 26.3 arm64 with registered Linux containers. Linux 6.8 aarch64 has fixture/check/containment coverage but no registered client. Windows is unsupported. |
 | Deployment | Local, single user, one execution owner per state directory |
-| Work | Git coding tasks and text artifacts; explicit graphs, fresh sessions per attempt |
+| Work | Git coding tasks and text artifacts; explicit or reviewed generated graphs, fresh sessions per attempt |
 | Defaults | Two sessions, 1800 active seconds per task, 100 MiB retained transcripts per session |
 | Persistence | SQLite metadata/events; private files for workspaces, artifacts and transcripts |
 | Clients | Separately registered [Codex exec](CODEX_COMPATIBILITY.md), [Claude print](CLAUDE_COMPATIBILITY.md) and [supervised Claude](CLAUDE_INTERACTIVE.md) |
 
 Clients own authentication and tool execution. Workers cannot spawn workers,
-instruct peers or mutate scheduler state. Direct provider APIs, generated
-planning/synthesis, dashboards, plugins, hosted/multiuser execution and recursive
-delegation are outside current scope. Future planner/reviewer roles must use the
-same permissions, validation and session capacity.
+instruct peers or mutate scheduler state. Planner and synthesis roles share the
+same permissions, validation and session capacity. Direct provider APIs, dashboards,
+plugins, hosted/multiuser execution and recursive delegation remain outside scope.
+Real goal-workflow acceptance is tracked separately in the
+[runbook](CLI_ACCEPTANCE.md#planning-and-synthesis-acceptance).
 
 ## Components and data flow
 
