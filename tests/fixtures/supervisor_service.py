@@ -1,6 +1,7 @@
 """Trusted process fixture: fake capability evidence never enters the production CLI."""
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -20,6 +21,7 @@ from ai_orchestrator.domain.models import (
     CheckStatus,
     ContainerSettings,
     SandboxMode,
+    SessionRole,
     Support,
 )
 from ai_orchestrator.execution import ExecutionRequest
@@ -50,6 +52,58 @@ class ServiceAdapter(BackendFakeAdapter):
                 "--final-message",
                 str(request.workspace.path / FINAL_MESSAGE),
             ),
+        )
+
+
+class PlanningAdapter(BackendFakeAdapter):
+    def __init__(self, wait: bool = False) -> None:
+        super().__init__("complete")
+        self.wait = wait
+
+    def prepare(self, request: ExecutionRequest) -> Invocation:
+        self.request = request
+        if request.task.role is SessionRole.PLANNER:
+            content = {
+                "schema_version": 1,
+                "tasks": [
+                    {"key": "planner", "brief": "Write result", "artifact_paths": ["result.txt"]}
+                ],
+            }
+        else:
+            # The context is durable trusted fixture input, never a fabricated outcome.
+            with Database(request.workspace.path.parents[4], read_only=True) as db:
+                context = json.loads(
+                    db.connection.execute(
+                        "SELECT context FROM run_syntheses WHERE run_id=?",
+                        (str(request.task.run_id),),
+                    ).fetchone()[0]
+                )
+            content = {
+                "schema_version": 1,
+                "summary": "Fixture narrative",
+                "checkpoint": context["checkpoint"],
+                "artifact_references": [],
+                "task_references": [],
+                "check_references": [],
+                "limitations": ["Fixture narrative"],
+                "unresolved_work": [],
+            }
+        program = f"""
+import json
+from pathlib import Path
+def emit(event):
+    print(json.dumps({{'event':event,'id':'1'}}),flush=True)
+emit('ready'); emit('submitted')
+if {self.wait!r}:
+    emit('input_request'); input(); emit('resumed')
+Path({request.task.criteria.artifact_paths[0]!r}).write_text({json.dumps(content)!r})
+emit('completed')
+"""
+        return Invocation(
+            request.profile.executable,
+            ("-u", "-c", program),
+            request.workspace.path,
+            request.session.size,
         )
 
 
@@ -224,7 +278,12 @@ def main() -> None:
                 store,
                 options=BackendOptions(grace_seconds=0.1),
                 adapter_factory=lambda request: (
-                    ManualFixtureAdapter(confirmation=True)
+                    PlanningAdapter(wait=scenario == "planning-wait")
+                    if scenario.startswith("planning")
+                    and request.task.role is not SessionRole.WORKER
+                    else ServiceAdapter("complete")
+                    if scenario.startswith("planning")
+                    else ManualFixtureAdapter(confirmation=True)
                     if scenario in {"manual", "mixed-manual"} and request.profile.name == "fixture"
                     else ContainerAdapter(scenario.removeprefix("container-"))
                     if scenario.startswith("container-")
@@ -247,6 +306,18 @@ def main() -> None:
             if scenario == "combined-wait":
                 service.validator.runner = WaitingChecks(state)
             with (
+                patch("ai_orchestrator.adapters.codex_profile.TESTED_VERSION", VERSION)
+                if scenario.startswith("planning")
+                else patch.dict({}, {}),
+                patch("ai_orchestrator.adapters.selection.verify_version")
+                if scenario.startswith("planning")
+                else patch.dict({}, {}),
+                patch(
+                    "ai_orchestrator.adapters.codex_profile.OBSERVED_CAPABILITIES",
+                    config.clients[0].capabilities,
+                )
+                if scenario.startswith("planning")
+                else patch.dict({}, {}),
                 patch(
                     "ai_orchestrator.orchestration.submission.validate_profile",
                     side_effect=(

@@ -86,8 +86,8 @@ must fit the client's 32 KiB invocation limit.
 
 ## Planning contracts
 
-Goal specifications use version 4 through `orchestration.planning.load_goal`;
-CLI submission remains limited to versions 1–3. See [goal.json](../examples/goal.json)
+Goal specifications use version 4 through `run start --spec` or
+`orchestration.planning.load_goal`. See [goal.json](../examples/goal.json)
 and [proposal.json](../examples/proposal.json). Parsing creates no state or sessions.
 
 Goals authorize repository/base, ordered `allowed_profiles`, requirements, run

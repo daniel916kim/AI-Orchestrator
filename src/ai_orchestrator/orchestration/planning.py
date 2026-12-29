@@ -195,7 +195,7 @@ def proposal_graph(proposal: PlanProposal, authority: AuthorityEnvelope) -> RunS
     return graph
 
 
-def _load_json(path: Path, max_bytes: int) -> object:
+def _load_json(path: Path, max_bytes: int, *, planning_bounds: bool = True) -> object:
     def unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
         result: dict[str, object] = {}
         for key, value in pairs:
@@ -213,7 +213,8 @@ def _load_json(path: Path, max_bytes: int) -> object:
         if len(raw) > max_bytes:
             raise SpecificationError("planning input exceeds byte limit")
         value: object = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs)
-        bounded_json(value, max_bytes=max_bytes)
+        if planning_bounds:
+            bounded_json(value, max_bytes=max_bytes)
         return value
     except (UnicodeError, ValueError, RecursionError):
         raise SpecificationError("planning input must be bounded unique-key UTF-8 JSON") from None
@@ -299,3 +300,11 @@ def load_authority(path: Path) -> AuthorityEnvelope:
     ):
         raise SpecificationError("authority envelope or digest changed")
     return envelope
+
+
+def load_submission(path: Path) -> GoalSpec | RunSpec:
+    """Side-effect-free CLI parsing for explicit graphs and opt-in goals."""
+    value = _load_json(path, MAX_DOCUMENT_BYTES, planning_bounds=False)
+    if isinstance(value, dict) and value.get("schema_version") == 4:
+        return parse_goal(value, base_dir=path.absolute().parent)
+    return RunSpec.from_mapping(value, base_dir=path.absolute().parent)

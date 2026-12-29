@@ -23,6 +23,7 @@ from ai_orchestrator.orchestration.planning import (
     load_authority,
     load_goal,
     load_proposal,
+    load_submission,
     normalize_authority,
     parse_goal,
     parse_proposal,
@@ -73,6 +74,25 @@ class PlanningTests(unittest.TestCase):
         }
         self.spec = parse_goal(self.mapping, base_dir=self.root)
         self.authority = AuthorityEnvelope(replace(self.spec, base_revision="a" * 40))
+
+    def test_submission_loader_preserves_explicit_specification_string_limits(self) -> None:
+        path = self.root / "explicit.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "repository": ".",
+                    "base_revision": "HEAD",
+                    "brief": "Write",
+                    "client_profile": "worker",
+                    "artifact_paths": ["result.txt"],
+                    "artifact_rules": [{"path": "result.txt", "expected_text": "x" * 40000}],
+                }
+            )
+        )
+        self.assertEqual(load_submission(path), RunSpec.load(path))
+        path.write_text(json.dumps(self.mapping))
+        self.assertEqual(load_submission(path), load_goal(path))
 
     def test_defaults_roundtrip_and_maximum_execution_envelope(self) -> None:
         self.assertEqual(self.spec.acceptance_mode, AcceptanceMode.REVIEW)

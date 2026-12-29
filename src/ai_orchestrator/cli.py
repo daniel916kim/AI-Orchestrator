@@ -15,10 +15,11 @@ from ai_orchestrator import __version__
 from ai_orchestrator.attachment import InputClosed, attach
 from ai_orchestrator.config import AppConfig, ConfigurationError, load_config
 from ai_orchestrator.orchestration.ipc import Client, ProtocolError, identifier
-from ai_orchestrator.orchestration.submission import RunSpec, SpecificationError
+from ai_orchestrator.orchestration.planning import load_submission
+from ai_orchestrator.orchestration.submission import SpecificationError
 from ai_orchestrator.orchestration.supervisor import configuration_digest, ensure_running
 from ai_orchestrator.storage.database import Database
-from ai_orchestrator.storage.history import inspect_run, list_runs
+from ai_orchestrator.storage.history import inspect_plan, inspect_run, list_runs
 from ai_orchestrator.storage.repositories import Store
 
 
@@ -63,13 +64,23 @@ def _parser() -> argparse.ArgumentParser:
     run = groups.add_parser("run", help="Submit, inspect, attach to, or cancel a run")
     _selection(run)
     commands = run.add_subparsers(dest="command", required=True)
-    start = commands.add_parser("start", help="Admit a task or graph; print its durable run ID")
+    start = commands.add_parser(
+        "start", help="Admit a task, graph or goal; print its durable run ID"
+    )
     start.add_argument("--spec", type=Path, required=True)
     start.add_argument("--request-id", type=_uuid, help="Reuse this ID after an uncertain reply")
     listing = commands.add_parser("list", help="List committed history; never start a service")
     listing.add_argument("--after", type=_uuid, help="List after this run ID (UUID order)")
     inspect = commands.add_parser("inspect", help="Inspect committed evidence, including offline")
     inspect.add_argument("run_id", type=_uuid)
+    plan = commands.add_parser("plan", help="Inspect or decide an exact saved proposal")
+    plan.add_argument("run_id", type=_uuid)
+    decision = plan.add_mutually_exclusive_group()
+    decision.add_argument("--accept", action="store_true")
+    decision.add_argument("--reject", action="store_true")
+    plan.add_argument("--proposal-id", type=_uuid)
+    plan.add_argument("--revision", type=_cursor)
+    plan.add_argument("--digest")
     attachment = commands.add_parser(
         "attach", help="Replay/follow; Ctrl-C detaches without cancellation"
     )
@@ -107,7 +118,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     exported = commands.add_parser("inspect-export", help="Verify and inspect a portable export")
     exported.add_argument("destination", type=Path)
-    for command in (start, listing, inspect, attachment, cancel, export, exported):
+    for command in (start, listing, inspect, plan, attachment, cancel, export, exported):
         _selection(command)
     recovery = groups.add_parser("recovery", help="Inspect lost work and reconcile exact records")
     _selection(recovery)
@@ -198,6 +209,8 @@ def _offline(config: AppConfig, args: argparse.Namespace) -> object:
                 )
             if args.command == "inspect":
                 return inspect_run(store, args.run_id)
+            if args.command == "plan":
+                return inspect_plan(store, args.run_id)
             cursor = str(args.after) if args.after else ""
             return list_runs(store, cursor)
     except FileNotFoundError:
@@ -267,6 +280,34 @@ async def _execute(args: argparse.Namespace, config: AppConfig, config_path: Pat
                 await client.close()
         print(json.dumps(result, indent=2, ensure_ascii=True))
         return 0
+    if args.group == "run" and args.command == "plan":
+        deciding = args.accept or args.reject
+        target = (args.proposal_id, args.revision, args.digest)
+        if deciding != all(value is not None for value in target) or (
+            not deciding and any(value is not None for value in target)
+        ):
+            raise SpecificationError(
+                "review decisions require --proposal-id, --revision and --digest"
+            )
+        params = {"run_id": str(args.run_id)}
+        if deciding:
+            params.update(
+                proposal_id=str(args.proposal_id), revision=args.revision, digest=args.digest
+            )
+        try:
+            client = await _existing(config, config_path)
+        except (FileNotFoundError, ConnectionRefusedError):
+            if deciding:
+                raise Rejected("review requires a running supervisor") from None
+            result = _offline(config, args)
+        else:
+            try:
+                method = "plan_accept" if args.accept else "plan_reject" if args.reject else "plan"
+                result = _result(await client.request(method, params, version=4))
+            finally:
+                await client.close()
+        print(json.dumps(result, indent=2, ensure_ascii=True))
+        return 0
     if args.group == "run" and args.command in {"list", "inspect"}:
         try:
             client = await _existing(config, config_path)
@@ -286,7 +327,7 @@ async def _execute(args: argparse.Namespace, config: AppConfig, config_path: Pat
         return 0
     if args.group == "run" and args.command == "start":
         try:
-            spec = RunSpec.load(args.spec)
+            spec = load_submission(args.spec)
         except OSError as error:
             raise SpecificationError("cannot read task specification") from error
         identity = args.request_id or uuid4()
@@ -298,7 +339,12 @@ async def _execute(args: argparse.Namespace, config: AppConfig, config_path: Pat
         client = await ensure_running(config.state_dir, config_path=config_path)
         try:
             result = _result(
-                await client.request("start", {"spec": spec.to_mapping()}, request_id=identity)
+                await client.request(
+                    "start",
+                    {"spec": spec.to_mapping()},
+                    request_id=identity,
+                    version=4 if spec.schema_version == 4 else 1,
+                )
             )
             if not isinstance(result, dict) or "run_id" not in result:
                 raise ProtocolError("start result has no run ID")

@@ -24,11 +24,27 @@ acknowledges before cleanup; [uncertainty can keep the service available and fen
 ai-orchestrator run start --spec /private/path/run.json
 ```
 
-[Task/graph specs](CONFIGURATION.md#task-and-run-specifications) produce a run UUID
+[Task/graph/goal specs](CONFIGURATION.md#task-and-run-specifications) produce a run UUID
 on stdout and start-request UUID on stderr. Admission is not launch/success.
 Only one nonterminal run is admitted per state. After a lost reply, repeat the
 same normalized spec with the **original** `--request-id UUID`; a new ID can
 submit new work, and changed content under an old ID is rejected.
+
+## Proposal review
+
+```sh
+ai-orchestrator run plan RUN_UUID
+ai-orchestrator run plan RUN_UUID --accept --proposal-id PROPOSAL_UUID --revision N --digest SHA256
+ai-orchestrator run plan RUN_UUID --reject --proposal-id PROPOSAL_UUID --revision N --digest SHA256
+```
+
+Version-4 goals use the same `run start --spec` command. Review is the default;
+workers wait for the exact saved proposal identity. Repeating the same decision
+returns its saved result; stale or opposing decisions fail. Decisions require the
+live supervisor, while saved proposal inspection works offline. Explicit
+`acceptance_mode: validated` authorizes structural acceptance without review.
+Structural validity does not prove goal adequacy. Rejection/cancellation launches
+no further work; revisions require a fresh submission.
 
 ## Observing runs
 
@@ -42,14 +58,18 @@ ai-orchestrator run cancel RUN_UUID
 
 List/inspect/status/cancel/stop return JSON. `run list --after RUN_UUID` paginates;
 inspection separates accepted tasks from aggregate integration/check outcomes,
-pending requests and cleanup/recovery holds. `omitted` identifies bounded tails.
+pending requests and cleanup/recovery holds. Goal history also exposes phase,
+proposal/authority digests, role budgets, decisions, synthesis and per-role usage.
+`omitted` identifies bounded tails.
 
 Attach replays/follows committed events with escaped transcript controls.
 Reconnect after the last fully displayed event ID; text/timestamps are not cursors.
 The CLI separates transcript spans and versioned event records with a newline,
 even after mid-line output; client JSON is not an event envelope.
 `--task` selects an exact key/UUID while preserving run events; omitting it shows
-all tasks. `--no-follow` reads saved history only. List/inspect/replay work offline
+all tasks, including labelled planner/synthesis sessions selected by task UUID.
+Worker keys never identify internal roles. `--no-follow` reads saved history only.
+List/inspect/replay work offline
 without initialization, migration, client discovery or replacement execution;
 saved nonterminal state does not prove a surviving process.
 
@@ -108,7 +128,9 @@ add `--include-transcripts` if needed. It is unredacted evidence, not a restorab
 Git repository. Cleanup is permanent, requires stopped supervision and accepts up
 to 512 exact preview IDs. Select contained artifacts when deleting a workspace;
 integration removal deletes the combined result. Repeat the same `intent` IDs after
-interruption. See [export](ARCHITECTURE.md#portable-export) and [cleanup rules](ARCHITECTURE.md#explicit-cleanup).
+interruption. Export includes verified saved proposals/synthesis; cleanup retains
+referenced role evidence and refuses unfinished planning operations. See
+[export](ARCHITECTURE.md#portable-export) and [cleanup rules](ARCHITECTURE.md#explicit-cleanup).
 
 ## Exit statuses
 

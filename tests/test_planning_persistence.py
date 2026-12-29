@@ -36,7 +36,7 @@ from ai_orchestrator.orchestration.submission import (
     select_graph,
 )
 from ai_orchestrator.storage.database import Database
-from ai_orchestrator.storage.history import inspect_run
+from ai_orchestrator.storage.history import inspect_plan, inspect_run, list_runs
 from ai_orchestrator.storage.repositories import StaleRecord, Store
 
 
@@ -107,6 +107,52 @@ class PlanningPersistenceTests(unittest.TestCase):
 
     def count(self, table: str) -> int:
         return int(self.db.connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+
+    def test_offline_proposal_view_is_verified_bounded_and_side_effect_free(self) -> None:
+        proposal = json.loads(self.raw)
+        # Unicode escaping makes the presentation larger than the saved bounded artifact.
+        for task in proposal["tasks"]:
+            task["brief"] = "\U00010000" * 7500
+        self.raw = json.dumps(proposal, ensure_ascii=False).encode()
+        self.review()
+        before = self.db.path.read_bytes()
+        with (
+            patch("shutil.which", side_effect=AssertionError("no discovery")),
+            patch("ai_orchestrator.storage.database.private_directory", side_effect=AssertionError),
+            Database(self.config.state_dir, read_only=True) as db,
+        ):
+            store = Store(db)
+            saved = inspect_plan(store, self.admitted.id)
+            self.assertEqual(saved["proposal_id"], str(self.proposal_id))
+            validation = saved["validation"]
+            assert isinstance(validation, dict)
+            self.assertTrue(validation["valid"])
+            self.assertLessEqual(len(json.dumps(saved, ensure_ascii=True).encode()), 240 * 1024)
+            self.assertTrue(saved["omitted"])
+            planning = list_runs(store)[0]["planning"]
+            assert isinstance(planning, dict)
+            self.assertTrue(planning["pending_review"])
+        self.assertEqual(before, self.db.path.read_bytes())
+        reference = saved["artifact_path"]
+        assert isinstance(reference, str)
+        path = self.db.paths.root / reference
+        path.chmod(0o600)
+        path.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            inspect_plan(self.store, self.admitted.id)
+
+    def test_invalid_saved_proposal_preserves_readable_validation_diagnostics(self) -> None:
+        raw = b"{truncated\x1b[31m"
+        self.planning.capture_proposal(self.proposal_id, raw)
+        with self.assertRaises(ValueError):
+            self.planning.validate(self.proposal_id)
+        saved = inspect_plan(self.store, self.admitted.id)
+        validation = saved["validation"]
+        assert isinstance(validation, dict)
+        self.assertFalse(validation["valid"])
+        self.assertEqual(saved["proposal_text"], raw.decode())
+        self.assertIn("\\u001b", json.dumps(saved, ensure_ascii=True))
+        self.assertEqual(self.count("submitted_tasks"), 0)
 
     def test_admission_holds_original_slot_and_request_identity(self) -> None:
         self.assertEqual(self.count("runs"), 1)

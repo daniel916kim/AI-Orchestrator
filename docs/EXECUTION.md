@@ -37,7 +37,8 @@ registered profiles, isolated preparation and the PTY backend. Its bounded brief
 records context digests; only a declared regular `proposal.json` is captured after
 completion and confirmed cleanup. Unexpected workspace edits fail validation and
 never produce integration bundles. Review releases the cleaned planner capacity;
-CLI goal submission remains pending.
+Submit goals through `run start --spec`; inspect or decide proposals with
+[`run plan`](CLI.md#proposal-review).
 
 `PlannedRun` waits for review, or accepts automatically only under the goal's
 explicit `validated` mode, then dispatches the frozen graph through `RunPool`.

@@ -32,6 +32,7 @@ def client_identity(store: Store, attempt_id: UUID) -> dict[str, object]:
     )
     return {
         **runtime,
+        "role": store.tasks.get(attempt.owner.task_id).role.value,
         "profile": profile.name,
         "adapter": profile.adapter_kind,
         "tested_versions": list(profile.tested_versions),
@@ -83,6 +84,7 @@ def list_runs(store: Store, after: str = "") -> list[dict[str, object]]:
             for table in ("tasks", "sessions")
         }
         item["pending_interventions"] = interventions(store, UUID(row["id"]))
+        item["planning"] = planning_summary(store, UUID(row["id"]))
         item["clients"] = [
             {
                 "profile": profile.name,
@@ -168,6 +170,43 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
             )
         ]
         result["usage_summary"] = usage_summary(store, run_id)
+        result["planning"] = planning_summary(store, run_id)
+        if "planning_runs" in tables:
+            result["role_usage"] = {
+                role: usage_summary(store, run_id, role=role)
+                for role in ("planner", "worker", "synthesis")
+            }
+            for table in ("role_executions", "planning_operations", "run_syntheses"):
+                if table not in tables:
+                    continue
+                records = [
+                    dict(row)
+                    for row in connection.execute(
+                        f"SELECT * FROM {table} WHERE run_id=? ORDER BY rowid LIMIT 128",
+                        (str(run_id),),
+                    )
+                ]
+                for record in records:
+                    for field in ("selection", "provenance", "evidence", "context"):
+                        if isinstance(record.get(field), str):
+                            record[field] = json.loads(record[field])
+                if table == "run_syntheses":
+                    from ai_orchestrator.orchestration.handoffs import verified_bytes
+
+                    for record in records:
+                        if record["state"] == "succeeded" and record["artifact_path"]:
+                            try:
+                                raw = verified_bytes(
+                                    store.db.paths.root,
+                                    record["artifact_path"],
+                                    record["artifact_bytes"],
+                                    record["artifact_digest"],
+                                )
+                                record["narrative"] = json.loads(raw)
+                                record["narrative_source"] = "model_authored"
+                            except (OSError, ValueError, RecursionError):
+                                record["content_unavailable"] = "missing_unsafe_or_changed"
+                result[table] = records
         result["active_time"] = [
             {
                 "attempt_id": row[0],
@@ -455,6 +494,28 @@ def inspect_run(store: Store, run_id: UUID) -> dict[str, object]:
                 assert isinstance(collection, list)
                 for request in collection:
                     request.update(_request_availability(store, kind, request["id"]))
+        omitted = result.setdefault("omitted", {})
+        assert isinstance(omitted, dict)
+        for key, table in (
+            ("tasks", "tasks"),
+            ("attempts", "attempts"),
+            ("sessions", "sessions"),
+            ("artifacts", "artifacts"),
+            ("input_requests", "input_requests"),
+            ("clients", "attempts"),
+            ("active_time", "attempts"),
+            ("transcript_retention", "sessions"),
+            ("reservations", "dispatch_reservations"),
+            ("role_executions", "role_executions"),
+            ("planning_operations", "planning_operations"),
+        ):
+            values = result.get(key)
+            if table in tables and isinstance(values, list):
+                count = connection.execute(
+                    f"SELECT count(*) FROM {table} WHERE run_id=?", (str(run_id),)
+                ).fetchone()[0]
+                if count > len(values):
+                    omitted[key] = count - len(values)
         result["last_event_id"] = connection.execute(
             "SELECT coalesce(max(id),0) FROM events WHERE run_id=?", (str(run_id),)
         ).fetchone()[0]
@@ -473,3 +534,121 @@ def _request_availability(store: Store, kind: str, identity: str) -> dict[str, o
         "unavailable_reason": "supervisor_lost_request_non_actionable" if row else None,
         "recovery_id": row[0] if row else None,
     }
+
+
+def planning_summary(store: Store, run_id: UUID) -> dict[str, object] | None:
+    """Small saved provenance view, including on unmigrated offline databases."""
+    connection = store.db.connection
+    if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='planning_runs'").fetchone():
+        return None
+    row = connection.execute(
+        "SELECT * FROM planning_runs WHERE run_id=?", (str(run_id),)
+    ).fetchone()
+    if row is None:
+        return None
+    envelope = json.loads(row["envelope"])
+    spec = envelope["specification"]
+    proposal = connection.execute(
+        "SELECT id,revision,artifact_digest,graph_digest,validation,decision,decision_evidence "
+        "FROM plan_proposals WHERE run_id=?",
+        (str(run_id),),
+    ).fetchone()
+    saved = dict(proposal) if proposal else None
+    if saved:
+        for key in ("validation", "decision_evidence"):
+            saved[key] = json.loads(saved[key]) if saved[key] is not None else None
+    synthesis = None
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE name='run_syntheses'").fetchone():
+        item = connection.execute(
+            "SELECT state,execution_outcome,checkpoint,reason,context_digest,artifact_digest "
+            "FROM run_syntheses WHERE run_id=?",
+            (str(run_id),),
+        ).fetchone()
+        synthesis = dict(item) if item else None
+    outcomes = [
+        dict(item)
+        for item in connection.execute(
+            "SELECT role,state,count(*) AS count FROM tasks WHERE run_id=? GROUP BY role,state",
+            (str(run_id),),
+        )
+    ]
+    return {
+        "role_outcomes": outcomes,
+        "payload_version": row["payload_version"],
+        "phase": row["phase"],
+        "revision": row["revision"],
+        "pending_review": row["phase"] == "proposal_review",
+        "envelope_digest": row["envelope_digest"],
+        "accepted_graph_digest": row["accepted_graph_digest"],
+        "acceptance_mode": spec["acceptance_mode"],
+        "limits": spec["limits"],
+        "planning_limits": spec["planning_limits"],
+        "planner": spec["planner"],
+        "synthesis": spec["synthesis"],
+        "maximum_active_seconds": envelope["maximum_active_seconds"],
+        "proposal": saved,
+        "synthesis_outcome": synthesis,
+    }
+
+
+def inspect_plan(store: Store, run_id: UUID) -> dict[str, object]:
+    """Verify saved proposal bytes without executable discovery or a live owner."""
+    from ai_orchestrator.orchestration.handoffs import verified_bytes
+
+    connection = store.db.connection
+    connection.execute("SAVEPOINT plan_snapshot")
+    try:
+        store.runs.get(run_id)
+        summary = planning_summary(store, run_id)
+        if summary is None:
+            raise ValueError("run has no planning evidence")
+        row = connection.execute(
+            "SELECT * FROM plan_proposals WHERE run_id=?", (str(run_id),)
+        ).fetchone()
+        authority = connection.execute(
+            "SELECT envelope FROM planning_runs WHERE run_id=?", (str(run_id),)
+        ).fetchone()
+        result = {"run_id": str(run_id), **summary, "authority": json.loads(authority[0])}
+        if row:
+            raw = verified_bytes(
+                store.db.paths.root,
+                row["artifact_path"],
+                row["artifact_bytes"],
+                row["artifact_digest"],
+            )
+            try:
+                proposal = json.loads(raw)
+                json.dumps(proposal, allow_nan=False)
+                content: dict[str, object] = {"saved_proposal": proposal}
+            except (ValueError, RecursionError):
+                content = {"proposal_text": raw.decode("utf-8", "replace")}
+            result.update(
+                **content,
+                proposal_id=row["id"],
+                revision=row["revision"],
+                digest=row["artifact_digest"],
+                graph_digest=row["graph_digest"],
+                validation=json.loads(row["validation"]) if row["validation"] else None,
+                decision=row["decision"],
+                artifact_path=row["artifact_path"],
+                graph=json.loads(row["graph"]) if row["graph"] else None,
+                selections=json.loads(row["selections"]) if row["selections"] else None,
+            )
+        result["limitations"] = [
+            "Structural validation does not establish that the plan addresses the goal.",
+            "Workers start from the recorded base; dependencies transfer declared artifacts.",
+            "Runtime launch checks still apply; review is separate from client input.",
+        ]
+        # Large saved sections remain available in exports; never send an oversized frame.
+        omitted: dict[str, int] = {}
+        for key in ("saved_proposal", "proposal_text", "authority", "selections", "graph"):
+            if len(json.dumps(result, ensure_ascii=True).encode()) <= 240 * 1024:
+                break
+            if key in result:
+                result.pop(key)
+                omitted[key] = 1
+        result["omitted"] = omitted
+        _bound_snapshot(result)
+        return result
+    finally:
+        connection.execute("RELEASE SAVEPOINT plan_snapshot")

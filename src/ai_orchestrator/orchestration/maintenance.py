@@ -337,7 +337,21 @@ def export_run(
                 page_bytes, number = 0, 0
                 for row in snapshot.connection.execute(query, (str(run_id),)):
                     record = dict(row)
-                    for key in ("payload", "specification", "evidence", "plan", "definition"):
+                    for key in (
+                        "payload",
+                        "specification",
+                        "evidence",
+                        "plan",
+                        "definition",
+                        "envelope",
+                        "selection",
+                        "provenance",
+                        "context",
+                        "graph",
+                        "selections",
+                        "validation",
+                        "decision_evidence",
+                    ):
                         if isinstance(record.get(key), str):
                             try:
                                 record[key] = json.loads(record[key])
@@ -352,6 +366,9 @@ def export_run(
                         expected[record["storage_path"]] = record["sha256"]
                     elif table == "change_bundles":
                         expected[record["manifest_path"]] = record["manifest_sha256"]
+                    elif table in {"plan_proposals", "run_syntheses"} and record["artifact_path"]:
+                        references.add(record["artifact_path"])
+                        expected[record["artifact_path"]] = record["artifact_digest"]
                     page.append(record)
                     page_bytes += len(_json(record))
                     if page_bytes >= 1024 * 1024:
@@ -484,6 +501,16 @@ def _content_reference(reference: str, run_id: str, db: Database) -> bool:
         # Exclude private dispatch/clarification context and all Git/configuration files.
         if any(p in {".git", ".codex", ".claude", "context"} for p in parts):
             return False
+        if parts[2:3] in {("planning",), ("synthesis",)}:
+            table = "plan_proposals" if parts[2] == "planning" else "run_syntheses"
+            return (
+                table in _tables(db)
+                and db.connection.execute(
+                    f"SELECT 1 FROM {table} WHERE run_id=? AND artifact_path=?",
+                    (run_id, reference),
+                ).fetchone()
+                is not None
+            )
         if parts[2:3] == ("validation",):
             return True
         if len(parts) > 5 and parts[2] == "attempts" and parts[4] == "workspace":
@@ -517,6 +544,7 @@ def _eligible(store: Store, run_id: UUID) -> None:
         ("recovery_records", "hold=1"),
         ("dispatch_reservations", "state!='released' OR cleanup_uncertain=1"),
         ("coordinator_work", "released=0 OR cleanup_uncertain=1"),
+        ("planning_operations", "state='intent'"),
     ):
         if (
             table in tables
@@ -592,6 +620,23 @@ def _resources(store: Store, run_id: UUID) -> list[dict[str, Any]]:
             resources.append(
                 {"id": f"handoff:{row[0]}", "path": row[1], "kind": "file", "referenced": used}
             )
+    for table, prefix in (("plan_proposals", "proposal"), ("run_syntheses", "synthesis")):
+        if table not in _tables(db):
+            continue
+        for row in db.connection.execute(
+            f"SELECT artifact_path FROM {table} WHERE run_id=? AND artifact_path IS NOT NULL",
+            (str(run_id),),
+        ):
+            if not _content_reference(row[0], str(run_id), db):
+                raise ValueError("role evidence escapes its exact owned scope")
+            resources.append(
+                {
+                    "id": f"{prefix}:{run_id}",
+                    "path": row[0],
+                    "kind": "file",
+                    "referenced": True,
+                }
+            )
     return resources
 
 
@@ -631,7 +676,7 @@ def _plan(
     resource = dict(resource)
     root = store.db.paths.root
     if resource.get("referenced"):
-        raise MaintenanceError("referenced handoff cannot be removed")
+        raise MaintenanceError("referenced evidence cannot be removed")
     try:
         resource["identity"] = _identity(root, resource["path"])
     except FileNotFoundError:

@@ -36,7 +36,7 @@ def present(event: Event, store: Store) -> None:
     payload = event.payload
     identity = client_identity(store, event.scope.attempt_id) if event.scope.attempt_id else None
     if identity is not None:
-        label = {key: identity[key] for key in ("profile", "adapter", "version")}
+        label = {key: identity[key] for key in ("role", "profile", "adapter", "version")}
         print(
             f"[task={event.scope.task_id} attempt={event.scope.attempt_id} "
             f"session={event.scope.session_id} client={json.dumps(label, ensure_ascii=True)}]",
